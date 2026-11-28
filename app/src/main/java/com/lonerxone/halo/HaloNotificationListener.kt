@@ -751,7 +751,7 @@ class HaloNotificationListener : NotificationListenerService() {
             if (code != null) {
                 IslandStore.setOtp(OtpInfo(sbn.key, pkg, app, rich.appIcon, code, n.contentIntent))
                 Debug.lastNotification = "$app: code"
-                Debug.note("$app: one-time code on the island")
+                Debug.note("$app: one time code on the island")
                 return
             }
         }
@@ -783,7 +783,7 @@ class HaloNotificationListener : NotificationListenerService() {
             5_000L,
         )
         Debug.lastNotification = "$app: shown: ${title.take(24)}" + if (peek) " (DND peek)" else ""
-        Debug.note("$app: shown \u2014 ${title.take(30)}" + if (peek) " (DND peek)" else "")
+        Debug.note("$app: shown: ${title.take(30)}" + if (peek) " (DND peek)" else "")
     }
 
     /** WhatsApp and most chat apps use MessagingStyle; take the newest line. */

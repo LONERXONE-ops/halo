@@ -487,7 +487,7 @@ class MainActivity : Activity() {
             switchRow("Lock screen", "A padlock on the lock screen that springs open when you unlock", Prefs.LOCK_MODE),
             switchRow("Shake on a wrong try", "The island shakes no when the PIN, pattern or fingerprint is wrong, like an iPhone", Prefs.LOCK_SHAKE),
             switchRow("Alarms", "An alarm going off (or a timer ending) with big Snooze and Stop buttons", Prefs.ALARMS),
-            switchRow("One-time codes", "A code in a message (OTP) shows big on the island, with Copy", Prefs.OTP),
+            switchRow("One time codes", "A code in a message (OTP) shows big on the island, with Copy", Prefs.OTP),
             switchRow("Rides and deliveries", "Bolt, Uber, Chowdeck, Glovo and others as live progress: how far, and the app's buttons", Prefs.LIVE),
             switchRow("Timers & stopwatch", "Countdown from the Clock app", Prefs.TIMERS),
             switchRow("Downloads & installs", "Progress ring for files and apps", Prefs.TRANSFERS),
@@ -496,7 +496,7 @@ class MainActivity : Activity() {
         ))
         col.addView(sectionTitle("Screen recording"))
         col.addView(group(
-            navRow("Record your screen", "Starts after a 3-2-1 on the island. Saved to Movies/Halo") { RecordActivity.launch(this) },
+            navRow("Record your screen", "Starts after a 3, 2, 1 countdown on the island. Saved to Movies/Halo") { RecordActivity.launch(this) },
             recQualityRow(),
             recSoundRow(),
             switchRow("Other recorders on the island", "Samsung's (or any) screen recorder shows a red dot and timer too", Prefs.RECORDING),
@@ -505,8 +505,8 @@ class MainActivity : Activity() {
         col.addView(group(
             switchRow("Messages", "WhatsApp, SMS and app alerts", Prefs.NOTIFS),
             switchRowDefault("Hide message text", "Show \"New message\" instead", Prefs.HIDE_TEXT, false),
-            switchRowDefault("See messages in Do Not Disturb", "The island still shows new messages, silently. Sounds, vibration and pop-ups keep following Do Not Disturb", Prefs.DND_PEEK, false),
-            navRow("System moments", "Ring and silent, Bluetooth, Wi-Fi, hotspot, battery, earbuds, Do Not Disturb and more") { go(Page.MOMENTS) },
+            switchRowDefault("See messages in Do Not Disturb", "The island still shows new messages, silently. Sounds, vibration and popups keep following Do Not Disturb", Prefs.DND_PEEK, false),
+            navRow("System moments", "Ring and silent, Bluetooth, WiFi, hotspot, battery, earbuds, Do Not Disturb and more") { go(Page.MOMENTS) },
         ))
         gap(col, 16)
         col.addView(group(
@@ -518,7 +518,7 @@ class MainActivity : Activity() {
         col.addView(sectionTitle("Notification center buttons"))
         col.addView(controlsCard())
 
-        col.addView(sectionTitle("Pop-ups"))
+        col.addView(sectionTitle("Popups"))
         col.addView(takeoverCard())
     }
 
@@ -529,7 +529,7 @@ class MainActivity : Activity() {
     private fun controlsCard(): View {
         val c = card().apply { setPadding(dp(16), dp(16), dp(16), dp(14)) }
         val chosen = Controls.chosenIds(this).toMutableList()
-        c.addView(label("Pick up to ${Controls.MAX}. When all ${Controls.MAX} are picked, tapping another swaps it in for the last one. Mobile data, Wi-Fi, Bluetooth, airplane mode, location and hotspot are switched through Quick Settings, which Android only lets the system change directly, so you'll see it open and close for a moment.", 12.5f, text2, false).apply {
+        c.addView(label("Pick up to ${Controls.MAX}. When all ${Controls.MAX} are picked, tapping another swaps it in for the last one. Mobile data, WiFi, Bluetooth, airplane mode, location and hotspot are switched through Quick Settings, which Android only lets the system change directly, so you'll see it open and close for a moment.", 12.5f, text2, false).apply {
             setLineSpacing(0f, 1.15f)
             setPadding(dp(2), 0, dp(2), dp(12))
         })
@@ -586,7 +586,7 @@ class MainActivity : Activity() {
         }
         c.addView(grid)
         if (!android.provider.Settings.System.canWrite(this) && "rotate" in chosen) {
-            c.addView(actionButton("Allow auto-rotate switching") {
+            c.addView(actionButton("Allow auto rotate switching") {
                 startActivity(Intent(android.provider.Settings.ACTION_MANAGE_WRITE_SETTINGS, android.net.Uri.parse("package:$packageName")))
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
         }
@@ -601,7 +601,7 @@ class MainActivity : Activity() {
     private fun takeoverCard(): View {
         if (PopupControl.canControl(this)) {
             val prefs = Prefs.get(this)
-            val row = rowBase("Halo handles pop-ups", "Android's own banners stay off; new notifications show on the island. They still go to your shade and still make sound.")
+            val row = rowBase("Halo handles popups", "Android's own banners stay off; new notifications show on the island. They still go to your shade and still make sound.")
             val sw = Switch(this).apply {
                 val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
                 thumbTintList = ColorStateList(states, intArrayOf(Color.WHITE, Color.rgb(170, 170, 176)))
@@ -622,9 +622,9 @@ class MainActivity : Activity() {
         }
         // Not unlocked yet: one-time setup.
         val c = card().apply { setPadding(dp(20), dp(16), dp(20), dp(18)) }
-        c.addView(label("Halo handles pop-ups", 16f, text1, true))
+        c.addView(label("Halo handles popups", 16f, text1, true))
         c.addView(label(
-            "Turn off Android's own pop-up banners so new notifications only show on the island. Android only lets an app change this after a one-time unlock over ADB (the same wireless debugging you used before). Run this once in Termux:",
+            "Turn off Android's own popup banners so new notifications only show on the island. Android only lets an app change this after a one time unlock over ADB (the same wireless debugging you used before). Run this once in Termux:",
             12.5f, text2, false,
         ).apply {
             setLineSpacing(0f, 1.2f)
@@ -686,7 +686,7 @@ class MainActivity : Activity() {
             sliderRow("Pill width", Prefs.CAP_W, 100, 55, 125, "%"),
             sliderRow("Open card width", Prefs.CARD_W, 100, 80, 100, "%"),
         ))
-        col.addView(footnote("Optional. 100% is the standard size. The island shows a preview while you adjust, so you see each step as you make it. Use − and + for one step at a time."))
+        col.addView(footnote("Optional. 100% is the standard size. The island shows a preview while you adjust, so you see each step as you make it. Use the minus and plus buttons for one step at a time."))
         col.addView(sectionTitle("Glass"))
         col.addView(group(
             sliderRow("Glass", Prefs.GLASS, 0, 0, 100, "%"),
@@ -700,7 +700,7 @@ class MainActivity : Activity() {
         col.addView(group(
             switchRow("Hide in fullscreen", "Videos, games and reels", Prefs.HIDE_FULLSCREEN),
             switchRow("Haptics", "Light tick on taps", Prefs.HAPTICS),
-            switchRowDefault("Low-power mode", "Still bars and waves, no cover behind the music, slower clock updates", Prefs.LOW_POWER, false),
+            switchRowDefault("Low power mode", "Still bars and waves, no cover behind the music, slower clock updates", Prefs.LOW_POWER, false),
             switchRow("Show in screenshots", "Off: the island steps out of the picture when you press the screenshot buttons", Prefs.IN_SHOTS),
         ))
         if (!Prefs.get(this).getBoolean(Prefs.IN_SHOTS, true)) col.addView(footnote("Works with the button screenshot (power and volume down): while volume down is held the island fades out, and it comes back a moment later. Palm swipe and the Quick panel screenshot can't be caught. After this update, turn Halo off and on in Accessibility once so Android lets it see the volume key."))
@@ -860,7 +860,7 @@ class MainActivity : Activity() {
         val svc = HaloService.instance
         col.addView(group(
             infoRow("Detected", svc?.cameraHow?.replaceFirstChar { it.uppercase() } ?: "Turn on the island to detect the camera"),
-            iconRow(R.drawable.ic_camera, Colors.GRAPHITE, "Find my camera again", "Re-detects and outlines the circle in white") {
+            iconRow(R.drawable.ic_camera, Colors.GRAPHITE, "Find my camera again", "Detects again and outlines the circle in white") {
                 val s = HaloService.instance
                 if (s == null) {
                     Toast.makeText(this, "The island isn't running", Toast.LENGTH_SHORT).show()
@@ -870,7 +870,7 @@ class MainActivity : Activity() {
                 }
             },
         ))
-        col.addView(sectionTitle("Fine-tune"))
+        col.addView(sectionTitle("Fine tune"))
         col.addView(group(
             sliderRow("Nudge left / right", Prefs.CAM_X, 0, -40, 40, "dp", camera = true),
             sliderRow("Nudge up / down", Prefs.CAM_Y, 0, -20, 20, "dp", camera = true),
@@ -935,7 +935,7 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(12) })
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titles.addView(label("Says \"Restricted setting\"?", 15.5f, Color.WHITE, true))
-        titles.addView(label("Android blocks this for apps not from the Play Store. Tap for the 1-minute fix", 12.5f, text2, false).apply { setPadding(0, dp(2), 0, 0) })
+        titles.addView(label("Android blocks this for apps not from the Play Store. Tap for the quick fix", 12.5f, text2, false).apply { setPadding(0, dp(2), 0, 0) })
         head.addView(titles, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val arrow = android.widget.ImageView(this).apply {
             setImageResource(R.drawable.ic_chevron)
@@ -1166,7 +1166,7 @@ class MainActivity : Activity() {
             infoRow("Creator", "LONERXONE"),
             infoRow("Works on", "Android 11 and newer. Tuned for Samsung One UI, where it feels most at home."),
             infoRow("Privacy", "Halo never reads your apps. While the phone is locked it reads only the lock screen's message line (to shake when the PIN or fingerprint is wrong). Everything stays on your phone, except the update check with GitHub."),
-            infoRow("Thanks", "Ideas from Smart Island, Island and Islandify, open-source islands worth a look. Halo's code is its own."),
+            infoRow("Thanks", "Ideas from Smart Island, Island and Islandify, open source islands worth a look. Halo's code is its own."),
         ))
 
         col.addView(sectionTitle("Diagnostics"))
@@ -1601,7 +1601,7 @@ class MainActivity : Activity() {
         col.addView(group(
             moment(R.drawable.ic_bluetooth, Colors.BLUE, "Bluetooth", "Earbuds, speakers and cars connecting and leaving; Bluetooth on and off", Prefs.EV_BT) { Moments.device("Galaxy Buds", true) },
             moment(R.drawable.ic_headphones, Colors.GREEN, "Earbuds battery", "Their level as a ring, when they share it", Prefs.EV_BUDS) { Moments.buds("Galaxy Buds", 84) },
-            moment(R.drawable.ic_wifi, Colors.BLUE, "Wi-Fi", "Connected, and when it really drops", Prefs.EV_WIFI) { Moments.wifi(true) },
+            moment(R.drawable.ic_wifi, Colors.BLUE, "WiFi", "Connected, and when it really drops", Prefs.EV_WIFI) { Moments.wifi(true) },
             moment(R.drawable.ic_hotspot, Colors.GREEN, "Hotspot", "On and off", Prefs.EV_HOTSPOT) { Moments.toggle("Hotspot", true, Colors.GREEN, R.drawable.ic_hotspot) },
             moment(R.drawable.ic_airplane, Colors.ORANGE, "Airplane mode", "On and off", Prefs.EV_AIRPLANE) { Moments.toggle("Airplane mode", true, Colors.ORANGE, R.drawable.ic_airplane) },
         ))
@@ -1611,7 +1611,7 @@ class MainActivity : Activity() {
             moment(R.drawable.ic_leaf, Colors.YELLOW, "Power saving", "On and off", Prefs.EV_SAVER) { Moments.toggle("Power saving", true, Colors.YELLOW, R.drawable.ic_leaf) },
             moment(R.drawable.ic_bolt, Colors.GREEN, "Charging", "When you plug in (tap it for the charging card)", Prefs.CHARGING) { Moments.charging(64) },
         ))
-        col.addView(footnote("Bluetooth only counts real listening gear (earbuds, headphones, speakers, car kits), so watches and trackers never pop up. Background news like Wi-Fi and earbuds waits while Do Not Disturb is on; things you switch yourself still show."))
+        col.addView(footnote("Bluetooth only counts real listening gear (earbuds, headphones, speakers, car kits), so watches and trackers never pop up. Background news like WiFi and earbuds waits while Do Not Disturb is on; things you switch yourself still show."))
     }
 
     /** How the open music player looks (ideas from DroidBubble and Android's own player). */
@@ -1626,7 +1626,7 @@ class MainActivity : Activity() {
             switchRow("Cover behind the music", "The song's cover, softly blurred, fills the island while it plays", Prefs.ART_BACKDROP),
             switchRowDefault("Bars follow the beat", "The bars and waves move with the real sound", Prefs.BEAT, false),
         ))
-        col.addView(footnote("Play a song and open the island to see it. With Bars follow the beat on, the bars and waves follow the song; otherwise they sway gently. Low-power mode keeps them still."))
+        col.addView(footnote("Play a song and open the island to see it. With Bars follow the beat on, the bars and waves follow the song; otherwise they sway gently. Low power mode keeps them still."))
     }
 
     private fun recQualityPage(col: LinearLayout) {

@@ -76,10 +76,10 @@ object CameraFinder {
     }
 
     private fun describe(r: Rect, screenW: Int, source: String): String {
-        val shape = if (abs(r.width() - r.height()) <= r.height() * 0.35f) "punch-hole" else "notch"
+        val shape = if (abs(r.width() - r.height()) <= r.height() * 0.35f) "punch hole" else "notch"
         val where = when {
-            r.centerX() < screenW * 0.35f -> "top-left"
-            r.centerX() > screenW * 0.65f -> "top-right"
+            r.centerX() < screenW * 0.35f -> "top left"
+            r.centerX() > screenW * 0.65f -> "top right"
             else -> "centre"
         }
         return "$shape, $where, ${r.width()}×${r.height()} px ($source)"

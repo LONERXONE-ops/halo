@@ -1132,7 +1132,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
         if (attempt == 0) {
             if (!canReadScreen()) {
                 // The new permission only applies once the service restarts (Android's rule).
-                toast("One-time step: turn Halo off and on in Accessibility so its buttons can switch ${d.label}")
+                toast("One time step: turn Halo off and on in Accessibility so its buttons can switch ${d.label}")
                 openSettings(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)
                 return
             }

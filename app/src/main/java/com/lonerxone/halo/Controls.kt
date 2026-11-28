@@ -20,14 +20,14 @@ object Controls {
 
     val ALL = listOf(
         Def("data", R.drawable.ic_data, "Mobile data", listOf("mobile data", "cellular data", "data")),
-        Def("wifi", R.drawable.ic_wifi, "Wi-Fi", listOf("wi-fi", "wifi", "wlan")),
+        Def("wifi", R.drawable.ic_wifi, "WiFi", listOf("wi-fi", "wifi", "wlan")),
         Def("bluetooth", R.drawable.ic_bluetooth, "Bluetooth", listOf("bluetooth")),
         Def("airplane", R.drawable.ic_airplane, "Airplane mode", listOf("airplane", "flight mode", "aeroplane")),
         Def("screenshot", R.drawable.ic_screenshot, "Screenshot"),
         Def("record", R.drawable.ic_record, "Screen record"),
         Def("torch", R.drawable.ic_flashlight, "Flashlight"),
         Def("dnd", R.drawable.ic_moon, "Do Not Disturb"),
-        Def("rotate", R.drawable.ic_rotate, "Auto-rotate"),
+        Def("rotate", R.drawable.ic_rotate, "Auto rotate"),
         Def("location", R.drawable.ic_location, "Location", listOf("location")),
         Def("hotspot", R.drawable.ic_hotspot, "Hotspot", listOf("mobile hotspot", "hotspot")),
     )

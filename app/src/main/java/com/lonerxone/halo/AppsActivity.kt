@@ -43,7 +43,7 @@ class AppsActivity : Activity() {
             setPadding(dp(14), dp(40), dp(14), dp(6))
         })
         col.addView(TextView(this).apply {
-            text = "Switched-off apps never pop up or appear in the panel."
+            text = "Switched off apps never pop up or appear in the panel."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(text2)
             setPadding(dp(14), 0, dp(14), dp(18))

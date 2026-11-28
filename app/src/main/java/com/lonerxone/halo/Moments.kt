@@ -43,7 +43,7 @@ object Moments {
         IslandStore.showPop(if (connected) "Connected" else "Disconnected", name.take(22), if (connected) Colors.BLUE else Colors.GREY, R.drawable.ic_bluetooth, DEVICE_MS, kind = "device")
 
     fun wifi(connected: Boolean) =
-        IslandStore.showPop("Wi-Fi", if (connected) "Connected" else "Disconnected", if (connected) Colors.BLUE else Colors.GREY, R.drawable.ic_wifi, WIFI_MS, kind = "wifi")
+        IslandStore.showPop("WiFi", if (connected) "Connected" else "Disconnected", if (connected) Colors.BLUE else Colors.GREY, R.drawable.ic_wifi, WIFI_MS, kind = "wifi")
 
     fun battery(pct: Int, critical: Boolean) =
         IslandStore.showPop("Low battery", "$pct%", if (critical) Colors.RED else Colors.ORANGE, R.drawable.ic_battery_low, if (critical) CRITICAL_MS else BATTERY_MS, kind = "battery")
