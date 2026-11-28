@@ -606,8 +606,8 @@ enum class Quality(val id: String, val label: String, val bitrate: Int, val mbPe
                 }
                 var w = (screenW * f).toInt()
                 var h = (screenH * f).toInt()
-                w -= w % 16
-                h -= h % 16
+                w = (w - w % 16).coerceAtLeast(16)
+                h = (h - h % 16).coerceAtLeast(16)
                 if (supported(w, h) || cur == SD) return Triple(w, h, cur)
                 cur = if (cur == UHD) HD else SD
             }
@@ -720,7 +720,8 @@ private class DeviceAudio(private val projection: MediaProjection, private val o
                     if (m != null) {
                         // Same amount of time from the microphone, added on top.
                         val got = m.read(mono, 0, samples / 2)
-                        for (i in 0 until maxOf(0, got)) {
+                        val count = minOf(maxOf(0, got), samples / 2)
+                        for (i in 0 until count) {
                             val v = mono[i].toInt()
                             pcm[2 * i] = (pcm[2 * i] + v).coerceIn(-32768, 32767).toShort()
                             pcm[2 * i + 1] = (pcm[2 * i + 1] + v).coerceIn(-32768, 32767).toShort()

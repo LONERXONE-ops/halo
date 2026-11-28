@@ -38,31 +38,35 @@ object Updater {
         Thread {
             val result = try {
                 val c = URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection
-                c.setRequestProperty("Accept", "application/vnd.github+json")
-                c.setRequestProperty("User-Agent", "Halo-Android")
-                c.connectTimeout = 10_000
-                c.readTimeout = 10_000
-                when (val code = c.responseCode) {
-                    200 -> {
-                        val json = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
-                        val tag = json.optString("tag_name")
-                        val assets = json.optJSONArray("assets")
-                        var url: String? = null
-                        var size = 0L
-                        if (assets != null) {
-                            for (i in 0 until assets.length()) {
-                                val a = assets.getJSONObject(i)
-                                if (a.optString("name").endsWith(".apk")) {
-                                    url = a.optString("browser_download_url")
-                                    size = a.optLong("size")
-                                    break
+                try {
+                    c.setRequestProperty("Accept", "application/vnd.github+json")
+                    c.setRequestProperty("User-Agent", "Halo-Android")
+                    c.connectTimeout = 10_000
+                    c.readTimeout = 10_000
+                    when (val code = c.responseCode) {
+                        200 -> {
+                            val json = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+                            val tag = json.optString("tag_name")
+                            val assets = json.optJSONArray("assets")
+                            var url: String? = null
+                            var size = 0L
+                            if (assets != null) {
+                                for (i in 0 until assets.length()) {
+                                    val a = assets.getJSONObject(i)
+                                    if (a.optString("name").endsWith(".apk")) {
+                                        url = a.optString("browser_download_url")
+                                        size = a.optLong("size")
+                                        break
+                                    }
                                 }
                             }
+                            Check.Ok(Release(tag, buildOf(tag), json.optString("body").trim(), url, size))
                         }
-                        Check.Ok(Release(tag, buildOf(tag), json.optString("body").trim(), url, size))
+                        404 -> Check.NotPublic
+                        else -> Check.Error("GitHub said $code")
                     }
-                    404 -> Check.NotPublic
-                    else -> Check.Error("GitHub said $code")
+                } finally {
+                    c.disconnect()
                 }
             } catch (e: Exception) {
                 Check.Error(e.message ?: "No connection")
@@ -81,36 +85,45 @@ object Updater {
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 params.setAppPackageName(app.packageName)
                 val id = installer.createSession(params)
+                var committed = false
                 installer.openSession(id).use { session ->
                     val c = URL(url).openConnection() as HttpURLConnection
-                    c.setRequestProperty("User-Agent", "Halo-Android")
-                    c.instanceFollowRedirects = true
-                    c.connectTimeout = 15_000
-                    c.readTimeout = 30_000
-                    val total = if (c.contentLengthLong > 0) c.contentLengthLong else release.size
-                    c.inputStream.use { input ->
-                        session.openWrite("halo.apk", 0, if (total > 0) total else -1).use { out ->
-                            val buf = ByteArray(64 * 1024)
-                            var done = 0L
-                            var lastShown = 0L
-                            while (true) {
-                                val r = input.read(buf)
-                                if (r < 0) break
-                                out.write(buf, 0, r)
-                                done += r
-                                if (total > 0 && done - lastShown > total / 50) {
-                                    lastShown = done
-                                    val f = done.toFloat() / total
-                                    main.post { progress(f) }
+                    try {
+                        c.setRequestProperty("User-Agent", "Halo-Android")
+                        c.instanceFollowRedirects = true
+                        c.connectTimeout = 15_000
+                        c.readTimeout = 30_000
+                        val code = c.responseCode
+                        if (code !in 200..299) throw IllegalStateException("Download returned HTTP $code")
+                        val total = if (c.contentLengthLong > 0) c.contentLengthLong else release.size
+                        c.inputStream.use { input ->
+                            session.openWrite("halo.apk", 0, if (total > 0) total else -1).use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                var done = 0L
+                                var lastShown = 0L
+                                while (true) {
+                                    val r = input.read(buf)
+                                    if (r < 0) break
+                                    out.write(buf, 0, r)
+                                    done += r
+                                    if (total > 0 && done - lastShown > total / 50) {
+                                        lastShown = done
+                                        val f = done.toFloat() / total
+                                        main.post { progress(f) }
+                                    }
                                 }
+                                session.fsync(out)
                             }
-                            session.fsync(out)
                         }
+                        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
+                        val pi = PendingIntent.getBroadcast(app, id, Intent(app, InstallReceiver::class.java), flags)
+                        session.commit(pi.intentSender)
+                        committed = true
+                    } finally {
+                        c.disconnect()
+                        if (!committed) session.abandon()
                     }
-                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0)
-                    val pi = PendingIntent.getBroadcast(app, id, Intent(app, InstallReceiver::class.java), flags)
-                    session.commit(pi.intentSender)
                 }
                 main.post { progress(1f) }
             } catch (e: Exception) {

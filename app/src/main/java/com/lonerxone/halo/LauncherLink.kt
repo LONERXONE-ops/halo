@@ -57,8 +57,6 @@ object LauncherLink {
     fun sendNow(svc: HaloService) {
         if (!launcherInstalled(svc)) return
         val i = Intent(ACTION_STATE).setPackage(LAUNCHER)
-        // Halo's own status bar: the launcher hides the system one under a clear strip.
-        val sp = Prefs.get(svc)
         IslandStore.music?.let { m ->
             i.putExtra("m_title", m.title)
             i.putExtra("m_artist", m.artist)
