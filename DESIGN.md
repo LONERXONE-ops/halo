@@ -23,7 +23,7 @@ LiveBridge and HyperBridge. Halo's code is its own; nothing is copied.
 | Size | What it shows | Rules |
 | --- | --- | --- |
 | Idle | The camera circle | Same size as the camera, nothing in it. |
-| Compact | One small thing each side of the camera | 34 dp tall. At least 100 dp wide (or the camera plus 70 dp). One icon or image on the left (20 to 24 dp), one short value on the right (12 to 13.5 sp, tabular numbers). Never a sentence. |
+| Compact | One small thing each side of the camera | 34 dp tall. At least 100 dp wide (or the camera plus 70 dp), up to 240 dp max. One icon or image on the left (20 to 24 dp), one short value on the right (12 to 13.5 sp, tabular numbers). Never a sentence. |
 | Open | A card | Up to 372 dp wide, 8 dp from the screen edges, 32 dp corners. 18 dp padding, 8 dp between rows. The top row sits beside the camera: app on the left, a status on the right. |
 
 Every compact moment answers one question at a glance: what is it (left)

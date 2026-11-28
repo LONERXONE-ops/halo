@@ -16,6 +16,8 @@ object HaloTheme {
     const val COMPACT_MIN_W = 100f
     /** Extra width beside the camera cut-out when the island wraps around it. */
     const val COMPACT_CAMERA_ROOM = 70f
+    /** Widest a compact pill or capsule may grow, so it stays small and never feels oversized. */
+    const val COMPACT_MAX_W = 240f
     /** The open card's widest, and its margin from the screen edges. */
     const val CARD_MAX_W = 372f
     const val CARD_EDGE = 8f

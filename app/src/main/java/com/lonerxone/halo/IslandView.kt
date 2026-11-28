@@ -1907,13 +1907,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return v.measuredWidth
     }
 
-    /** Wide enough that each side clears the camera by 10dp, never narrower than the base pill. */
+    /** Wide enough that each side clears the camera by 10dp, never narrower than the base pill, and capped compact. */
     private fun compactWidthFor(s: Sides): Float {
         // Below 100% the pill width also tightens the room around the content (the
         // content itself never gets cut), so the slider keeps working all the way down.
         val room = capW.coerceIn(0.35f, 1f)
         val side = max(widthOf(s.left, s.leftSize) + (dp(8) + dp(10)) * room, widthOf(s.right, s.rightW) + (dp(12) + dp(10)) * room)
-        return min(max(baseCompactW(), wrapW() + 2f * side * max(capW, 1f)), expandedW())
+        val maxCompact = min(dpf(HaloTheme.COMPACT_MAX_W) * max(capW, 1f), expandedW())
+        return min(max(baseCompactW(), wrapW() + 2f * side * max(capW, 1f)), maxCompact)
     }
 
     /**
@@ -2117,7 +2118,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             // Bluetooth gear: its name, and a dot that links (green) or drops (grey ring).
             "device" -> hRow().apply {
                 val up = pop.title == "Connected"
-                addView(word(pop.value, if (up) Color.WHITE else Colors.GREY, dp(88)))
+                addView(word(pop.value, if (up) Color.WHITE else Colors.GREY, dp(76)))
                 val dot = View(context).apply {
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
@@ -2833,7 +2834,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val arrow = if (nv.arrow != null) ImageView(context).apply { setImageBitmap(nv.arrow) } else icon(R.drawable.ic_nav, Colors.INK)
         val right = text(12.5f, Color.WHITE, true).apply {
             text = nv.primary
-            maxWidth = dp(110)
+            maxWidth = dp(92)
         }
         navText = right
         return Sides(arrow, right, dp(20))
@@ -3644,7 +3645,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             if (springs[0].atRest && springs[1].atRest) {
                 springs[0].kick(v(0) * 1.2f)
                 springs[1].kick(-v(1) * 1.0f)
-                postInvalidateOnAnimation()
+                startFrames()
             }
             if (hapticsEnabled) performHapticFeedback(HapticFeedbackConstants.CONFIRM)
         }
