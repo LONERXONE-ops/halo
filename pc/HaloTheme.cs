@@ -63,7 +63,7 @@ namespace HaloPC
             }
             double t = dt;
             if (t < 0.0) t = 0.0;
-            if (t > 0.05) t = 0.05;
+            if (t > 0.045) t = 0.045;
 
             double x0 = Value - _target;
             double v0 = _velocity;
@@ -104,28 +104,30 @@ namespace HaloPC
     }
 
     /// <summary>
-    /// Mobile Halo's exact palette, spring tokens, and vector icons ported to WPF.
+    /// Mobile Halo's pure matte black palette, spring tokens, and exact monochrome vector icons.
     /// </summary>
     public static class HaloTheme
     {
-        public const string AppVersion = "1.0.0";
+        public const string AppVersion = "1.1.0";
         public const string RepoApiLatest = "https://api.github.com/repos/LONERXONE-ops/halo/releases/latest";
         public const string RepoUrl = "https://github.com/LONERXONE-ops/halo";
         public const string SiphonUrl = "https://github.com/LONERXONE-ops/siphon";
         public const string LauncherUrl = "https://github.com/LONERXONE-ops/halo-launcher";
 
-        // Exact Halo palette (from IslandStore.kt & MainActivity.kt)
+        // Pure OLED black & precision dark grey surfaces (zero glass haze)
         public static readonly Color Black = Color.FromRgb(0, 0, 0);
-        public static readonly Color CardBg = Color.FromRgb(17, 17, 19);
+        public static readonly Color Surface0 = Color.FromRgb(8, 8, 10);
+        public static readonly Color CardBg = Color.FromRgb(16, 16, 18);
         public static readonly Color CardElevated = Color.FromRgb(26, 26, 30);
+        public static readonly Color TileIdle = Color.FromRgb(24, 24, 28);
+        public static readonly Color TileHover = Color.FromRgb(38, 38, 44);
         public static readonly Color Ink = Color.FromRgb(255, 255, 255);
         public static readonly Color TextPrimary = Color.FromRgb(245, 245, 247);
         public static readonly Color TextSecondary = Color.FromRgb(142, 142, 150);
-        public static readonly Color White70 = Color.FromArgb(178, 255, 255, 255);
-        public static readonly Color White55 = Color.FromArgb(140, 255, 255, 255);
-        public static readonly Color ClearBg = Color.FromArgb(34, 255, 255, 255);
-        public static readonly Color ClearHover = Color.FromArgb(58, 255, 255, 255);
-        public static readonly Color StrokeHairline = Color.FromArgb(26, 255, 255, 255);
+        public static readonly Color White70 = Color.FromArgb(184, 255, 255, 255);
+        public static readonly Color White55 = Color.FromArgb(136, 255, 255, 255);
+        public static readonly Color SubtleBorder = Color.FromArgb(24, 255, 255, 255);
+        public static readonly Color IslandEdge = Color.FromArgb(30, 255, 255, 255);
         public static readonly Color Green = Color.FromRgb(52, 199, 89);
         public static readonly Color Red = Color.FromRgb(255, 69, 58);
         public static readonly Color Orange = Color.FromRgb(255, 159, 10);
@@ -137,16 +139,16 @@ namespace HaloPC
             return b;
         }
 
-        // Exact Halo spring tokens (HaloTheme.kt)
-        public const double Stiff = 680.0;
-        public const double StiffMoment = 820.0;
-        public const double DampGrow = 0.56;
-        public const double DampShrink = 0.72;
+        // Refined spring tokens for buttery fluid desktop morphing
+        public const double Stiff = 640.0;
+        public const double StiffMoment = 780.0;
+        public const double DampGrow = 0.62;
+        public const double DampShrink = 0.78;
 
         public static double SpeedMultiplier(int choice)
         {
-            if (choice == 0) return 0.62;
-            if (choice == 2) return 1.42;
+            if (choice == 0) return 0.65;
+            if (choice == 2) return 1.40;
             return 1.0;
         }
 
@@ -157,7 +159,7 @@ namespace HaloPC
             return 0.0;
         }
 
-        // Exact Android vector icon paths imported directly from app/src/main/res/drawable/*.xml (24x24 viewport)
+        // Exact vector icon paths from mobile Halo (24x24 viewport)
         public const string IcPlay = "M8,5v14l11,-7z";
         public const string IcPause = "M6,19h4V5H6v14zM14,5v14h4V5h-4z";
         public const string IcPrev = "M6,6h2v12H6zM9.5,12l8.5,6V6z";
@@ -170,14 +172,11 @@ namespace HaloPC
         public const string IcUpdate = "M21,10.12h-6.78l2.74,-2.82c-2.73,-2.7 -7.15,-2.8 -9.88,-0.1 -2.73,2.71 -2.73,7.08 0,9.79s7.15,2.71 9.88,0C18.32,15.65 19,14.08 19,12.1h2c0,1.98 -0.88,4.55 -2.64,6.29 -3.51,3.48 -9.21,3.48 -12.72,0 -3.5,-3.47 -3.53,-9.11 -0.02,-12.58s9.14,-3.47 12.65,0L21,3v7.12z";
         public const string IcBolt = "M7,2v11h3v9l7,-12h-4l4,-8z";
         public const string IcNote = "M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z";
-        public const string IcWifi = "M1,9l2,2c4.97,-4.97 13.03,-4.97 18,0l2,-2C16.93,2.93 7.08,2.93 1,9zM9,17l3,3 3,-3c-1.65,-1.66 -4.34,-1.66 -6,0zM5,13l2,2c2.76,-2.76 7.24,-2.76 10,0l2,-2C15.14,9.14 8.87,9.14 5,13z";
-        public const string IcDownload = "M19,9h-4V3H9v6H5l7,7 7,-7zM5,18v2h14v-2H5z";
         public const string IcClose = "M19,6.41L17.59,5 12,10.59 6.41,5 5,6.41 10.59,12 5,17.59 6.41,19 12,13.41 17.59,19 19,17.59 13.41,12z";
         public const string IcCheck = "M9,16.17L4.83,12l-1.42,1.41L9,19 21,7l-1.41,-1.41z";
-        public const string IcDelete = "M6,19c0,1.1 0.9,2 2,2h8c1.1,0 2,-0.9 2,-2V7H6v12zM8,9h8v10H8V9zM15.5,4l-1,-1h-5l-1,1H5v2h14V4z";
-        public const string IcOpen = "M19,19H5V5h7V3H5c-1.11,0 -2,0.9 -2,2v14c0,1.1 0.89,2 2,2h14c1.1,0 2,-0.9 2,-2v-7h-2v7zM14,3v2h3.59l-9.83,9.83 1.41,1.41L19,6.41V10h2V3h-7z";
         public const string IcImage = "M21,19V5c0,-1.1 -0.9,-2 -2,-2H5c-1.1,0 -2,0.9 -2,2v14c0,1.1 0.9,2 2,2h14c1.1,0 2,-0.9 2,-2zM8.5,13.5l2.5,3.01L14.5,12l4.5,6H5l3.5,-4.5z";
-        public const string IcShield = "M12,1L3,5v6c0,5.55 3.84,10.74 9,12 5.16,-1.26 9,-6.45 9,-12V5l-9,-4zM10,17l-4,-4 1.41,-1.41L10,14.17l6.59,-6.59L18,9l-8,8z";
+        public const string IcCamera = "M9,2L7.17,4H4c-1.1,0 -2,0.9 -2,2v12c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V6c0,-1.1 -0.9,-2 -2,-2h-3.17L15,2H9zM12,17c-2.76,0 -5,-2.24 -5,-5s2.24,-5 5,-5 5,2.24 5,5 -2.24,5 -5,5zM12,15.2c1.77,0 3.2,-1.43 3.2,-3.2S13.77,8.8 12,8.8 8.8,10.23 8.8,12s1.43,3.2 3.2,3.2z";
+        public const string IcMic = "M12,14c1.66,0 2.99,-1.34 2.99,-3L15,5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v6c0,1.66 1.34,3 3,3zM17.3,11c0,3 -2.54,5.1 -5.3,5.1S6.7,14 6.7,11H5c0,3.41 2.72,6.23 6,6.72V21h2v-3.28c3.28,-0.48 6,-3.3 6,-6.72h-1.7z";
         public const string IcBell = "M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.89,2 2,2zM18,16v-5c0,-3.07 -1.64,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.63,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z";
         public const string IcInfo = "M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-6h2v6zM13,9h-2V7h2v2z";
         public const string IcFolder = "M10,4H4c-1.1,0 -1.99,0.9 -1.99,2L2,18c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V8c0,-1.1 -0.9,-2 -2,-2h-8l-2,-2z";
@@ -201,9 +200,6 @@ namespace HaloPC
             return p;
         }
 
-        /// <summary>
-        /// Mobile Halo's iconic logo: the glowing angel halo ring floating above the black dynamic pill.
-        /// </summary>
         public static UIElement HaloLogo(double size)
         {
             var c = new Canvas();
@@ -225,7 +221,7 @@ namespace HaloPC
             pill.Height = 160 * s;
             pill.RadiusX = 80 * s;
             pill.RadiusY = 80 * s;
-            pill.Fill = Brush(Color.FromRgb(22, 22, 26));
+            pill.Fill = Brush(Color.FromRgb(18, 18, 22));
             pill.Stroke = Brush(Ink);
             pill.StrokeThickness = Math.Max(1.4, 20 * s);
             Canvas.SetLeft(pill, 124 * s);

@@ -103,15 +103,15 @@ A padlock that springs open when you unlock. A wrong PIN, pattern or fingerprint
 
 ## Halo for Windows PC
 
-Halo is ported natively to Windows (`pc/HaloPC.exe`) with mobile Halo's exact closed-form spring physics, vector icons, Liquid Glass aesthetic, and a full desktop Settings & Customization app:
+Halo is ported natively to Windows (`pc/HaloPC.exe`) with mobile Halo's pure matte black aesthetic, exact closed-form spring physics, monochrome vector icons, and a full desktop Settings & Customization app:
 
-- **Wiggle at top & smart triggers**: Stays completely hidden and out of your way by default. Wiggle your cursor left and right at the top of your screen to drop Halo down, or switch to **Top hover**, **Smart auto** (appears while music plays), or **Always on**. Automatically hides in fullscreen games and videos.
-- **Sleek compact pill & shape styles**: Tiny compact pill (`186 × 32 px` default) that switches between **Floating capsule** and **Docked top notch**, with exact width, height, horizontal offset, top margin, and multi-monitor controls.
-- **Mobile Halo customization ported to PC**: Set any custom **Island Wallpaper** with a **Wallpaper Dim** slider, adjust **Liquid Glass strength**, toggle **Album Art colour wash**, and tune **Motion speed** (Relaxed, Normal, Quick) and **Motion bounce** (Subtle, Normal, Bouncy).
-- **Live Now Playing & Audio Visualizer**: Connects natively to Windows System Media Transport Controls (Spotify, YouTube in Chrome/Edge, Apple Music, VLC) for real-time album art, song info, playback controls, and animated beat bars driven by Windows CoreAudio peaks.
+- **120 Hz Snappy Wiggle & Smart Triggers**: Stays completely hidden and out of your way by default. Give your cursor a quick flick near the top bezel to drop Halo down immediately (with **Snappy**, **Balanced**, and **Gentle** sensitivity), or switch to **Top hover**, **Smart auto** (appears while music plays), or **Always on**. Automatically hides in fullscreen games and movies.
+- **Detect Where the Camera Is & Privacy Dots**: Automatically detects your Windows webcam, provides a live top-bezel camera alignment reticle (**Top Left**, **Top Center**, **Top Right**, or **Custom** horizontal alignment), and displays glowing green (webcam) or orange (microphone) privacy indicators whenever any app activates your camera or mic.
+- **Pure Matte Black Customization**: Compact pill (`176 × 30 px` default) in **Floating pill** or **Docked top notch** style, custom **Island Wallpaper** with **Wallpaper Dim**, subtle **Album Art colour wash**, **Motion speed** (Relaxed, Normal, Quick) and **Motion bounce** (Subtle, Normal, Bouncy), exact sizing & position sliders, and a one-click **Return to default settings** button.
+- **Live Now Playing, Interactive Scrubber & Audio Visualizer**: Connects natively to Windows System Media Transport Controls (Spotify, YouTube in Chrome/Edge, Apple Music, VLC) for real-time album art, song info, clickable progress scrubber with timestamps, playback controls, and animated beat bars driven by Windows CoreAudio peaks.
 - **Drag & Drop File Shelf**: Drag any file to the top of your monitor (even while Halo is hidden) to open the File Shelf, stash files cleanly, click to open, or drag them straight back out into any app.
-- **Volume HUD, Charging Moments, Quick Hub & Clipboard**: Compact volume/mute bar pill, charging/battery pops, live CPU/RAM/battery readout, one-click Snip / 5m Timer / Mute / Lock tiles, scroll-wheel volume & tab switching, and clipboard history.
-- **Full Halo PC App & Self-Updater**: System tray icon + full black-on-black Halo Settings window (Home, Behavior, Look & Feel, Features, Updates, About) with **Start with Windows** and one-click updates straight from GitHub Releases.
+- **Volume HUD, Charging Moments, Quick Hub & Clipboard**: Compact volume/mute bar pill, charging/battery pops, live CPU/RAM/Power/Camera metric chips, one-click Snip / 5m Timer / Mute / Lock / Settings tiles, scroll-wheel volume & tab switching, and clipboard history.
+- **Full Halo PC App & Self-Updater**: System tray icon + redesigned pure-black Halo Settings app with custom Halo sliders, **Start with Windows**, and one-click updates straight from GitHub Releases.
 
 Download it directly from the [Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest) (`HaloPC.exe`) or [`pc/HaloPC.exe`](https://github.com/LONERXONE-ops/halo/raw/main/pc/HaloPC.exe).
 

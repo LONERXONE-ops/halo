@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Microsoft.Win32;
 using Windows.Foundation;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
@@ -24,6 +25,19 @@ namespace HaloPC
         public string SourceApp = "";
         public BitmapSource AlbumArt;
         public Color AccentColor = Color.FromRgb(255, 255, 255);
+        public TimeSpan Position = TimeSpan.Zero;
+        public TimeSpan Duration = TimeSpan.Zero;
+        public DateTime LastUpdatedUtc = DateTime.UtcNow;
+    }
+
+    public sealed class CameraStatus
+    {
+        public bool HardwareFound;
+        public string CameraName = "No camera detected";
+        public bool CameraInUse;
+        public string CameraApp = "";
+        public bool MicInUse;
+        public string MicApp = "";
     }
 
     public sealed class MediaMonitor
@@ -60,11 +74,6 @@ namespace HaloPC
             return tcs.Task;
         }
 
-        public static Task<uint> ToTaskUint(IAsyncOperation<uint> op)
-        {
-            return ToTask<uint>(op);
-        }
-
         public async Task PollAsync()
         {
             if (_busy) return;
@@ -89,11 +98,26 @@ namespace HaloPC
                 bool playing = playback != null &&
                     playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
 
+                var timeline = session.GetTimelineProperties();
+                TimeSpan pos = TimeSpan.Zero;
+                TimeSpan dur = TimeSpan.Zero;
+                if (timeline != null)
+                {
+                    dur = timeline.EndTime - timeline.StartTime;
+                    pos = timeline.Position - timeline.StartTime;
+                    if (dur < TimeSpan.Zero) dur = TimeSpan.Zero;
+                    if (pos < TimeSpan.Zero) pos = TimeSpan.Zero;
+                    if (dur > TimeSpan.Zero && pos > dur) pos = dur;
+                }
+
                 var props = await ToTask(session.TryGetMediaPropertiesAsync());
                 if (props == null)
                 {
                     Current.HasSession = true;
                     Current.IsPlaying = playing;
+                    Current.Position = pos;
+                    Current.Duration = dur;
+                    Current.LastUpdatedUtc = DateTime.UtcNow;
                     return;
                 }
 
@@ -130,6 +154,9 @@ namespace HaloPC
                 next.SourceApp = CleanAppName(app);
                 next.AlbumArt = _cachedArt;
                 next.AccentColor = _cachedAccent;
+                next.Position = pos;
+                next.Duration = dur;
+                next.LastUpdatedUtc = DateTime.UtcNow;
                 Current = next;
             }
             catch
@@ -183,6 +210,24 @@ namespace HaloPC
             SendMediaKey(0xB1);
         }
 
+        public async void SeekToFraction(double fraction)
+        {
+            try
+            {
+                if (_current == null) return;
+                var tl = _current.GetTimelineProperties();
+                if (tl == null) return;
+                TimeSpan dur = tl.EndTime - tl.StartTime;
+                if (dur.TotalSeconds <= 1.0) return;
+                double f = Math.Max(0.0, Math.Min(1.0, fraction));
+                long targetTicks = tl.StartTime.Ticks + (long)(dur.Ticks * f);
+                await ToTask(_current.TryChangePlaybackPositionAsync(targetTicks));
+                Current.Position = TimeSpan.FromTicks((long)(dur.Ticks * f));
+                Current.LastUpdatedUtc = DateTime.UtcNow;
+            }
+            catch { }
+        }
+
         private static async Task<byte[]> ReadThumbnailBytesAsync(IRandomAccessStreamReference thumbRef)
         {
             try
@@ -221,7 +266,7 @@ namespace HaloPC
                     var bi = new BitmapImage();
                     bi.BeginInit();
                     bi.CacheOption = BitmapCacheOption.OnLoad;
-                    bi.DecodePixelWidth = 160;
+                    bi.DecodePixelWidth = 180;
                     bi.StreamSource = ms;
                     bi.EndInit();
                     bi.Freeze();
@@ -255,8 +300,8 @@ namespace HaloPC
                     byte r = px[idx + 2];
                     int max = Math.Max(r, Math.Max(g, b));
                     int min = Math.Min(r, Math.Min(g, b));
-                    if (max < 40) continue; // skip near-black borders
-                    int weight = 1 + ((max - min) / 32);
+                    if (max < 42) continue;
+                    int weight = 1 + ((max - min) / 24);
                     rSum += r * weight;
                     gSum += g * weight;
                     bSum += b * weight;
@@ -298,9 +343,6 @@ namespace HaloPC
         }
     }
 
-    /// <summary>
-    /// Native Windows CoreAudio COM controller for real master volume, mute state, and live audio peak meter.
-    /// </summary>
     public sealed class AudioController
     {
         private IAudioEndpointVolume _vol;
@@ -315,26 +357,21 @@ namespace HaloPC
             {
                 var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
                 IMMDevice device;
-                int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out device); // eRender, eMultimedia
+                int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out device);
                 if (hr == 0 && device != null)
                 {
                     Guid iidVol = typeof(IAudioEndpointVolume).GUID;
                     object volObj;
                     if (device.Activate(ref iidVol, 23, IntPtr.Zero, out volObj) == 0)
-                    {
                         _vol = volObj as IAudioEndpointVolume;
-                    }
+
                     Guid iidMeter = typeof(IAudioMeterInformation).GUID;
                     object meterObj;
                     if (device.Activate(ref iidMeter, 23, IntPtr.Zero, out meterObj) == 0)
-                    {
                         _meter = meterObj as IAudioMeterInformation;
-                    }
                 }
             }
-            catch
-            {
-            }
+            catch { }
         }
 
         public int GetVolumePercent()
@@ -348,9 +385,7 @@ namespace HaloPC
                     if (_vol.GetMasterVolumeLevelScalar(out scalar) == 0)
                     {
                         int p = (int)Math.Round(scalar * 100.0);
-                        if (p < 0) p = 0;
-                        if (p > 100) p = 100;
-                        return p;
+                        return Math.Max(0, Math.Min(100, p));
                     }
                 }
             }
@@ -376,8 +411,7 @@ namespace HaloPC
         public void SetVolumePercent(int pct)
         {
             EnsureInit();
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
+            pct = Math.Max(0, Math.Min(100, pct));
             try
             {
                 if (_vol != null)
@@ -390,10 +424,7 @@ namespace HaloPC
             catch { }
         }
 
-        public void StepVolume(int delta)
-        {
-            SetVolumePercent(GetVolumePercent() + delta);
-        }
+        public void StepVolume(int delta) { SetVolumePercent(GetVolumePercent() + delta); }
 
         public void ToggleMute()
         {
@@ -420,11 +451,7 @@ namespace HaloPC
                 {
                     float peak;
                     if (_meter.GetPeakValue(out peak) == 0)
-                    {
-                        if (peak < 0f) peak = 0f;
-                        if (peak > 1f) peak = 1f;
-                        return peak;
-                    }
+                        return Math.Max(0f, Math.Min(1f, peak));
                 }
             }
             catch { }
@@ -472,9 +499,6 @@ namespace HaloPC
         }
     }
 
-    /// <summary>
-    /// Detects cursor wiggle at the top edge, top-center hover, file drag near top, fullscreen apps, and CPU/RAM/Battery.
-    /// </summary>
     public sealed class SystemTelemetry
     {
         private ulong _prevIdle;
@@ -482,15 +506,252 @@ namespace HaloPC
         private ulong _prevUser;
         private int _cpuPct;
 
-        // Wiggle detector state
-        private int _lastX = -1;
-        private int _lastDir = 0;
-        private int _flips = 0;
-        private double _accumTravel = 0;
-        private long _wiggleWindowStartMs = 0;
+        // Ultra-responsive 120Hz cursor wiggle tracker (sliding sample window)
+        private readonly Queue<WiggleSample> _samples = new Queue<WiggleSample>();
         private long _lastWiggleFireMs = 0;
 
+        private struct WiggleSample
+        {
+            public int X;
+            public long TimeMs;
+        }
+
         public int CpuPercent { get { return _cpuPct; } }
+
+        /// <summary>
+        /// High-responsiveness 120Hz top-edge wiggle detector using a sliding 520ms window.
+        /// Detects quick natural left-right cursor flicks anywhere near the top bezel immediately.
+        /// </summary>
+        public bool CheckTopWiggle(Forms.Screen mon, string sensitivity)
+        {
+            POINT pt;
+            if (!GetCursorPos(out pt)) return false;
+            var b = mon.Bounds;
+
+            int topBand = 46;
+            int minTravel = 24;
+            int reqReversals = 1;
+            int windowMs = 520;
+
+            if (sensitivity == "Balanced")
+            {
+                topBand = 38;
+                minTravel = 36;
+                reqReversals = 2;
+                windowMs = 580;
+            }
+            else if (sensitivity == "Gentle")
+            {
+                topBand = 32;
+                minTravel = 52;
+                reqReversals = 2;
+                windowMs = 640;
+            }
+
+            bool inBand = pt.X >= b.Left && pt.X <= b.Right && pt.Y >= b.Top && pt.Y <= b.Top + topBand;
+            long now = Environment.TickCount;
+
+            if (!inBand)
+            {
+                _samples.Clear();
+                return false;
+            }
+
+            if ((now - _lastWiggleFireMs) < 340) return false;
+
+            _samples.Enqueue(new WiggleSample { X = pt.X, TimeMs = now });
+            while (_samples.Count > 0 && (now - _samples.Peek().TimeMs) > windowMs)
+            {
+                _samples.Dequeue();
+            }
+
+            if (_samples.Count < 4) return false;
+
+            int dir = 0;
+            int reversals = 0;
+            int travel = 0;
+            int legTravel = 0;
+            int prevX = -1;
+
+            foreach (var s in _samples)
+            {
+                if (prevX < 0)
+                {
+                    prevX = s.X;
+                    continue;
+                }
+                int dx = s.X - prevX;
+                prevX = s.X;
+                if (Math.Abs(dx) < 2) continue;
+
+                travel += Math.Abs(dx);
+                int curDir = dx > 0 ? 1 : -1;
+                if (dir == 0)
+                {
+                    dir = curDir;
+                    legTravel = Math.Abs(dx);
+                }
+                else if (curDir == dir)
+                {
+                    legTravel += Math.Abs(dx);
+                }
+                else
+                {
+                    // Count as a real reversal once the prior leg moved at least 8px
+                    if (legTravel >= 8)
+                    {
+                        reversals++;
+                        dir = curDir;
+                        legTravel = Math.Abs(dx);
+                    }
+                }
+            }
+
+            // Require at least reqReversals direction flips AND meaningful return motion (legTravel >= 8)
+            if (reversals >= reqReversals && travel >= minTravel && legTravel >= 8)
+            {
+                _samples.Clear();
+                _lastWiggleFireMs = now;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Detects connected PC webcams AND live Windows camera / microphone active usage via Registry ConsentStore.
+        /// </summary>
+        public static CameraStatus DetectCameraAndPrivacy()
+        {
+            var st = new CameraStatus();
+            try
+            {
+                string camName = FindCameraDeviceName();
+                if (!string.IsNullOrEmpty(camName))
+                {
+                    st.HardwareFound = true;
+                    st.CameraName = camName;
+                }
+            }
+            catch { }
+
+            try
+            {
+                string camApp = FindActiveConsentApp("webcam");
+                if (!string.IsNullOrEmpty(camApp))
+                {
+                    st.CameraInUse = true;
+                    st.CameraApp = camApp;
+                    if (!st.HardwareFound)
+                    {
+                        st.HardwareFound = true;
+                        st.CameraName = "System Camera";
+                    }
+                }
+                string micApp = FindActiveConsentApp("microphone");
+                if (!string.IsNullOrEmpty(micApp))
+                {
+                    st.MicInUse = true;
+                    st.MicApp = micApp;
+                }
+            }
+            catch { }
+
+            return st;
+        }
+
+        private static string FindCameraDeviceName()
+        {
+            // Check Windows Imaging/Camera Device Interface class {65e8773d-8f56-11d0-a3b9-00a0c9223196} (KSCATEGORY_CAPTURE)
+            string[] roots = new string[]
+            {
+                @"SYSTEM\CurrentControlSet\Control\DeviceClasses\{e5323777-f976-4f5b-9b55-b94699c46e44}",
+                @"SYSTEM\CurrentControlSet\Control\DeviceClasses\{65e8773d-8f56-11d0-a3b9-00a0c9223196}"
+            };
+            for (int r = 0; r < roots.Length; r++)
+            {
+                using (var cls = Registry.LocalMachine.OpenSubKey(roots[r]))
+                {
+                    if (cls == null) continue;
+                    string[] subNames = cls.GetSubKeyNames();
+                    for (int i = 0; i < subNames.Length; i++)
+                    {
+                        using (var dev = cls.OpenSubKey(subNames[i]))
+                        {
+                            if (dev == null) continue;
+                            using (var param = dev.OpenSubKey("#GLOBAL\\Device Parameters"))
+                            {
+                                string fn = param != null ? (param.GetValue("FriendlyName") as string) : null;
+                                if (!string.IsNullOrWhiteSpace(fn)) return fn.Trim();
+                            }
+                            using (var param2 = dev.OpenSubKey("#\\Device Parameters"))
+                            {
+                                string fn2 = param2 != null ? (param2.GetValue("FriendlyName") as string) : null;
+                                if (!string.IsNullOrWhiteSpace(fn2)) return fn2.Trim();
+                            }
+                        }
+                    }
+                }
+            }
+            return "";
+        }
+
+        private static string FindActiveConsentApp(string capability)
+        {
+            string basePath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\" + capability;
+            using (var root = Registry.CurrentUser.OpenSubKey(basePath))
+            {
+                if (root == null) return "";
+                string found = ScanConsentSubkeys(root);
+                if (!string.IsNullOrEmpty(found)) return found;
+                using (var nonPack = root.OpenSubKey("NonPackaged"))
+                {
+                    if (nonPack != null) return ScanConsentSubkeys(nonPack);
+                }
+            }
+            return "";
+        }
+
+        private static string ScanConsentSubkeys(RegistryKey parent)
+        {
+            string[] names = parent.GetSubKeyNames();
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (names[i] == "NonPackaged") continue;
+                using (var sub = parent.OpenSubKey(names[i]))
+                {
+                    if (sub == null) continue;
+                    object startObj = sub.GetValue("LastUsedTimeStart");
+                    object stopObj = sub.GetValue("LastUsedTimeStop");
+                    long start = startObj is long ? (long)startObj : 0L;
+                    long stop = stopObj is long ? (long)stopObj : -1L;
+                    if (start > 0 && stop == 0)
+                    {
+                        return CleanConsentAppName(names[i]);
+                    }
+                }
+            }
+            return "";
+        }
+
+        private static string CleanConsentAppName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "App";
+            string s = raw.Replace("#", "\\");
+            try
+            {
+                string file = Path.GetFileNameWithoutExtension(s);
+                if (!string.IsNullOrWhiteSpace(file))
+                {
+                    int under = file.IndexOf('_');
+                    if (under > 0) file = file.Substring(0, under);
+                    int dot = file.LastIndexOf('.');
+                    if (dot >= 0 && dot < file.Length - 1) file = file.Substring(dot + 1);
+                    return file;
+                }
+            }
+            catch { }
+            return raw;
+        }
 
         public int RamPercent()
         {
@@ -522,9 +783,7 @@ namespace HaloPC
                     if (total > 0)
                     {
                         int pct = (int)(((total - di) * 100UL) / total);
-                        if (pct < 0) pct = 0;
-                        if (pct > 100) pct = 100;
-                        _cpuPct = pct;
+                        _cpuPct = Math.Max(0, Math.Min(100, pct));
                     }
                 }
                 _prevIdle = i;
@@ -572,82 +831,17 @@ namespace HaloPC
             return screens == null ? 1 : screens.Length;
         }
 
-        public static Point GetCursorScreenPixels()
-        {
-            POINT pt;
-            if (GetCursorPos(out pt)) return new Point(pt.X, pt.Y);
-            return new Point(0, 0);
-        }
-
         public static bool IsLeftMouseDown()
         {
             return (GetAsyncKeyState(0x01) & 0x8000) != 0;
         }
 
-        /// <summary>
-        /// Returns true when the user wiggles the cursor left-right near the top of the selected monitor.
-        /// </summary>
-        public bool CheckTopWiggle(Forms.Screen mon)
+        public static bool IsTopCenterHover(Forms.Screen mon, int offsetX, int zoneHalfWidth, int topBandPx)
         {
             POINT pt;
             if (!GetCursorPos(out pt)) return false;
             var b = mon.Bounds;
-            bool inTopBand = pt.X >= b.Left && pt.X <= b.Right && pt.Y >= b.Top && pt.Y <= b.Top + 26;
-            long now = Environment.TickCount;
-
-            if (!inTopBand)
-            {
-                _flips = 0;
-                _lastDir = 0;
-                _accumTravel = 0;
-                _lastX = -1;
-                return false;
-            }
-
-            if (_lastX < 0)
-            {
-                _lastX = pt.X;
-                _wiggleWindowStartMs = now;
-                return false;
-            }
-
-            int dx = pt.X - _lastX;
-            _lastX = pt.X;
-
-            if (Math.Abs(dx) < 3) return false;
-            if (now - _wiggleWindowStartMs > 650)
-            {
-                _flips = 0;
-                _accumTravel = 0;
-                _lastDir = 0;
-                _wiggleWindowStartMs = now;
-            }
-
-            _accumTravel += Math.Abs(dx);
-            int dir = dx > 0 ? 1 : -1;
-            if (_lastDir != 0 && dir != _lastDir)
-            {
-                _flips++;
-            }
-            _lastDir = dir;
-
-            if (_flips >= 2 && _accumTravel >= 42 && (now - _lastWiggleFireMs) > 700)
-            {
-                _flips = 0;
-                _accumTravel = 0;
-                _lastDir = 0;
-                _lastWiggleFireMs = now;
-                return true;
-            }
-            return false;
-        }
-
-        public static bool IsTopCenterHover(Forms.Screen mon, int zoneHalfWidth, int topBandPx)
-        {
-            POINT pt;
-            if (!GetCursorPos(out pt)) return false;
-            var b = mon.Bounds;
-            int cx = b.Left + b.Width / 2;
+            int cx = b.Left + b.Width / 2 + offsetX;
             return pt.Y >= b.Top && pt.Y <= b.Top + topBandPx && Math.Abs(pt.X - cx) <= zoneHalfWidth;
         }
 
@@ -678,29 +872,14 @@ namespace HaloPC
             }
         }
 
-        public static void LockWorkstation()
-        {
-            try { LockWorkStation(); } catch { }
-        }
+        public static void LockWorkstation() { try { LockWorkStation(); } catch { } }
+        public static void LaunchSnip() { try { Process.Start("explorer.exe", "ms-screenclip:"); } catch { } }
 
-        public static void LaunchSnip()
-        {
-            try { Process.Start("explorer.exe", "ms-screenclip:"); } catch { }
-        }
+        private static ulong ToUlong(FILETIME ft) { return ((ulong)ft.dwHighDateTime << 32) | ft.dwLowDateTime; }
 
-        private static ulong ToUlong(FILETIME ft)
-        {
-            return ((ulong)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct POINT { public int X; public int Y; }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
+        [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X; public int Y; }
+        [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+        [StructLayout(LayoutKind.Sequential)] private struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct SYSTEM_POWER_STATUS

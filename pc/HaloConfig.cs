@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
@@ -14,28 +13,31 @@ namespace HaloPC
     {
         // Trigger & Behavior
         public string TriggerMode = "Wiggle";      // Wiggle, Hover, Smart, Always
+        public string WiggleSensitivity = "Snappy";// Snappy, Balanced, Gentle
         public string IslandStyle = "Floating";    // Floating, Notch
         public bool HideInFullscreen = true;
         public bool ScrollToSwitchTabs = true;
         public int MonitorIndex = 0;
         public int AutoHideSeconds = 5;
 
-        // Look & Feel (exact mobile Halo customization)
+        // Look & Feel (pure matte black + custom wallpaper & spring physics, no glass haze)
         public string IslandPicPath = "";
         public int PicDim = 45;                    // 0..90
-        public int GlassStrength = 28;             // 0..100
         public bool AlbumArtBackdrop = true;
         public int MotionSpeed = 1;                // 0 Relaxed, 1 Normal, 2 Quick
         public int MotionBounce = 1;               // 0 Subtle, 1 Normal, 2 Bouncy
 
-        // Fine Sizing & Position (compact & sleek by default)
-        public int CompactWidth = 186;             // 148..250
-        public int CompactHeight = 32;             // 26..42
-        public int ExpandedWidth = 392;            // 340..460
-        public int OffsetX = 0;                    // -300..300
-        public int OffsetY = 8;                    // 0..36
+        // Fine Sizing & Position (razor-sleek defaults)
+        public int CompactWidth = 176;             // 144..240
+        public int CompactHeight = 30;             // 26..40
+        public int ExpandedWidth = 384;            // 340..450
+        public int OffsetX = 0;                    // -320..320
+        public int OffsetY = 8;                    // 0..34
 
-        // Features & Modules
+        // Features & Modules (including Camera Detection & Privacy Indicator!)
+        public bool CameraDetectAlign = true;
+        public string CameraPosition = "Center";   // Left, Center, Right, Custom
+        public bool ShowPrivacyIndicator = true;
         public bool ShowMedia = true;
         public bool ShowVolumeHud = true;
         public bool ShowBatteryPops = true;
@@ -62,6 +64,7 @@ namespace HaloPC
                 if (!File.Exists(FilePath)) return cfg;
                 string raw = File.ReadAllText(FilePath, Encoding.UTF8);
                 cfg.TriggerMode = ReadStr(raw, "TriggerMode", cfg.TriggerMode);
+                cfg.WiggleSensitivity = ReadStr(raw, "WiggleSensitivity", cfg.WiggleSensitivity);
                 cfg.IslandStyle = ReadStr(raw, "IslandStyle", cfg.IslandStyle);
                 cfg.HideInFullscreen = ReadBool(raw, "HideInFullscreen", cfg.HideInFullscreen);
                 cfg.ScrollToSwitchTabs = ReadBool(raw, "ScrollToSwitchTabs", cfg.ScrollToSwitchTabs);
@@ -70,17 +73,19 @@ namespace HaloPC
 
                 cfg.IslandPicPath = ReadStr(raw, "IslandPicPath", cfg.IslandPicPath);
                 cfg.PicDim = ReadInt(raw, "PicDim", cfg.PicDim, 0, 90);
-                cfg.GlassStrength = ReadInt(raw, "GlassStrength", cfg.GlassStrength, 0, 100);
                 cfg.AlbumArtBackdrop = ReadBool(raw, "AlbumArtBackdrop", cfg.AlbumArtBackdrop);
                 cfg.MotionSpeed = ReadInt(raw, "MotionSpeed", cfg.MotionSpeed, 0, 2);
                 cfg.MotionBounce = ReadInt(raw, "MotionBounce", cfg.MotionBounce, 0, 2);
 
-                cfg.CompactWidth = ReadInt(raw, "CompactWidth", cfg.CompactWidth, 148, 250);
-                cfg.CompactHeight = ReadInt(raw, "CompactHeight", cfg.CompactHeight, 26, 42);
-                cfg.ExpandedWidth = ReadInt(raw, "ExpandedWidth", cfg.ExpandedWidth, 340, 460);
-                cfg.OffsetX = ReadInt(raw, "OffsetX", cfg.OffsetX, -300, 300);
-                cfg.OffsetY = ReadInt(raw, "OffsetY", cfg.OffsetY, 0, 36);
+                cfg.CompactWidth = ReadInt(raw, "CompactWidth", cfg.CompactWidth, 144, 240);
+                cfg.CompactHeight = ReadInt(raw, "CompactHeight", cfg.CompactHeight, 26, 40);
+                cfg.ExpandedWidth = ReadInt(raw, "ExpandedWidth", cfg.ExpandedWidth, 340, 450);
+                cfg.OffsetX = ReadInt(raw, "OffsetX", cfg.OffsetX, -320, 320);
+                cfg.OffsetY = ReadInt(raw, "OffsetY", cfg.OffsetY, 0, 34);
 
+                cfg.CameraDetectAlign = ReadBool(raw, "CameraDetectAlign", cfg.CameraDetectAlign);
+                cfg.CameraPosition = ReadStr(raw, "CameraPosition", cfg.CameraPosition);
+                cfg.ShowPrivacyIndicator = ReadBool(raw, "ShowPrivacyIndicator", cfg.ShowPrivacyIndicator);
                 cfg.ShowMedia = ReadBool(raw, "ShowMedia", cfg.ShowMedia);
                 cfg.ShowVolumeHud = ReadBool(raw, "ShowVolumeHud", cfg.ShowVolumeHud);
                 cfg.ShowBatteryPops = ReadBool(raw, "ShowBatteryPops", cfg.ShowBatteryPops);
@@ -101,6 +106,7 @@ namespace HaloPC
                 var sb = new StringBuilder();
                 sb.AppendLine("{");
                 AppendStr(sb, "TriggerMode", TriggerMode, true);
+                AppendStr(sb, "WiggleSensitivity", WiggleSensitivity, true);
                 AppendStr(sb, "IslandStyle", IslandStyle, true);
                 AppendBool(sb, "HideInFullscreen", HideInFullscreen, true);
                 AppendBool(sb, "ScrollToSwitchTabs", ScrollToSwitchTabs, true);
@@ -109,7 +115,6 @@ namespace HaloPC
 
                 AppendStr(sb, "IslandPicPath", IslandPicPath, true);
                 AppendInt(sb, "PicDim", PicDim, true);
-                AppendInt(sb, "GlassStrength", GlassStrength, true);
                 AppendBool(sb, "AlbumArtBackdrop", AlbumArtBackdrop, true);
                 AppendInt(sb, "MotionSpeed", MotionSpeed, true);
                 AppendInt(sb, "MotionBounce", MotionBounce, true);
@@ -120,6 +125,9 @@ namespace HaloPC
                 AppendInt(sb, "OffsetX", OffsetX, true);
                 AppendInt(sb, "OffsetY", OffsetY, true);
 
+                AppendBool(sb, "CameraDetectAlign", CameraDetectAlign, true);
+                AppendStr(sb, "CameraPosition", CameraPosition, true);
+                AppendBool(sb, "ShowPrivacyIndicator", ShowPrivacyIndicator, true);
                 AppendBool(sb, "ShowMedia", ShowMedia, true);
                 AppendBool(sb, "ShowVolumeHud", ShowVolumeHud, true);
                 AppendBool(sb, "ShowBatteryPops", ShowBatteryPops, true);
@@ -134,20 +142,23 @@ namespace HaloPC
             catch { }
         }
 
-        public void ResetLookAndSize()
+        /// <summary>
+        /// Restores every customization, look, motion, sizing, and position option back to clean factory defaults.
+        /// </summary>
+        public void ResetCustomizationToDefaults()
         {
             IslandStyle = "Floating";
             IslandPicPath = "";
             PicDim = 45;
-            GlassStrength = 28;
             AlbumArtBackdrop = true;
             MotionSpeed = 1;
             MotionBounce = 1;
-            CompactWidth = 186;
-            CompactHeight = 32;
-            ExpandedWidth = 392;
+            CompactWidth = 176;
+            CompactHeight = 30;
+            ExpandedWidth = 384;
             OffsetX = 0;
             OffsetY = 8;
+            CameraPosition = "Center";
         }
 
         public static void ApplyStartupRegistry(bool enable)
