@@ -30,8 +30,8 @@ namespace HaloPC
         public int MotionBounce = 1;               // 0 Subtle, 1 Normal, 2 Bouncy
 
         // Fine Sizing & Position (compact & well-proportioned defaults)
-        public int CompactWidth = 166;             // 144..240
-        public int CompactHeight = 30;             // 26..40
+        public int CompactWidth = 156;             // 104..220
+        public int CompactHeight = 30;             // 24..40
         public int ExpandedWidth = 372;            // 340..450
         public int OffsetX = 0;                    // -320..320
         public int OffsetY = 8;                    // 0..34
@@ -81,8 +81,8 @@ namespace HaloPC
                 cfg.MotionSpeed = ReadInt(raw, "MotionSpeed", cfg.MotionSpeed, 0, 2);
                 cfg.MotionBounce = ReadInt(raw, "MotionBounce", cfg.MotionBounce, 0, 2);
 
-                cfg.CompactWidth = ReadInt(raw, "CompactWidth", cfg.CompactWidth, 144, 240);
-                cfg.CompactHeight = ReadInt(raw, "CompactHeight", cfg.CompactHeight, 26, 40);
+                cfg.CompactWidth = ReadInt(raw, "CompactWidth", cfg.CompactWidth, 104, 220);
+                cfg.CompactHeight = ReadInt(raw, "CompactHeight", cfg.CompactHeight, 24, 40);
                 cfg.ExpandedWidth = ReadInt(raw, "ExpandedWidth", cfg.ExpandedWidth, 340, 450);
                 cfg.OffsetX = ReadInt(raw, "OffsetX", cfg.OffsetX, -320, 320);
                 cfg.OffsetY = ReadInt(raw, "OffsetY", cfg.OffsetY, 0, 34);
@@ -161,7 +161,7 @@ namespace HaloPC
             AlbumArtBackdrop = true;
             MotionSpeed = 1;
             MotionBounce = 1;
-            CompactWidth = 166;
+            CompactWidth = 156;
             CompactHeight = 30;
             ExpandedWidth = 372;
             OffsetX = 0;

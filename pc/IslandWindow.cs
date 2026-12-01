@@ -110,11 +110,10 @@ namespace HaloPC
         private readonly TextBlock _hubMuteLabel;
         private readonly ContentControl _hubMuteIcon;
 
-        // Section 3: Redesigned Clipboard
+        // Section 3: Rich Clipboard Vault (Images, Screenshots, Files, Links, Text + Windows History)
         private readonly Grid _clipTab;
         private readonly StackPanel _clipList;
-        private readonly List<string> _clipHistory = new List<string>();
-        private string _lastClipText = "";
+        private readonly ClipboardVault _clipVault = new ClipboardVault();
 
         // Exact closed-form springs (width, height, cornerRadius, topY, alpha, coverFadeMix)
         private readonly Spring _spW = new Spring(176.0, 0.25);
@@ -142,6 +141,9 @@ namespace HaloPC
         private long _revealUntilMs = 0;
         private long _hudUntilMs = 0;
         private long _hoverStartMs = 0;
+        private Point _hoverStartCursor = new Point(0, 0);
+        private long _pointerEnterMs = 0;
+        private long _edgeDwellStartMs = 0;
         private long _leaveStartMs = 0;
         private long _timerEndMs = 0;
         private long _lastTopmostMs = 0;
@@ -292,7 +294,10 @@ namespace HaloPC
             _shell.MouseEnter += delegate
             {
                 _isPointerInside = true;
-                _hoverStartMs = Environment.TickCount;
+                long now = Environment.TickCount;
+                _pointerEnterMs = now;
+                _hoverStartMs = now;
+                _hoverStartCursor = SystemTelemetry.GetCursorScreenPixels();
                 _leaveStartMs = 0;
             };
             _shell.MouseLeave += delegate
@@ -354,7 +359,14 @@ namespace HaloPC
             _slowTimer.Tick += OnSlowTick;
             _slowTimer.Start();
 
-            Loaded += delegate { PollSlowNow(); };
+            Loaded += async delegate
+            {
+                PollSlowNow();
+                if (_cfg.ShowClipboard && await _clipVault.SeedFromWindowsHistoryAsync())
+                {
+                    Dispatcher.BeginInvoke(new Action(delegate { RefreshClipUI(); }));
+                }
+            };
         }
 
         private bool IsClickGuarded()
@@ -842,10 +854,13 @@ namespace HaloPC
             }
             else if (_mode == IslandMode.Compact)
             {
-                double w = _cfg.CompactWidth;
-                if (_cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying)
-                    w = Math.Max(148.0, Math.Min(182.0, _cfg.CompactWidth));
-                double h = _cfg.CompactHeight;
+                bool musicPlaying = _cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying;
+                double w = musicPlaying
+                    ? Math.Max(104.0, Math.Min(122.0, _cfg.CompactWidth * 0.72))
+                    : _cfg.CompactWidth;
+                double h = musicPlaying
+                    ? Math.Max(26.0, Math.Min(30.0, _cfg.CompactHeight - 2.0))
+                    : _cfg.CompactHeight;
                 _spW.To(w, growing ? k * 1.12 : k, z);
                 _spH.To(h, growing ? k : k * 1.14, growing ? z : Math.Max(z, 0.82));
                 _spR.To(notch ? 15.0 : h / 2.0, k, z);
@@ -1042,14 +1057,28 @@ namespace HaloPC
                 return;
             }
 
-            if ((_cfg.TriggerMode == "Hover" || _cfg.TriggerMode == "Smart") && _mode == IslandMode.Hidden)
+            if ((_cfg.TriggerMode == "Hover" || _cfg.TriggerMode == "Smart") && _mode == IslandMode.Hidden && !SystemTelemetry.IsLeftMouseDown())
             {
-                int band = _cfg.TriggerMode == "Hover" ? 12 : 3;
-                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 120, band))
+                int band = _cfg.TriggerMode == "Hover" ? 8 : 3;
+                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 105, band))
                 {
-                    RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
-                    SetMode(IslandMode.Compact);
+                    long now = Environment.TickCount;
+                    if (_edgeDwellStartMs == 0) _edgeDwellStartMs = now;
+                    else if ((now - _edgeDwellStartMs) >= 240)
+                    {
+                        _edgeDwellStartMs = 0;
+                        RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
+                        SetMode(IslandMode.Compact);
+                    }
                 }
+                else
+                {
+                    _edgeDwellStartMs = 0;
+                }
+            }
+            else
+            {
+                _edgeDwellStartMs = 0;
             }
         }
 
@@ -1098,18 +1127,40 @@ namespace HaloPC
                 }
             }
 
-            if (_mode == IslandMode.Compact && _isPointerInside && !_cameraGuideActive && _hoverStartMs > 0 && (now - _hoverStartMs) > 180)
+            // Intentional hover-to-expand (380ms calm dwell while cursor stays settled — fast sweeps never disturb Halo!)
+            if (_mode == IslandMode.Compact && _isPointerInside && !_cameraGuideActive && _hoverStartMs > 0)
             {
-                _hoverStartMs = 0;
-                _ignoreClicksUntilMs = now + 220;
-                SetMode(IslandMode.Expanded);
+                Point curPt = SystemTelemetry.GetCursorScreenPixels();
+                if (Math.Abs(curPt.X - _hoverStartCursor.X) > 16 || Math.Abs(curPt.Y - _hoverStartCursor.Y) > 16)
+                {
+                    _hoverStartMs = now;
+                    _hoverStartCursor = curPt;
+                }
+                else if ((now - _hoverStartMs) >= 380)
+                {
+                    _hoverStartMs = 0;
+                    _ignoreClicksUntilMs = now + 220;
+                    SetMode(IslandMode.Expanded);
+                }
             }
 
-            if (_mode == IslandMode.Expanded && !_isPointerInside && !_pinned && !_draggingFileOver && _leaveStartMs > 0 && (now - _leaveStartMs) > 460)
+            // Forgiving grace zone (24px around Expanded + 720ms calm delay so grazing edges never slams Halo shut)
+            if (_mode == IslandMode.Expanded && !_pinned && !_draggingFileOver)
             {
-                _leaveStartMs = 0;
-                if (ShouldStayCompact()) SetMode(IslandMode.Compact);
-                else SetMode(IslandMode.Hidden);
+                if (_isPointerInside || IsCursorNearExpanded())
+                {
+                    _leaveStartMs = 0;
+                }
+                else
+                {
+                    if (_leaveStartMs == 0) _leaveStartMs = now;
+                    else if ((now - _leaveStartMs) > 720)
+                    {
+                        _leaveStartMs = 0;
+                        if (ShouldStayCompact()) SetMode(IslandMode.Compact);
+                        else SetMode(IslandMode.Hidden);
+                    }
+                }
             }
 
             if (_mode == IslandMode.HudPop && now > _hudUntilMs)
@@ -1150,6 +1201,25 @@ namespace HaloPC
             if (_mode == IslandMode.Expanded && _tab == ActiveTab.Media && _cfg.ShowMedia)
             {
                 UpdateScrubberUI();
+            }
+        }
+
+        private bool IsCursorNearExpanded()
+        {
+            try
+            {
+                Point pt = SystemTelemetry.GetCursorScreenPixels();
+                double dpiX = GetDpiX();
+                double dpiY = GetDpiY();
+                double cx = (Left + Width / 2.0) * dpiX;
+                double halfW = (_spW.Value / 2.0 + 24.0) * dpiX;
+                double top = (Top + _spY.Value - 14.0) * dpiY;
+                double bottom = (Top + _spY.Value + _spH.Value + 24.0) * dpiY;
+                return pt.X >= (cx - halfW) && pt.X <= (cx + halfW) && pt.Y >= top && pt.Y <= bottom;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -1232,19 +1302,10 @@ namespace HaloPC
 
             if (_cfg.ShowClipboard)
             {
-                try
+                if (_clipVault.PollLiveClipboard())
                 {
-                    if (Clipboard.ContainsText())
-                    {
-                        string t = (Clipboard.GetText() ?? "").Trim();
-                        if (!string.IsNullOrEmpty(t) && t != _lastClipText)
-                        {
-                            _lastClipText = t;
-                            AddClipEntry(t);
-                        }
-                    }
+                    RefreshClipUI();
                 }
-                catch { }
             }
 
             if (_cfg.ShowMedia)
@@ -1459,7 +1520,7 @@ namespace HaloPC
             out Ellipse privacyDot, out StackPanel wave, out TextBlock rightTxt, out ContentControl rightIcon)
         {
             var g = new Grid();
-            g.Margin = new Thickness(11, 0, 11, 0);
+            g.Margin = new Thickness(8, 0, 9, 0);
 
             var left = new StackPanel();
             left.Orientation = Orientation.Horizontal;
@@ -1467,10 +1528,10 @@ namespace HaloPC
             left.HorizontalAlignment = HorizontalAlignment.Left;
 
             artWrap = new Border();
-            artWrap.Width = 20;
-            artWrap.Height = 20;
-            artWrap.CornerRadius = new CornerRadius(10);
-            artWrap.Clip = new EllipseGeometry(new Point(10, 10), 10, 10);
+            artWrap.Width = 18;
+            artWrap.Height = 18;
+            artWrap.CornerRadius = new CornerRadius(9);
+            artWrap.Clip = new EllipseGeometry(new Point(9, 9), 9, 9);
             artWrap.Background = HaloTheme.Brush(Color.FromArgb(40, 255, 255, 255));
             artWrap.Visibility = Visibility.Collapsed;
             art = new Image();
@@ -2086,7 +2147,7 @@ namespace HaloPC
             var clipHead = new Grid();
             clipHead.Margin = new Thickness(2, 0, 2, 7);
             var clipTitle = new TextBlock();
-            clipTitle.Text = "Recent Clipboard";
+            clipTitle.Text = "Clipboard (Images, Files & Text)";
             clipTitle.Foreground = HaloTheme.Brush(HaloTheme.White70);
             clipTitle.FontFamily = new FontFamily("Segoe UI Semibold");
             clipTitle.FontSize = 11.5;
@@ -2101,7 +2162,7 @@ namespace HaloPC
             clipClear.Cursor = Cursors.Hand;
             clipClear.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
-                if (!IsClickGuarded()) { _clipHistory.Clear(); RefreshClipUI(); }
+                if (!IsClickGuarded()) { _clipVault.Clear(); RefreshClipUI(); }
                 e.Handled = true;
             };
             clipHead.Children.Add(clipClear);
@@ -2110,8 +2171,13 @@ namespace HaloPC
 
             clipList = new StackPanel();
             clipList.Orientation = Orientation.Vertical;
-            Grid.SetRow(clipList, 1);
-            clipTab.Children.Add(clipList);
+            var clipScroll = new ScrollViewer();
+            clipScroll.MaxHeight = 118;
+            clipScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;
+            clipScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            clipScroll.Content = clipList;
+            Grid.SetRow(clipScroll, 1);
+            clipTab.Children.Add(clipScroll);
 
             tabBodyHost.Children.Add(mediaTab);
             tabBodyHost.Children.Add(shelfTab);
@@ -2298,7 +2364,20 @@ namespace HaloPC
                 }
             }
             UpdateCoverFadeTarget();
+            if (tab == ActiveTab.Clip && _cfg.ShowClipboard)
+            {
+                if (_clipVault.PollLiveClipboard()) RefreshClipUI();
+                RefreshWindowsClipboardAsync();
+            }
             if (_mode == IslandMode.Expanded) UpdateSpringTargets(true);
+        }
+
+        private async void RefreshWindowsClipboardAsync()
+        {
+            if (await _clipVault.SeedFromWindowsHistoryAsync())
+            {
+                Dispatcher.BeginInvoke(new Action(delegate { RefreshClipUI(); }));
+            }
         }
 
         private Border MakeGhostIconBtn(string iconPath, double iconSize, string tip, Action onClick)
@@ -2337,6 +2416,9 @@ namespace HaloPC
 
         private void OnIslandMouseWheel(object sender, MouseWheelEventArgs e)
         {
+            // Calm guard: ignore accidental scroll wheel until pointer has rested on Halo for >= 220ms
+            if ((Environment.TickCount - _pointerEnterMs) < 220) return;
+
             if (_mode == IslandMode.Compact || _mode == IslandMode.HudPop)
             {
                 _audio.StepVolume(e.Delta > 0 ? 4 : -4);
@@ -2351,6 +2433,8 @@ namespace HaloPC
             }
             if (_mode == IslandMode.Expanded && _cfg.ScrollToSwitchTabs)
             {
+                // Don't hijack scrolling when hovering inside a populated Clipboard history list
+                if (_tab == ActiveTab.Clip && _clipVault.Items.Count > 3) return;
                 int next = ((int)_tab + (e.Delta < 0 ? 1 : 3)) % 4;
                 SelectTab((ActiveTab)next, true);
                 e.Handled = true;
@@ -2515,56 +2599,99 @@ namespace HaloPC
             if (_mode == IslandMode.Expanded && _tab == ActiveTab.Shelf) UpdateSpringTargets(true);
         }
 
-        private void AddClipEntry(string text)
-        {
-            _clipHistory.Remove(text);
-            _clipHistory.Insert(0, text);
-            if (_clipHistory.Count > 5) _clipHistory.RemoveAt(_clipHistory.Count - 1);
-            RefreshClipUI();
-        }
-
         private void RefreshClipUI()
         {
             if (_clipList == null) return;
             _clipList.Children.Clear();
-            if (_clipHistory.Count == 0)
+            var items = _clipVault.Items;
+            if (items.Count == 0)
             {
                 var empty = new TextBlock();
-                empty.Text = "Copied text appears here for instant reuse";
+                empty.Text = "Copied images, files, links, and text appear here";
                 empty.Foreground = HaloTheme.Brush(HaloTheme.White55);
                 empty.FontFamily = new FontFamily("Segoe UI");
-                empty.FontSize = 12;
+                empty.FontSize = 11.5;
                 empty.HorizontalAlignment = HorizontalAlignment.Center;
-                empty.Margin = new Thickness(0, 28, 0, 0);
+                empty.Margin = new Thickness(0, 26, 0, 0);
                 _clipList.Children.Add(empty);
                 return;
             }
-            for (int i = 0; i < _clipHistory.Count && i < 3; i++)
+            for (int i = 0; i < items.Count && i < 10; i++)
             {
-                string snippet = _clipHistory[i];
-                string single = snippet.Replace("\r", " ").Replace("\n", " ");
+                ClipEntry entry = items[i];
                 var row = new Border();
                 row.CornerRadius = new CornerRadius(11);
                 row.Background = SurfaceFillBrush();
                 row.BorderBrush = SurfaceBorderBrush();
                 row.BorderThickness = new Thickness(_cfg.LiquidGlass ? 0.8 : 0.0);
-                row.Padding = new Thickness(10, 7, 10, 7);
+                row.Padding = new Thickness(8, 6, 10, 6);
                 row.Margin = new Thickness(0, 0, 0, 5);
                 row.Cursor = Cursors.Hand;
                 AttachPressSquish(row);
 
                 var rg = new Grid();
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+                // Left visual: real rounded thumbnail for images/screenshots, or crisp type badge for Files / Links / Text
+                if (entry.Kind == ClipKind.Image && entry.Thumb != null)
+                {
+                    var thumbBox = new Border();
+                    thumbBox.Width = 42;
+                    thumbBox.Height = 28;
+                    thumbBox.CornerRadius = new CornerRadius(6);
+                    thumbBox.Clip = new RectangleGeometry(new Rect(0, 0, 42, 28), 6, 6);
+                    thumbBox.Margin = new Thickness(0, 0, 9, 0);
+                    thumbBox.Background = HaloTheme.Brush(Color.FromArgb(40, 255, 255, 255));
+                    var img = new Image();
+                    img.Source = entry.Thumb;
+                    img.Stretch = Stretch.UniformToFill;
+                    thumbBox.Child = img;
+                    Grid.SetColumn(thumbBox, 0);
+                    rg.Children.Add(thumbBox);
+                }
+                else
+                {
+                    var badge = new Border();
+                    badge.CornerRadius = new CornerRadius(6);
+                    badge.Background = HaloTheme.Brush(entry.Kind == ClipKind.Link
+                        ? Color.FromArgb(60, 52, 199, 89)
+                        : Color.FromArgb(44, 255, 255, 255));
+                    badge.Padding = new Thickness(6, 2, 6, 2);
+                    badge.Margin = new Thickness(0, 0, 8, 0);
+                    badge.VerticalAlignment = VerticalAlignment.Center;
+                    var btb = new TextBlock();
+                    btb.Text = entry.Kind == ClipKind.Files ? "FILE" : (entry.Kind == ClipKind.Link ? "LINK" : "TXT");
+                    btb.Foreground = HaloTheme.Brush(HaloTheme.Ink);
+                    btb.FontFamily = new FontFamily("Segoe UI Semibold");
+                    btb.FontSize = 9;
+                    badge.Child = btb;
+                    Grid.SetColumn(badge, 0);
+                    rg.Children.Add(badge);
+                }
+
+                var textCol = new StackPanel();
+                textCol.VerticalAlignment = VerticalAlignment.Center;
                 var tb = new TextBlock();
-                tb.Text = single;
+                tb.Text = entry.Title;
                 tb.Foreground = HaloTheme.Brush(HaloTheme.Ink);
-                tb.FontFamily = new FontFamily("Segoe UI");
+                tb.FontFamily = new FontFamily("Segoe UI Semibold");
                 tb.FontSize = 11.5;
                 tb.TextTrimming = TextTrimming.CharacterEllipsis;
-                Grid.SetColumn(tb, 0);
-                rg.Children.Add(tb);
+                textCol.Children.Add(tb);
+
+                if (entry.Kind == ClipKind.Image || entry.Kind == ClipKind.Files)
+                {
+                    var sub = new TextBlock();
+                    sub.Text = entry.Subtitle;
+                    sub.Foreground = HaloTheme.Brush(HaloTheme.White55);
+                    sub.FontFamily = new FontFamily("Segoe UI");
+                    sub.FontSize = 10;
+                    textCol.Children.Add(sub);
+                }
+                Grid.SetColumn(textCol, 1);
+                rg.Children.Add(textCol);
 
                 var copyTag = new TextBlock();
                 copyTag.Text = "Copy";
@@ -2573,7 +2700,7 @@ namespace HaloPC
                 copyTag.FontSize = 10;
                 copyTag.Margin = new Thickness(8, 0, 0, 0);
                 copyTag.VerticalAlignment = VerticalAlignment.Center;
-                Grid.SetColumn(copyTag, 1);
+                Grid.SetColumn(copyTag, 2);
                 rg.Children.Add(copyTag);
 
                 row.Child = rg;
@@ -2582,17 +2709,17 @@ namespace HaloPC
                 row.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
                 {
                     if (IsClickGuarded()) { e.Handled = true; return; }
-                    try
+                    if (_clipVault.CopyBack(entry))
                     {
-                        _lastClipText = snippet;
-                        Clipboard.SetText(snippet);
-                        ShowHudMoment(HaloTheme.IcCheck, HaloTheme.Green, "Copied", -1, 1600);
+                        string msg = entry.Kind == ClipKind.Image ? "Image copied"
+                            : (entry.Kind == ClipKind.Files ? "Files copied" : "Copied");
+                        ShowHudMoment(HaloTheme.IcCheck, HaloTheme.Green, msg, -1, 1600);
                     }
-                    catch { }
                     e.Handled = true;
                 };
                 _clipList.Children.Add(row);
             }
+            if (_mode == IslandMode.Expanded && _tab == ActiveTab.Clip) UpdateSpringTargets(true);
         }
 
         private sealed class UniformGridLikeRow : Grid

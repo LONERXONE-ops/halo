@@ -15,6 +15,7 @@ $sources = @(
     (Join-Path $dir "HaloTheme.cs"),
     (Join-Path $dir "HaloConfig.cs"),
     (Join-Path $dir "HaloWidgets.cs"),
+    (Join-Path $dir "ClipboardVault.cs"),
     (Join-Path $dir "WindowsServices.cs"),
     (Join-Path $dir "IslandWindow.cs"),
     (Join-Path $dir "SettingsWindow.cs"),
@@ -38,6 +39,7 @@ Start-Sleep -Milliseconds 250
     /r:"$fx\System.Runtime.dll" `
     /r:"$fx\System.Threading.Tasks.dll" `
     /r:"$winmd\Windows.Foundation.winmd" `
+    /r:"$winmd\Windows.ApplicationModel.winmd" `
     /r:"$winmd\Windows.Media.winmd" `
     /r:"$winmd\Windows.Storage.winmd" `
     $sources

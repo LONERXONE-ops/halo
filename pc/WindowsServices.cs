@@ -913,6 +913,13 @@ namespace HaloPC
             return (GetAsyncKeyState(0x01) & 0x8000) != 0;
         }
 
+        public static Point GetCursorScreenPixels()
+        {
+            POINT pt;
+            if (GetCursorPos(out pt)) return new Point(pt.X, pt.Y);
+            return new Point(0, 0);
+        }
+
         public static bool IsTopCenterHover(Forms.Screen mon, int offsetX, int zoneHalfWidth, int topBandPx)
         {
             POINT pt;

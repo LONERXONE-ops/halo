@@ -596,13 +596,13 @@ namespace HaloPC
             var sizeStack = new StackPanel();
             sizeStack.Children.Add(MakeSectionTitle("Fine sizing & position"));
 
-            sizeStack.Children.Add(MakeHaloSlider("Compact pill width", _cfg.CompactWidth, 144, 240, "px", delegate(int v)
+            sizeStack.Children.Add(MakeHaloSlider("Compact pill width", _cfg.CompactWidth, 104, 220, "px", delegate(int v)
             {
                 _cfg.CompactWidth = v;
                 SaveAndApply(false);
                 _island.ShowPreviewCompact();
             }));
-            sizeStack.Children.Add(MakeHaloSlider("Compact pill height", _cfg.CompactHeight, 26, 40, "px", delegate(int v)
+            sizeStack.Children.Add(MakeHaloSlider("Compact pill height", _cfg.CompactHeight, 24, 40, "px", delegate(int v)
             {
                 _cfg.CompactHeight = v;
                 SaveAndApply(false);
