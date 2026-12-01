@@ -410,6 +410,20 @@ namespace HaloPC
             }
         }
 
+        public void RecoverAfterSystemChange()
+        {
+            PositionWindowOnMonitor();
+            ApplyVisualConfig();
+            ApplyShellFrame();
+            if (_mode != IslandMode.Hidden)
+            {
+                SystemTelemetry.EnsureTopmost(_hwnd);
+            }
+            if (!_wiggleTimer.IsEnabled) _wiggleTimer.Start();
+            if (!_fastTimer.IsEnabled) _fastTimer.Start();
+            if (!_slowTimer.IsEnabled) _slowTimer.Start();
+        }
+
         public void ShowPreviewCompact()
         {
             RevealFor(4500);
@@ -790,10 +804,19 @@ namespace HaloPC
 
         private double TargetExpandedHeight()
         {
-            if (_tab == ActiveTab.Media) return 188.0;
-            if (_tab == ActiveTab.Shelf) return _shelfFiles.Count > 2 ? 186.0 : 156.0;
-            if (_tab == ActiveTab.Hub) return 178.0;
-            return 174.0;
+            double floor = _tab == ActiveTab.Media ? 188.0
+                : (_tab == ActiveTab.Shelf ? (_shelfFiles.Count > 2 ? 192.0 : 162.0)
+                : (_tab == ActiveTab.Hub ? 194.0 : 182.0));
+            try
+            {
+                _expandedView.Measure(new Size(_cfg.ExpandedWidth, 500.0));
+                double measured = Math.Ceiling(_expandedView.DesiredSize.Height) + 6.0;
+                return Math.Max(floor, Math.Min(260.0, measured));
+            }
+            catch
+            {
+                return floor;
+            }
         }
 
         private void UpdateSpringTargets(bool growing)
@@ -821,7 +844,7 @@ namespace HaloPC
             {
                 double w = _cfg.CompactWidth;
                 if (_cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying)
-                    w = Math.Max(154.0, Math.Min(208.0, _cfg.CompactWidth));
+                    w = Math.Max(148.0, Math.Min(182.0, _cfg.CompactWidth));
                 double h = _cfg.CompactHeight;
                 _spW.To(w, growing ? k * 1.12 : k, z);
                 _spH.To(h, growing ? k : k * 1.14, growing ? z : Math.Max(z, 0.82));
@@ -1019,9 +1042,10 @@ namespace HaloPC
                 return;
             }
 
-            if (_cfg.TriggerMode == "Hover" && _mode == IslandMode.Hidden)
+            if ((_cfg.TriggerMode == "Hover" || _cfg.TriggerMode == "Smart") && _mode == IslandMode.Hidden)
             {
-                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 120, 12))
+                int band = _cfg.TriggerMode == "Hover" ? 12 : 3;
+                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 120, band))
                 {
                     RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
                     SetMode(IslandMode.Compact);
@@ -1443,10 +1467,10 @@ namespace HaloPC
             left.HorizontalAlignment = HorizontalAlignment.Left;
 
             artWrap = new Border();
-            artWrap.Width = 19;
-            artWrap.Height = 19;
-            artWrap.CornerRadius = new CornerRadius(9.5);
-            artWrap.ClipToBounds = true;
+            artWrap.Width = 20;
+            artWrap.Height = 20;
+            artWrap.CornerRadius = new CornerRadius(10);
+            artWrap.Clip = new EllipseGeometry(new Point(10, 10), 10, 10);
             artWrap.Background = HaloTheme.Brush(Color.FromArgb(40, 255, 255, 255));
             artWrap.Visibility = Visibility.Collapsed;
             art = new Image();
@@ -1576,17 +1600,17 @@ namespace HaloPC
             out Grid clipTab, out StackPanel clipList)
         {
             var root = new Grid();
-            root.Margin = new Thickness(16, 11, 16, 13);
+            root.Margin = new Thickness(16, 12, 16, 16);
             root.Visibility = Visibility.Collapsed;
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // --- TOP BAR: Compact Expandable Section Selector (no accidental taps!) + Minimal Ghost Actions ---
+            // --- TOP BAR: Redesigned Sleek Expandable Section Selector + Minimal Ghost Actions ---
             var topBar = new Grid();
-            topBar.Margin = new Thickness(0, 0, 0, 10);
+            topBar.Margin = new Thickness(0, 0, 0, 12);
 
             selectorShell = new Border();
-            selectorShell.CornerRadius = new CornerRadius(13);
+            selectorShell.CornerRadius = new CornerRadius(14);
             selectorShell.Padding = new Thickness(3);
             selectorShell.HorizontalAlignment = HorizontalAlignment.Left;
             selectorShell.VerticalAlignment = VerticalAlignment.Center;
@@ -1596,31 +1620,41 @@ namespace HaloPC
             var selContainer = new StackPanel();
             selContainer.Orientation = Orientation.Horizontal;
 
-            // Collapsed single compact pill: [ Icon Name ▾ ]
+            // Collapsed bespoke capsule: [ (● Icon) Name › ]
             selectorCollapsed = new StackPanel();
             selectorCollapsed.Orientation = Orientation.Horizontal;
             selectorCollapsed.VerticalAlignment = VerticalAlignment.Center;
-            selectorCollapsed.Margin = new Thickness(7, 2.5, 7, 2.5);
+            selectorCollapsed.Margin = new Thickness(2, 1, 8, 1);
 
+            var badgeCircle = new Border();
+            badgeCircle.Width = 20;
+            badgeCircle.Height = 20;
+            badgeCircle.CornerRadius = new CornerRadius(10);
+            badgeCircle.Background = HaloTheme.Brush(HaloTheme.Ink);
+            badgeCircle.Margin = new Thickness(0, 0, 6, 0);
             selectorCurIcon = new ContentControl();
-            selectorCurIcon.Margin = new Thickness(0, 0, 5, 0);
+            badgeCircle.Child = selectorCurIcon;
+
             selectorCurLabel = new TextBlock();
             selectorCurLabel.Foreground = HaloTheme.Brush(HaloTheme.Ink);
             selectorCurLabel.FontFamily = new FontFamily("Segoe UI Semibold");
             selectorCurLabel.FontSize = 11.5;
             selectorCurLabel.VerticalAlignment = VerticalAlignment.Center;
+
             var chev = new TextBlock();
-            chev.Text = "▾";
+            chev.Text = "›";
             chev.Foreground = HaloTheme.Brush(HaloTheme.White55);
-            chev.FontSize = 10;
-            chev.Margin = new Thickness(5, 0, 0, 0);
+            chev.FontFamily = new FontFamily("Segoe UI Semibold");
+            chev.FontSize = 13;
+            chev.Margin = new Thickness(6, -1, 0, 0);
             chev.VerticalAlignment = VerticalAlignment.Center;
-            selectorCollapsed.Children.Add(selectorCurIcon);
+
+            selectorCollapsed.Children.Add(badgeCircle);
             selectorCollapsed.Children.Add(selectorCurLabel);
             selectorCollapsed.Children.Add(chev);
             selContainer.Children.Add(selectorCollapsed);
 
-            // Expanded 4-section selector strip (revealed cleanly on click/hover of the compact pill!)
+            // Expanded 4-section selector drawer (glides open smoothly on click!)
             selectorExpanded = new StackPanel();
             selectorExpanded.Orientation = Orientation.Horizontal;
             selectorExpanded.Visibility = Visibility.Collapsed;
@@ -1712,8 +1746,8 @@ namespace HaloPC
             var artBox = new Border();
             artBox.Width = 54;
             artBox.Height = 54;
-            artBox.CornerRadius = new CornerRadius(14);
-            artBox.ClipToBounds = true;
+            artBox.CornerRadius = new CornerRadius(27);
+            artBox.Clip = new EllipseGeometry(new Point(27, 27), 27, 27);
             _glassSurfaces.Add(artBox);
             var artGrid = new Grid();
             mediaArt = new Image();
@@ -1721,8 +1755,13 @@ namespace HaloPC
             mediaArt.Visibility = Visibility.Collapsed;
             mediaArtPh = new Border();
             mediaArtPh.Child = HaloTheme.Icon(HaloTheme.IcNote, 22, HaloTheme.White70);
+            var artRing = new Ellipse();
+            artRing.Stroke = HaloTheme.Brush(Color.FromArgb(60, 255, 255, 255));
+            artRing.StrokeThickness = 1.0;
+            artRing.IsHitTestVisible = false;
             artGrid.Children.Add(mediaArtPh);
             artGrid.Children.Add(mediaArt);
+            artGrid.Children.Add(artRing);
             artBox.Child = artGrid;
             Grid.SetColumn(artBox, 0);
             mediaRow1.Children.Add(artBox);
@@ -2145,8 +2184,9 @@ namespace HaloPC
         private Border MakeSelectorOption(ActiveTab tab, string iconPath, string title)
         {
             var b = new Border();
-            b.CornerRadius = new CornerRadius(10);
-            b.Padding = new Thickness(8, 3.5, 9, 3.5);
+            b.CornerRadius = new CornerRadius(11);
+            b.Padding = new Thickness(9, 4, 10, 4);
+            b.Margin = new Thickness(1, 0, 1, 0);
             b.Cursor = Cursors.Hand;
             AttachPressSquish(b);
 
@@ -2165,6 +2205,8 @@ namespace HaloPC
             sp.Children.Add(tb);
             b.Child = sp;
 
+            b.MouseEnter += delegate { if (_tab != tab) b.Background = SurfaceHoverBrush(); };
+            b.MouseLeave += delegate { if (_tab != tab) b.Background = Brushes.Transparent; };
             b.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (IsClickGuarded()) { e.Handled = true; return; }
@@ -2184,11 +2226,13 @@ namespace HaloPC
                 _selectorCollapsed.Visibility = Visibility.Collapsed;
                 _selectorExpanded.Visibility = Visibility.Visible;
                 _headerRightBadge.Visibility = Visibility.Collapsed;
-                var anim = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(160))
-                {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                };
-                _selectorExpanded.BeginAnimation(OpacityProperty, anim);
+                var sc = new ScaleTransform(0.84, 1.0);
+                _selectorExpanded.RenderTransformOrigin = new Point(0.0, 0.5);
+                _selectorExpanded.RenderTransform = sc;
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                var dur = TimeSpan.FromMilliseconds(185);
+                _selectorExpanded.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, dur) { EasingFunction = ease });
+                sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.84, 1.0, dur) { EasingFunction = ease });
             }
             else
             {
@@ -2214,7 +2258,7 @@ namespace HaloPC
                 : (tab == ActiveTab.Shelf ? "Shelf"
                 : (tab == ActiveTab.Hub ? "Hub" : "Clip"));
 
-            _selectorCurIcon.Content = HaloTheme.Icon(curIcon, 11.5, HaloTheme.Ink);
+            _selectorCurIcon.Content = HaloTheme.Icon(curIcon, 10.5, HaloTheme.Black);
             _selectorCurLabel.Text = curName;
             _headerRightBadge.Text = (tab == ActiveTab.Media && _media.Current != null && _media.Current.HasSession)
                 ? _media.Current.SourceApp : "";

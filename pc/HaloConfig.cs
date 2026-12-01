@@ -29,10 +29,10 @@ namespace HaloPC
         public int MotionSpeed = 1;                // 0 Relaxed, 1 Normal, 2 Quick
         public int MotionBounce = 1;               // 0 Subtle, 1 Normal, 2 Bouncy
 
-        // Fine Sizing & Position (razor-sleek defaults)
-        public int CompactWidth = 176;             // 144..240
+        // Fine Sizing & Position (compact & well-proportioned defaults)
+        public int CompactWidth = 166;             // 144..240
         public int CompactHeight = 30;             // 26..40
-        public int ExpandedWidth = 384;            // 340..450
+        public int ExpandedWidth = 372;            // 340..450
         public int OffsetX = 0;                    // -320..320
         public int OffsetY = 8;                    // 0..34
 
@@ -161,9 +161,9 @@ namespace HaloPC
             AlbumArtBackdrop = true;
             MotionSpeed = 1;
             MotionBounce = 1;
-            CompactWidth = 176;
+            CompactWidth = 166;
             CompactHeight = 30;
-            ExpandedWidth = 388;
+            ExpandedWidth = 372;
             OffsetX = 0;
             OffsetY = 8;
             CameraPosition = "Center";

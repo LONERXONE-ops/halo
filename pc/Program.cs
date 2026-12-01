@@ -2,7 +2,9 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
+using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 
 namespace HaloPC
@@ -10,17 +12,34 @@ namespace HaloPC
     public static class Program
     {
         private static Mutex _singleInstance;
+        private static EventWaitHandle _wakeEvent;
         private static Forms.NotifyIcon _tray;
 
         [STAThread]
         public static void Main(string[] args)
         {
+            const string wakeName = "Local\\LONERXONE_HaloPC_WakeEvent";
             bool createdNew;
-            _singleInstance = new Mutex(true, "Global\\LONERXONE_HaloPC_SingleInstance", out createdNew);
+            _singleInstance = new Mutex(true, "Local\\LONERXONE_HaloPC_SingleInstance", out createdNew);
             if (!createdNew)
             {
+                // Already running quietly in the background: wake it up to show Settings & reveal the island!
+                try
+                {
+                    using (var ev = EventWaitHandle.OpenExisting(wakeName))
+                    {
+                        ev.Set();
+                    }
+                }
+                catch { }
                 return;
             }
+
+            // Global crash shields so Halo stays alive 24/7 in the background
+            TaskScheduler.UnobservedTaskException += delegate(object s, UnobservedTaskExceptionEventArgs e)
+            {
+                e.SetObserved();
+            };
 
             var app = new Application();
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
@@ -44,6 +63,7 @@ namespace HaloPC
             {
                 try
                 {
+                    if (_wakeEvent != null) _wakeEvent.Close();
                     if (_tray != null)
                     {
                         _tray.Visible = false;
@@ -63,6 +83,59 @@ namespace HaloPC
             settings = new SettingsWindow(cfg, island, quit);
 
             SetupTray(island, settings, quit);
+
+            // Background wake listener: re-opening HaloPC.exe wakes the existing background app cleanly
+            try
+            {
+                _wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, wakeName);
+                var wakeThread = new Thread(delegate()
+                {
+                    try
+                    {
+                        while (_wakeEvent.WaitOne())
+                        {
+                            app.Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                if (settings != null) settings.OpenToPage(0);
+                                if (island != null) island.ShowPreviewCompact();
+                            }));
+                        }
+                    }
+                    catch { }
+                });
+                wakeThread.IsBackground = true;
+                wakeThread.Start();
+            }
+            catch { }
+
+            // Auto-recover after sleep, lock/unlock, or display changes so Halo never disappears!
+            SystemEvents.PowerModeChanged += delegate(object s, PowerModeChangedEventArgs e)
+            {
+                if (e.Mode == PowerModes.Resume)
+                {
+                    app.Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (island != null) island.RecoverAfterSystemChange();
+                    }));
+                }
+            };
+            SystemEvents.DisplaySettingsChanged += delegate
+            {
+                app.Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (island != null) island.RecoverAfterSystemChange();
+                }));
+            };
+            SystemEvents.SessionSwitch += delegate(object s, SessionSwitchEventArgs e)
+            {
+                if (e.Reason == SessionSwitchReason.SessionUnlock)
+                {
+                    app.Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (island != null) island.RecoverAfterSystemChange();
+                    }));
+                }
+            };
 
             island.Show();
 
@@ -92,7 +165,7 @@ namespace HaloPC
         private static void SetupTray(IslandWindow island, SettingsWindow settings, Action quit)
         {
             _tray = new Forms.NotifyIcon();
-            _tray.Text = "Halo for PC (Click for Settings)";
+            _tray.Text = "Halo for PC (Running in background)";
             _tray.Icon = BuildHaloTrayIcon();
             _tray.Visible = true;
 
@@ -115,9 +188,6 @@ namespace HaloPC
             };
         }
 
-        /// <summary>
-        /// Draws mobile Halo's angel-halo-over-pill mark natively as a crisp 32x32 taskbar tray icon.
-        /// </summary>
         private static Icon BuildHaloTrayIcon()
         {
             using (var bmp = new Bitmap(32, 32))
