@@ -30,16 +30,29 @@ object Controls {
         Def("rotate", R.drawable.ic_rotate, "Auto rotate"),
         Def("location", R.drawable.ic_location, "Location", listOf("location")),
         Def("hotspot", R.drawable.ic_hotspot, "Hotspot", listOf("mobile hotspot", "hotspot")),
+        Def("siphon", R.drawable.ic_download, "Download"),
     )
 
     const val KEY = "nc_controls"
     const val MAX = 4
     private const val DEFAULT = "data,screenshot,record,bluetooth"
 
-    fun chosenIds(c: Context): List<String> =
-        Prefs.get(c).getString(KEY, DEFAULT)!!.split(',').filter { id -> ALL.any { it.id == id } }.distinct().take(MAX)
+    /** Controls currently available on this phone (Download appears only when SIPHON is installed). */
+    fun available(c: Context): List<Def> =
+        ALL.filter { it.id != "siphon" || SiphonLink.isInstalled(c) }
 
-    fun chosen(c: Context): List<Def> = chosenIds(c).mapNotNull { id -> ALL.firstOrNull { it.id == id } }
+    fun chosenIds(c: Context): List<String> {
+        val avail = available(c)
+        return Prefs.get(c).getString(KEY, DEFAULT)!!.split(',')
+            .filter { id -> avail.any { it.id == id } }
+            .distinct()
+            .take(MAX)
+    }
+
+    fun chosen(c: Context): List<Def> {
+        val avail = available(c)
+        return chosenIds(c).mapNotNull { id -> avail.firstOrNull { it.id == id } }
+    }
 
     fun set(c: Context, ids: List<String>) {
         Prefs.get(c).edit().putString(KEY, ids.take(MAX).joinToString(",")).apply()

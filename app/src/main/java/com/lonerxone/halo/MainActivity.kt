@@ -534,7 +534,7 @@ class MainActivity : Activity() {
             setPadding(dp(2), 0, dp(2), dp(12))
         })
         val grid = android.widget.GridLayout(this).apply { columnCount = 2 }
-        for (d in Controls.ALL) {
+        for (d in Controls.available(this)) {
             val pos = chosen.indexOf(d.id)
             val on = pos >= 0
             val cell = LinearLayout(this).apply {

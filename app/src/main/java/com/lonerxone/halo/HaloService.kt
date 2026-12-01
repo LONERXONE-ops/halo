@@ -1074,6 +1074,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
             "screenshot" -> main.postDelayed({ performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT) }, 450L)
             "torch" -> if (IslandStore.torch != null) torchOff() else torchOn()
             "record" -> recordTap()
+            "siphon" -> main.postDelayed({ SiphonDropActivity.launch(this) }, 160L)
             "dnd" -> if (nm.isNotificationPolicyAccessGranted) {
                 nm.setInterruptionFilter(if (dndOn()) NotificationManager.INTERRUPTION_FILTER_ALL else NotificationManager.INTERRUPTION_FILTER_PRIORITY)
             } else {

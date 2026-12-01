@@ -48,6 +48,7 @@
 
     <queries>
         <package android:name="com.lonerxone.halo.launcher" />
+        <package android:name="com.lonerxone.siphon" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -73,6 +74,15 @@
 
         <activity
             android:name=".NotificationActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTask"
+            android:theme="@style/Halo.Sheet"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".SiphonDropActivity"
             android:exported="false"
             android:excludeFromRecents="true"
             android:taskAffinity=""
