@@ -365,12 +365,12 @@ namespace HaloPC
             _wiggleTimer.Start();
 
             _fastTimer = new DispatcherTimer();
-            _fastTimer.Interval = TimeSpan.FromMilliseconds(32);
+            _fastTimer.Interval = TimeSpan.FromMilliseconds(16);
             _fastTimer.Tick += OnFastTick;
             _fastTimer.Start();
 
             _slowTimer = new DispatcherTimer();
-            _slowTimer.Interval = TimeSpan.FromMilliseconds(1000);
+            _slowTimer.Interval = TimeSpan.FromMilliseconds(500);
             _slowTimer.Tick += OnSlowTick;
             _slowTimer.Start();
 
@@ -659,11 +659,11 @@ namespace HaloPC
                     _ambientWaves.WaveColor = Lighten(c, 0.35);
                 }
                 double targetMix = _wallpaperImg.Source != null ? 0.78 : 1.0;
-                _spCoverMix.To(targetMix, 130.0, 1.0); // calm critically damped mobile Halo fade-in!
+                _spCoverMix.To(targetMix, 320.0, 1.0);
             }
             else
             {
-                _spCoverMix.To(0.0, 160.0, 1.0);
+                _spCoverMix.To(0.0, 380.0, 1.0);
             }
         }
 
@@ -705,7 +705,7 @@ namespace HaloPC
             if (prev != null)
             {
                 var captured = prev;
-                var fadeOut = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(85))
+                var fadeOut = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(45))
                 {
                     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
                 };
@@ -723,7 +723,7 @@ namespace HaloPC
                 return;
             }
 
-            // Prepare incoming view hidden until the shell morph crosses 35% progress (exact mobile Halo REVEAL_AT!)
+            // Prepare incoming view hidden until the shell morph crosses 22% progress
             nextView.BeginAnimation(OpacityProperty, null);
             nextView.Opacity = 0.0;
             nextView.Visibility = Visibility.Visible;
@@ -735,20 +735,20 @@ namespace HaloPC
             if (el == null) return;
             el.Visibility = Visibility.Visible;
             var tg = new TransformGroup();
-            var sc = new ScaleTransform(0.96, 0.96);
-            var tr = new TranslateTransform(0, _mode == IslandMode.Expanded ? -7.0 : -3.0);
+            var sc = new ScaleTransform(0.97, 0.97);
+            var tr = new TranslateTransform(0, _mode == IslandMode.Expanded ? -4.0 : -2.0);
             tg.Children.Add(sc);
             tg.Children.Add(tr);
             el.RenderTransformOrigin = new Point(0.5, 0.0);
             el.RenderTransform = tg;
 
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            var dur = TimeSpan.FromMilliseconds(_mode == IslandMode.Expanded ? 230 : 175);
+            var dur = TimeSpan.FromMilliseconds(_mode == IslandMode.Expanded ? 125 : 95);
 
             el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, dur) { EasingFunction = ease });
             tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(tr.Y, 0.0, dur) { EasingFunction = ease });
-            sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.96, 1.0, dur) { EasingFunction = ease });
-            sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.96, 1.0, dur) { EasingFunction = ease });
+            sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.97, 1.0, dur) { EasingFunction = ease });
+            sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.97, 1.0, dur) { EasingFunction = ease });
         }
 
         private static void AttachPressSquish(FrameworkElement el)
@@ -758,7 +758,7 @@ namespace HaloPC
             el.RenderTransform = sc;
             el.PreviewMouseLeftButtonDown += delegate
             {
-                var down = new DoubleAnimation(0.90, TimeSpan.FromMilliseconds(65))
+                var down = new DoubleAnimation(0.91, TimeSpan.FromMilliseconds(45))
                 {
                     EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
                 };
@@ -767,16 +767,16 @@ namespace HaloPC
             };
             el.PreviewMouseLeftButtonUp += delegate
             {
-                var up = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(240))
+                var up = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(145))
                 {
-                    EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.48 }
+                    EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.42 }
                 };
                 sc.BeginAnimation(ScaleTransform.ScaleXProperty, up);
                 sc.BeginAnimation(ScaleTransform.ScaleYProperty, up);
             };
             el.MouseLeave += delegate
             {
-                var back = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(160));
+                var back = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(100));
                 sc.BeginAnimation(ScaleTransform.ScaleXProperty, back);
                 sc.BeginAnimation(ScaleTransform.ScaleYProperty, back);
             };
@@ -850,10 +850,10 @@ namespace HaloPC
         {
             double speed = HaloTheme.SpeedMultiplier(_cfg.MotionSpeed);
             double bounce = HaloTheme.BounceDelta(_cfg.MotionBounce);
-            // Balanced crisp desktop spring curve (snappy response without twitchiness)
-            double k = (_mode == IslandMode.HudPop ? 720.0 : 640.0) * speed;
-            double z = ((growing ? 0.60 : 0.76) + bounce);
-            if (z < 0.42) z = 0.42;
+            // High-speed fluid spring curve for instant, snappy island morphing
+            double k = (_mode == IslandMode.HudPop ? HaloTheme.StiffMoment : HaloTheme.Stiff) * speed;
+            double z = ((growing ? HaloTheme.DampGrow : HaloTheme.DampShrink) + bounce);
+            if (z < 0.44) z = 0.44;
             if (z > 0.96) z = 0.96;
 
             bool notch = _cfg.IslandStyle == "Notch";
@@ -922,7 +922,7 @@ namespace HaloPC
             if (_spAlpha.Step(dt)) moving = true;
             bool coverMoving = _spCoverMix.Step(dt);
 
-            if (_pendingRevealView != null && (ShapeProgress() >= 0.35 || !moving))
+            if (_pendingRevealView != null && (ShapeProgress() >= 0.22 || !moving))
             {
                 UIElement v = _pendingRevealView;
                 _pendingRevealView = null;
@@ -1070,12 +1070,12 @@ namespace HaloPC
 
             if ((_cfg.TriggerMode == "Hover" || _cfg.TriggerMode == "Smart") && _mode == IslandMode.Hidden && !SystemTelemetry.IsLeftMouseDown())
             {
-                int band = _cfg.TriggerMode == "Hover" ? 10 : 5;
-                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 120, band))
+                int band = _cfg.TriggerMode == "Hover" ? 12 : 7;
+                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 132, band))
                 {
                     long now = Environment.TickCount;
                     if (_edgeDwellStartMs == 0) _edgeDwellStartMs = now;
-                    else if ((now - _edgeDwellStartMs) >= 110)
+                    else if ((now - _edgeDwellStartMs) >= 55)
                     {
                         _edgeDwellStartMs = 0;
                         RevealFor(Math.Max(4200, _cfg.AutoHideSeconds * 1000));
@@ -1138,24 +1138,24 @@ namespace HaloPC
                 }
             }
 
-            // Balanced hover-to-expand (235ms responsive dwell; only resets on fast >28px cursor sweep!)
+            // Fast responsive hover-to-expand (145ms dwell; only resets on fast >34px cursor sweep!)
             if (_mode == IslandMode.Compact && _isPointerInside && !_cameraGuideActive && _hoverStartMs > 0)
             {
                 Point curPt = SystemTelemetry.GetCursorScreenPixels();
-                if (Math.Abs(curPt.X - _hoverStartCursor.X) > 28 || Math.Abs(curPt.Y - _hoverStartCursor.Y) > 28)
+                if (Math.Abs(curPt.X - _hoverStartCursor.X) > 34 || Math.Abs(curPt.Y - _hoverStartCursor.Y) > 34)
                 {
                     _hoverStartMs = now;
                     _hoverStartCursor = curPt;
                 }
-                else if ((now - _hoverStartMs) >= 235)
+                else if ((now - _hoverStartMs) >= 145)
                 {
                     _hoverStartMs = 0;
-                    _ignoreClicksUntilMs = now + 180;
+                    _ignoreClicksUntilMs = now + 120;
                     SetMode(IslandMode.Expanded);
                 }
             }
 
-            // Balanced grace zone (18px around Expanded + 560ms calm delay)
+            // Crisp leave grace (14px around Expanded + 340ms swift tuck-away)
             if (_mode == IslandMode.Expanded && !_pinned && !_draggingFileOver)
             {
                 if (_isPointerInside || IsCursorNearExpanded())
@@ -1165,7 +1165,7 @@ namespace HaloPC
                 else
                 {
                     if (_leaveStartMs == 0) _leaveStartMs = now;
-                    else if ((now - _leaveStartMs) > 560)
+                    else if ((now - _leaveStartMs) > 340)
                     {
                         _leaveStartMs = 0;
                         if (ShouldStayCompact()) SetMode(IslandMode.Compact);
@@ -1223,9 +1223,9 @@ namespace HaloPC
                 double dpiX = GetDpiX();
                 double dpiY = GetDpiY();
                 double cx = (Left + Width / 2.0) * dpiX;
-                double halfW = (_spW.Value / 2.0 + 18.0) * dpiX;
-                double top = (Top + _spY.Value - 12.0) * dpiY;
-                double bottom = (Top + _spY.Value + _spH.Value + 18.0) * dpiY;
+                double halfW = (_spW.Value / 2.0 + 14.0) * dpiX;
+                double top = (Top + _spY.Value - 10.0) * dpiY;
+                double bottom = (Top + _spY.Value + _spH.Value + 14.0) * dpiY;
                 return pt.X >= (cx - halfW) && pt.X <= (cx + halfW) && pt.Y >= top && pt.Y <= bottom;
             }
             catch
@@ -1410,9 +1410,11 @@ namespace HaloPC
             TimeSpan pos = m.Position;
             if (m.IsPlaying)
             {
-                pos = pos + (DateTime.UtcNow - m.LastUpdatedUtc);
-                if (pos > m.Duration) pos = m.Duration;
+                double elapsedSec = (DateTime.UtcNow - m.LastUpdatedUtc).TotalSeconds * m.PlaybackRate;
+                if (elapsedSec > 0.0) pos = pos + TimeSpan.FromSeconds(elapsedSec);
             }
+            if (pos < TimeSpan.Zero) pos = TimeSpan.Zero;
+            if (pos > m.Duration) pos = m.Duration;
             TimeSpan rem = m.Duration - pos;
             if (rem < TimeSpan.Zero) rem = TimeSpan.Zero;
             _mediaElapsedText.Text = FormatTime(pos);
@@ -2307,7 +2309,7 @@ namespace HaloPC
                 _selectorExpanded.RenderTransformOrigin = new Point(0.0, 0.5);
                 _selectorExpanded.RenderTransform = sc;
                 var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-                var dur = TimeSpan.FromMilliseconds(185);
+                var dur = TimeSpan.FromMilliseconds(105);
                 _selectorExpanded.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, dur) { EasingFunction = ease });
                 sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.84, 1.0, dur) { EasingFunction = ease });
             }
@@ -2316,7 +2318,7 @@ namespace HaloPC
                 _selectorExpanded.Visibility = Visibility.Collapsed;
                 _selectorCollapsed.Visibility = Visibility.Visible;
                 _headerRightBadge.Visibility = Visibility.Visible;
-                var anim = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(140));
+                var anim = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(80));
                 _selectorCollapsed.BeginAnimation(OpacityProperty, anim);
             }
         }
@@ -2427,8 +2429,8 @@ namespace HaloPC
 
         private void OnIslandMouseWheel(object sender, MouseWheelEventArgs e)
         {
-            // Balanced guard: ignore accidental scroll flick until pointer rests >= 110ms
-            if ((Environment.TickCount - _pointerEnterMs) < 110) return;
+            // Fast guard: ignore accidental scroll flick until pointer rests >= 60ms
+            if ((Environment.TickCount - _pointerEnterMs) < 60) return;
 
             if (_mode == IslandMode.Compact || _mode == IslandMode.HudPop)
             {

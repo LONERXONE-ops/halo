@@ -28,6 +28,7 @@ namespace HaloPC
         public Color AccentColor = Color.FromRgb(255, 255, 255);
         public TimeSpan Position = TimeSpan.Zero;
         public TimeSpan Duration = TimeSpan.Zero;
+        public double PlaybackRate = 1.0;
         public DateTime LastUpdatedUtc = DateTime.UtcNow;
     }
 
@@ -50,6 +51,16 @@ namespace HaloPC
         private BitmapSource _cachedBlurArt;
         private Color _cachedAccent = Color.FromRgb(255, 255, 255);
         private bool _busy;
+
+        // Calibrated timeline state (prevents stale SMTC Position snapshots from resetting the song timer!)
+        private string _calTrackKey = "";
+        private long _calRawPosTicks = -1;
+        private DateTime _calRawTlUtc = DateTime.MinValue;
+        private TimeSpan _calBasePos = TimeSpan.Zero;
+        private DateTime _calAnchorUtc = DateTime.UtcNow;
+        private bool _calWasPlaying = false;
+        private double _calRate = 1.0;
+        private long _seekLockUntilMs = 0;
 
         public MediaState Current = new MediaState();
 
@@ -99,27 +110,38 @@ namespace HaloPC
                 var playback = session.GetPlaybackInfo();
                 bool playing = playback != null &&
                     playback.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                double rate = 1.0;
+                if (playback != null && playback.PlaybackRate.HasValue)
+                {
+                    double r = playback.PlaybackRate.Value;
+                    if (r >= 0.25 && r <= 4.0) rate = r;
+                }
 
                 var timeline = session.GetTimelineProperties();
-                TimeSpan pos = TimeSpan.Zero;
+                TimeSpan rawPos = TimeSpan.Zero;
                 TimeSpan dur = TimeSpan.Zero;
+                DateTime rawTlUtc = DateTime.MinValue;
                 if (timeline != null)
                 {
                     dur = timeline.EndTime - timeline.StartTime;
-                    pos = timeline.Position - timeline.StartTime;
+                    rawPos = timeline.Position - timeline.StartTime;
                     if (dur < TimeSpan.Zero) dur = TimeSpan.Zero;
-                    if (pos < TimeSpan.Zero) pos = TimeSpan.Zero;
-                    if (dur > TimeSpan.Zero && pos > dur) pos = dur;
+                    if (rawPos < TimeSpan.Zero) rawPos = TimeSpan.Zero;
+                    if (dur > TimeSpan.Zero && rawPos > dur) rawPos = dur;
+                    if (timeline.LastUpdatedTime != DateTimeOffset.MinValue && timeline.LastUpdatedTime.Year > 2000)
+                        rawTlUtc = timeline.LastUpdatedTime.UtcDateTime;
                 }
 
                 var props = await ToTask(session.TryGetMediaPropertiesAsync());
                 if (props == null)
                 {
+                    CalibrateTimeline(_calTrackKey, rawPos, dur, rawTlUtc, playing, rate);
                     Current.HasSession = true;
                     Current.IsPlaying = playing;
-                    Current.Position = pos;
+                    Current.Position = _calBasePos;
                     Current.Duration = dur;
-                    Current.LastUpdatedUtc = DateTime.UtcNow;
+                    Current.PlaybackRate = _calRate;
+                    Current.LastUpdatedUtc = _calAnchorUtc;
                     return;
                 }
 
@@ -127,6 +149,8 @@ namespace HaloPC
                 string artist = props.Artist ?? "";
                 string app = session.SourceAppUserModelId ?? "";
                 string artKey = title + "|" + artist + "|" + app;
+
+                CalibrateTimeline(artKey, rawPos, dur, rawTlUtc, playing, rate);
 
                 if (artKey != _lastArtKey)
                 {
@@ -159,9 +183,10 @@ namespace HaloPC
                 next.AlbumArt = _cachedArt;
                 next.BlurredAlbumArt = _cachedBlurArt;
                 next.AccentColor = _cachedAccent;
-                next.Position = pos;
+                next.Position = _calBasePos;
                 next.Duration = dur;
-                next.LastUpdatedUtc = DateTime.UtcNow;
+                next.PlaybackRate = _calRate;
+                next.LastUpdatedUtc = _calAnchorUtc;
                 Current = next;
             }
             catch
@@ -173,6 +198,80 @@ namespace HaloPC
             }
         }
 
+        private void CalibrateTimeline(string trackKey, TimeSpan rawPos, TimeSpan dur, DateTime rawTlUtc, bool playing, double rate)
+        {
+            DateTime now = DateTime.UtcNow;
+            bool trackChanged = !string.Equals(trackKey, _calTrackKey, StringComparison.Ordinal);
+
+            // Compute current live estimated position before mutating calibration state
+            TimeSpan estPos = _calBasePos;
+            if (_calWasPlaying)
+            {
+                double dtSec = (now - _calAnchorUtc).TotalSeconds * _calRate;
+                if (dtSec > 0.0) estPos = estPos + TimeSpan.FromSeconds(dtSec);
+                if (dur > TimeSpan.Zero && estPos > dur) estPos = dur;
+            }
+
+            // Respect fresh user scrub for 1200ms so stale SMTC polls never snap the thumb back
+            if (!trackChanged && Environment.TickCount < _seekLockUntilMs)
+            {
+                _calRate = rate;
+                _calWasPlaying = playing;
+                return;
+            }
+
+            bool tlUtcValid = rawTlUtc != DateTime.MinValue
+                && (now - rawTlUtc).TotalSeconds >= -3.0
+                && (now - rawTlUtc).TotalSeconds <= Math.Max(30.0, dur.TotalSeconds + 30.0);
+
+            bool tlUpdated = rawTlUtc != _calRawTlUtc || Math.Abs(rawPos.Ticks - _calRawPosTicks) > TimeSpan.FromMilliseconds(350).Ticks;
+
+            if (trackChanged)
+            {
+                _calTrackKey = trackKey;
+                _calRawPosTicks = rawPos.Ticks;
+                _calRawTlUtc = rawTlUtc;
+                _calRate = rate;
+                _calWasPlaying = playing;
+                _calBasePos = rawPos;
+                _calAnchorUtc = (playing && tlUtcValid) ? rawTlUtc : now;
+                return;
+            }
+
+            if (tlUpdated)
+            {
+                _calRawPosTicks = rawPos.Ticks;
+                _calRawTlUtc = rawTlUtc;
+                _calBasePos = rawPos;
+                _calAnchorUtc = (playing && tlUtcValid) ? rawTlUtc : now;
+                _calRate = rate;
+                _calWasPlaying = playing;
+                return;
+            }
+
+            // No new timeline snapshot from the player — handle play/pause/rate transitions smoothly
+            if (_calWasPlaying && !playing)
+            {
+                // Just paused: freeze cleanly at current live position
+                _calBasePos = estPos;
+                _calAnchorUtc = now;
+            }
+            else if (!_calWasPlaying && playing)
+            {
+                // Just resumed without a fresh SMTC timestamp: resume smoothly from frozen position
+                _calAnchorUtc = now;
+            }
+            else if (playing && Math.Abs(rate - _calRate) > 0.01)
+            {
+                // Playback speed changed (e.g. YouTube 1x -> 1.5x): re-anchor at current live position
+                _calBasePos = estPos;
+                _calAnchorUtc = now;
+            }
+
+            _calRate = rate;
+            _calWasPlaying = playing;
+        }
+
         public async void TogglePlayPause()
         {
             try
@@ -180,6 +279,8 @@ namespace HaloPC
                 if (_current != null)
                 {
                     await ToTask(_current.TryTogglePlayPauseAsync());
+                    await Task.Delay(120);
+                    await PollAsync();
                     return;
                 }
             }
@@ -194,6 +295,8 @@ namespace HaloPC
                 if (_current != null)
                 {
                     await ToTask(_current.TrySkipNextAsync());
+                    await Task.Delay(180);
+                    await PollAsync();
                     return;
                 }
             }
@@ -208,6 +311,8 @@ namespace HaloPC
                 if (_current != null)
                 {
                     await ToTask(_current.TrySkipPreviousAsync());
+                    await Task.Delay(180);
+                    await PollAsync();
                     return;
                 }
             }
@@ -225,10 +330,14 @@ namespace HaloPC
                 TimeSpan dur = tl.EndTime - tl.StartTime;
                 if (dur.TotalSeconds <= 1.0) return;
                 double f = Math.Max(0.0, Math.Min(1.0, fraction));
-                long targetTicks = tl.StartTime.Ticks + (long)(dur.Ticks * f);
+                TimeSpan targetOffset = TimeSpan.FromTicks((long)(dur.Ticks * f));
+                long targetTicks = tl.StartTime.Ticks + targetOffset.Ticks;
+                _calBasePos = targetOffset;
+                _calAnchorUtc = DateTime.UtcNow;
+                _seekLockUntilMs = Environment.TickCount + 1200;
+                Current.Position = targetOffset;
+                Current.LastUpdatedUtc = _calAnchorUtc;
                 await ToTask(_current.TryChangePlaybackPositionAsync(targetTicks));
-                Current.Position = TimeSpan.FromTicks((long)(dur.Ticks * f));
-                Current.LastUpdatedUtc = DateTime.UtcNow;
             }
             catch { }
         }
@@ -605,24 +714,24 @@ namespace HaloPC
             if (!GetCursorPos(out pt)) return false;
             var b = mon.Bounds;
 
-            int topBand = 46;
-            int minTravel = 24;
+            int topBand = 54;
+            int minTravel = 18;
             int reqReversals = 1;
-            int windowMs = 520;
+            int windowMs = 460;
 
             if (sensitivity == "Balanced")
             {
-                topBand = 38;
-                minTravel = 36;
+                topBand = 44;
+                minTravel = 28;
                 reqReversals = 2;
-                windowMs = 580;
+                windowMs = 520;
             }
             else if (sensitivity == "Gentle")
             {
-                topBand = 32;
-                minTravel = 52;
+                topBand = 36;
+                minTravel = 42;
                 reqReversals = 2;
-                windowMs = 640;
+                windowMs = 580;
             }
 
             bool inBand = pt.X >= b.Left && pt.X <= b.Right && pt.Y >= b.Top && pt.Y <= b.Top + topBand;
@@ -634,7 +743,7 @@ namespace HaloPC
                 return false;
             }
 
-            if ((now - _lastWiggleFireMs) < 340) return false;
+            if ((now - _lastWiggleFireMs) < 220) return false;
 
             _samples.Enqueue(new WiggleSample { X = pt.X, TimeMs = now });
             while (_samples.Count > 0 && (now - _samples.Peek().TimeMs) > windowMs)
@@ -674,8 +783,8 @@ namespace HaloPC
                 }
                 else
                 {
-                    // Count as a real reversal once the prior leg moved at least 8px
-                    if (legTravel >= 8)
+                    // Count as a real reversal once the prior leg moved at least 6px
+                    if (legTravel >= 6)
                     {
                         reversals++;
                         dir = curDir;
@@ -684,8 +793,8 @@ namespace HaloPC
                 }
             }
 
-            // Require at least reqReversals direction flips AND meaningful return motion (legTravel >= 8)
-            if (reversals >= reqReversals && travel >= minTravel && legTravel >= 8)
+            // Require at least reqReversals direction flips AND meaningful return motion (legTravel >= 6)
+            if (reversals >= reqReversals && travel >= minTravel && legTravel >= 6)
             {
                 _samples.Clear();
                 _lastWiggleFireMs = now;
