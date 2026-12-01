@@ -155,15 +155,8 @@ namespace HaloPC
 
             island.Show();
 
-            bool wantsSettings = firstRun;
-            if (args != null)
-            {
-                for (int i = 0; i < args.Length; i++)
-                {
-                    if (string.Equals(args[i], "--settings", StringComparison.OrdinalIgnoreCase))
-                        wantsSettings = true;
-                }
-            }
+            bool startBackground = HasArg(args, "--background");
+            bool wantsSettings = firstRun || !startBackground || HasArg(args, "--settings");
 
             if (wantsSettings)
             {

@@ -183,7 +183,10 @@ namespace HaloPC
             SelectPage(idx);
             Show();
             WindowState = WindowState.Normal;
+            Topmost = true;
+            Topmost = false;
             Activate();
+            Focus();
         }
 
         private void StopCameraCalibration()

@@ -93,7 +93,7 @@ namespace HaloPC
                     if (key == null) return;
                     if (enable)
                     {
-                        key.SetValue("HaloPC", "\"" + exePath + "\"");
+                        key.SetValue("HaloPC", "\"" + exePath + "\" --background");
                     }
                     else
                     {
