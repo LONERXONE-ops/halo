@@ -82,15 +82,6 @@
             android:windowSoftInputMode="adjustResize" />
 
         <activity
-            android:name=".SiphonDropActivity"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:taskAffinity=""
-            android:launchMode="singleTask"
-            android:theme="@style/Halo.Sheet"
-            android:windowSoftInputMode="adjustResize" />
-
-        <activity
             android:name=".WallsActivity"
             android:exported="false" />
 

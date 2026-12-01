@@ -228,6 +228,19 @@ data class NavInfo(
     val contentIntent: PendingIntent?,
 )
 
+enum class SiphonStage { INPUT, INSPECTING, RESULTS, SENDING }
+
+/** Live in-island SIPHON download flow (paste -> shrink inspecting -> drop-down results). */
+data class SiphonInfo(
+    val id: Int,
+    val stage: SiphonStage,
+    val url: String = "",
+    val error: String? = null,
+    val result: SiphonLink.InspectResult? = null,
+    val selectedIndex: Int = 0,
+    val thumb: Bitmap? = null,
+)
+
 /** One row in the notification panel that opens from the camera circle. */
 data class PanelItem(
     val key: String,
@@ -308,6 +321,13 @@ object IslandStore {
         private set
     var rec: RecInfo? = null
         private set
+    var siphon: SiphonInfo? = null
+        private set
+
+    fun setSiphon(s: SiphonInfo?) {
+        siphon = s
+        dispatch()
+    }
 
     fun setRec(r: RecInfo?) {
         rec = r

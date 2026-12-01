@@ -82,6 +82,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         /** Screen recording: pause / resume, and stop. */
         fun recPause()
         fun recStop()
+        /** In-island SIPHON download flow. */
+        fun setInputFocus(want: Boolean)
+        fun siphonInspect(url: String)
+        fun siphonSelectFormat(index: Int)
+        fun siphonDownload(wifiOnly: Boolean)
+        fun siphonBackToInput()
+        fun siphonClose()
     }
 
     enum class Mode { HIDDEN, IDLE, COMPACT, EXPANDED, PANEL }
@@ -106,6 +113,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         data class Otp(val otp: OtpInfo) : Content()
         /** A ride or delivery on its way. */
         data class Live(val live: LiveInfo) : Content()
+        /** In-island SIPHON link inspect and download selector. */
+        data class Siphon(val info: SiphonInfo) : Content()
     }
 
     /** On the lock screen: the notification center stays shut (your notifications are private). */
@@ -137,6 +146,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         is Content.Alarm -> "a"
         is Content.Otp -> "o"
         is Content.Live -> "v"
+        is Content.Siphon -> "s"
         else -> null
     }
 
@@ -258,6 +268,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var navSub: TextView? = null
     private var clockText: TextView? = null
     private var batteryText: TextView? = null
+    private var siphonThumbImage: ImageView? = null
+    private val siphonFormatViews = ArrayList<Triple<View, TextView, TextView?>>()
     private var lastTouch = 0L
 
     private val ticker = object : Runnable {
@@ -272,7 +284,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 closePanel()
                 return
             }
-            if (mode == Mode.EXPANDED && expanded && idleFor > 7_000L && progress?.dragging != true) {
+            if (mode == Mode.EXPANDED && expanded && content !is Content.Siphon && idleFor > 7_000L && progress?.dragging != true) {
                 expanded = false
                 refresh()
                 return
@@ -363,11 +375,22 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         refresh()
     }
 
+    /** Smoothly hands off from the open notification panel directly into the SIPHON island. */
+    fun transformPanelToSiphon() {
+        panelOpen = false
+    }
+
+    fun reattachTouch() {
+        updateTouchArea()
+    }
+
     /** A touch landed somewhere else on the screen: retract. */
     fun onOutsideTouch() {
+        val cur = content
         when {
+            cur is Content.Siphon && cur.info.stage != SiphonStage.INSPECTING && cur.info.stage != SiphonStage.SENDING -> host.siphonClose()
             mode == Mode.PANEL -> closePanel()
-            content is Content.Note -> IslandStore.dismissNotif()
+            cur is Content.Note -> IslandStore.dismissNotif()
             mode == Mode.EXPANDED && expanded && progress?.dragging != true -> {
                 expanded = false
                 refresh()
@@ -462,7 +485,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun canExpand(c: Content) =
         c is Content.Music || c is Content.Call || c is Content.Timer || c is Content.Transfer || c is Content.Nav || c is Content.Rec ||
-            c is Content.Otp || c is Content.Live ||
+            c is Content.Otp || c is Content.Live || c is Content.Siphon ||
             (c is Content.Popup && c.pop.kind == "charge")
 
     private fun needsTicker() =
@@ -474,6 +497,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (c is Content.Call && c.call.ringing) return Mode.EXPANDED
         // A ringing alarm always opens: Snooze and Stop right there.
         if (c is Content.Alarm) return Mode.EXPANDED
+        if (c is Content.Siphon) {
+            return if (c.info.stage == SiphonStage.INSPECTING || c.info.stage == SiphonStage.SENDING) {
+                Mode.COMPACT
+            } else {
+                Mode.EXPANDED
+            }
+        }
         if (panelOpen) return Mode.PANEL
         return when (c) {
             is Content.None -> if (idleEnabled || previewing()) Mode.IDLE else Mode.HIDDEN
@@ -508,6 +538,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             is Content.Torch -> "f:" + c.cameraId
             is Content.Rec -> "r:" + c.rec.key + ":" + c.rec.paused + ":" + (c.rec.countdownUntil > 0L)
             is Content.Alarm -> "a:" + c.alarm.key + ":" + c.alarm.label
+            is Content.Siphon -> "s:" + c.info.id + ":" + c.info.stage.name + ":" + (c.info.error ?: "")
         }
     }
 
@@ -559,6 +590,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         chargeAnim = null
         lockGlyph = null
         unlockCheck = null
+        siphonThumbImage = null
+        siphonFormatViews.clear()
     }
 
     private fun refresh() {
@@ -578,6 +611,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         glow = 0f
         // Clear BEFORE building: the builders below fill these in for the new content.
         clearRefs()
+        // Keyboard input focus is only active during the Siphon paste-link stage.
+        host.setInputFocus(m == Mode.EXPANDED && (content as? Content.Siphon)?.info?.stage == SiphonStage.INPUT)
         // The beat listener only runs while the bars are actually on screen.
         if (content !is Content.Music || m == Mode.PANEL || m == Mode.HIDDEN) Beat.ensure(context, false)
 
@@ -609,6 +644,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     is Content.Torch -> compactTorch().also { glowColor = Colors.INK; glow = 0.5f }
                     is Content.Lock -> compactLock(c)
                     is Content.Rec -> compactRec(c.rec).also { glowColor = Colors.RED; if (c.rec.paused || c.rec.countdownUntil > 0L) glow = 0.2f }
+                    is Content.Siphon -> compactSiphon(c.info).also { glowColor = Colors.INK; glow = 0.45f }
                     else -> Sides(null, null)
                 }
                 val w = compactWidthFor(sides)
@@ -643,6 +679,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         is Content.Alarm -> buildAlarm(c.alarm, w.toInt(), top).also { glowColor = Colors.ORANGE; glow = 0.8f }
                         is Content.Otp -> buildOtp(c.otp, w.toInt(), top).also { glowColor = Colors.INK; glow = 0.5f }
                         is Content.Live -> buildLive(c.live, w.toInt(), top)
+                        is Content.Siphon -> buildExpandedSiphon(c.info, w.toInt(), top).also { glowColor = Colors.INK; glow = 0.35f }
                         else -> View(context)
                     }
                 }
@@ -748,6 +785,23 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             is Content.Nav -> {
                 navText?.text = c.nav.primary
                 navSub?.text = c.nav.secondary
+            }
+            is Content.Siphon -> {
+                val info = c.info
+                if (info.thumb != null) {
+                    siphonThumbImage?.let { img ->
+                        img.clearColorFilter()
+                        img.scaleType = ImageView.ScaleType.CENTER_CROP
+                        img.setPadding(0, 0, 0, 0)
+                        img.setImageBitmap(info.thumb)
+                    }
+                }
+                siphonFormatViews.forEachIndexed { idx, (row, titleView, sizeView) ->
+                    val picked = idx == info.selectedIndex
+                    row.background = HaloButtons.background(if (picked) BtnStyle.MAIN else BtnStyle.CLEAR, dpf(16f))
+                    titleView.setTextColor(if (picked) Color.BLACK else Color.WHITE)
+                    sizeView?.setTextColor(if (picked) Color.argb(180, 0, 0, 0) else white70)
+                }
             }
             else -> {}
         }
@@ -1328,10 +1382,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             dim(canvas, r, picDim * f)
             return
         }
-        // Your island picture underneath...
+        // Your island picture underneath (or panel picture if the user only set that and Siphon is open)...
         val mix = v(11).coerceIn(0f, 1f)
-        val ish = islandShader
-        val ibmp = islandPic
+        val ish = islandShader ?: if (content is Content.Siphon) panelShader else null
+        val ibmp = if (islandShader != null) islandPic else if (content is Content.Siphon) panelPic else null
         if (ish != null && ibmp != null) {
             paintCropped(canvas, ish, ibmp, r, f)
             dim(canvas, r, picDim * f * (1f - mix))
@@ -2660,6 +2714,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return Sides(roundImage(t.icon, dpf(10f), Colors.GRAPHITE, R.drawable.ic_download), right, dp(20), dp(18), dp(18))
     }
 
+    private fun compactSiphon(s: SiphonInfo): Sides {
+        val left = icon(R.drawable.ic_download, Colors.INK)
+        val label = text(12.5f, Color.WHITE, true).apply {
+            text = if (s.stage == SiphonStage.SENDING) "Sending" else "Inspecting"
+        }
+        val spinner = DoneRing(context).apply {
+            color = Colors.INK
+            progress = -1f
+        }
+        val right = hRow(label).apply {
+            addView(spinner, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginStart = dp(8) })
+        }
+        return Sides(left, right, dp(18))
+    }
+
     // ----- One-time codes -----
 
     /** Copies the code (marked sensitive, so Android doesn't show it in its clipboard preview). */
@@ -3806,6 +3875,270 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return col
     }
 
+    private fun clipboardUrl(): String? = try {
+        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+        val clip = cm?.primaryClip
+        if (clip != null && clip.itemCount > 0) {
+            val raw = clip.getItemAt(0).coerceToText(context)?.toString()?.trim().orEmpty()
+            Regex("https?://\\S+", RegexOption.IGNORE_CASE).find(raw)?.value?.trimEnd(')', ']', '.', ',')
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun buildExpandedSiphon(s: SiphonInfo, w: Int, top: Float): View {
+        val col = card()
+        val tag = hRow(
+            sized(icon(R.drawable.ic_download, Colors.INK), dp(14)),
+            spaced(text(12f, white70, true).apply { text = "SIPHON" }, 6),
+        )
+        if (s.stage == SiphonStage.INPUT) {
+            val closeBtn = text(12f, white70, true).apply {
+                text = "Close"
+                setPadding(dp(8), dp(4), dp(4), dp(4))
+                setOnClickListener {
+                    haptic()
+                    host.siphonClose()
+                }
+            }
+            col.addView(cameraRow(tag, closeBtn, w, top))
+            val b = body()
+            b.addView(text(17f, Color.WHITE, true).apply {
+                text = "Paste your link"
+            })
+            b.addView(text(12f, white55, false).apply {
+                text = "Inspect any video or file and send it to SIPHON"
+                setPadding(0, dp(3), 0, dp(12))
+            })
+            if (!s.error.isNullOrBlank()) {
+                val err = text(12f, Color.rgb(255, 138, 128), false).apply {
+                    text = s.error
+                    maxLines = 3
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    background = GradientDrawable().apply {
+                        setColor(Color.argb(46, 255, 69, 58))
+                        cornerRadius = dpf(14f)
+                    }
+                }
+                b.addView(err, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                })
+            }
+            val input = android.widget.EditText(context).apply {
+                background = HaloButtons.background(BtnStyle.CLEAR, dpf(16f))
+                setTextColor(Color.WHITE)
+                setHintTextColor(white55)
+                hint = "https://..."
+                setText(s.url)
+                setSelection(s.url.length)
+                textSize = 14f
+                isSingleLine = true
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+                imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_GO
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                setOnEditorActionListener { _, actionId, _ ->
+                    if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_GO || actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                        val raw = text?.toString()?.trim().orEmpty()
+                        if (raw.isNotEmpty()) {
+                            haptic()
+                            host.siphonInspect(raw)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            b.addView(input, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            input.postDelayed({
+                if (input.isAttachedToWindow) input.requestFocus()
+            }, 90L)
+
+            val actions = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val pasteBtn = pillButton("Paste", BtnStyle.CLEAR) {
+                val clip = clipboardUrl()
+                if (!clip.isNullOrBlank()) {
+                    input.setText(clip)
+                    input.setSelection(clip.length)
+                    haptic()
+                    host.siphonInspect(clip)
+                } else {
+                    android.widget.Toast.makeText(context, "No link found in clipboard", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+            val inspectBtn = pillButton("Inspect", BtnStyle.MAIN) {
+                val raw = input.text?.toString()?.trim().orEmpty()
+                if (raw.isNotEmpty()) {
+                    haptic()
+                    host.siphonInspect(raw)
+                } else {
+                    input.requestFocus()
+                    val imm = context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                    imm?.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+            actions.addView(pasteBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            actions.addView(inspectBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
+            b.addView(actions, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            })
+            col.addView(b)
+            return col
+        }
+
+        // SiphonStage.RESULTS: dropdown card showing found media, selectable sizes, and WiFi / data actions.
+        val res = s.result
+        val newLinkBtn = text(12f, white70, true).apply {
+            text = "New link"
+            setPadding(dp(8), dp(4), dp(4), dp(4))
+            setOnClickListener {
+                haptic()
+                host.siphonBackToInput()
+            }
+        }
+        col.addView(cameraRow(tag, newLinkBtn, w, top))
+        val b = body()
+        if (res == null) {
+            b.addView(text(13f, white70, false).apply { text = "Nothing found yet" })
+            col.addView(b)
+            return col
+        }
+
+        val thumb = roundImage(s.thumb, dpf(14f), Colors.GRAPHITE, R.drawable.ic_download)
+        siphonThumbImage = thumb
+        val metaCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+        }
+        metaCol.addView(text(14.5f, Color.WHITE, true).apply {
+            text = res.title.ifBlank { "Download" }
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        val subParts = ArrayList<String>()
+        if (res.site.isNotBlank()) subParts += res.site
+        if (res.formattedDuration.isNotBlank()) subParts += res.formattedDuration
+        if (res.isDirectFile) subParts += "Direct file"
+        if (subParts.isNotEmpty()) {
+            metaCol.addView(text(11.5f, white55, false).apply {
+                text = subParts.joinToString(" · ")
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            })
+        }
+        val header = hRow().apply {
+            addView(thumb, LinearLayout.LayoutParams(dp(50), dp(50)))
+            addView(metaCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        b.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
+
+        if (!s.error.isNullOrBlank()) {
+            val err = text(12f, Color.rgb(255, 138, 128), false).apply {
+                text = s.error
+                maxLines = 3
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(46, 255, 69, 58))
+                    cornerRadius = dpf(14f)
+                }
+            }
+            b.addView(err, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            })
+        }
+
+        b.addView(text(11.5f, white55, true).apply {
+            text = if (res.isDirectFile) "File details" else "Choose quality and size"
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val formatsList = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val formats = if (res.formats.isNotEmpty()) res.formats else listOf(
+            SiphonLink.FormatOption("best", "Best quality", "mp4", 0L, "", false),
+        )
+        formats.forEachIndexed { idx, fmt ->
+            val picked = idx == s.selectedIndex
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = HaloButtons.background(if (picked) BtnStyle.MAIN else BtnStyle.CLEAR, dpf(16f))
+            }
+            val labelText = if (fmt.ext.isNotBlank() && !fmt.label.contains(fmt.ext, ignoreCase = true)) {
+                "${fmt.label} · ${fmt.ext.uppercase()}"
+            } else {
+                fmt.label
+            }
+            val titleView = text(13f, if (picked) Color.BLACK else Color.WHITE, true).apply {
+                text = labelText
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            val sizeLabel = fmt.formattedSize.ifBlank { fmt.ext.uppercase() }
+            val sizeView = text(12f, if (picked) Color.argb(180, 0, 0, 0) else white70, true).apply {
+                text = sizeLabel
+                fontFeatureSettings = "tnum"
+            }
+            row.addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(sizeView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            })
+            HaloButtons.react(row, null, { hapticsEnabled }, depth = 0.96f)
+            row.setOnClickListener {
+                host.siphonSelectFormat(idx)
+            }
+            siphonFormatViews += Triple(row, titleView, sizeView)
+            formatsList.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                if (idx > 0) topMargin = dp(6)
+            })
+        }
+        formatsList.measure(
+            MeasureSpec.makeMeasureSpec((w - dp(36)).coerceAtLeast(dp(120)), MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+        )
+        val scrollH = min(formatsList.measuredHeight, dp(192))
+        val formatsScroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(formatsList, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        b.addView(formatsScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollH))
+
+        val wifiBtn = pillButton("Download over WiFi", BtnStyle.MAIN) {
+            host.siphonDownload(wifiOnly = true)
+        }
+        val dataBtn = pillButton("Download over data anyway", BtnStyle.CLEAR) {
+            host.siphonDownload(wifiOnly = false)
+        }
+        b.addView(wifiBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(12)
+        })
+        b.addView(dataBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        })
+        b.addView(text(11f, white55, false).apply {
+            text = if (res.isWifi) {
+                "Connected to WiFi. Starts right away in SIPHON."
+            } else {
+                "Not on WiFi. WiFi option parks it in your SIPHON waitlist."
+            }
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, 0)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        col.addView(b)
+        return col
+    }
+
     private fun buildExpandedNav(nv: NavInfo, w: Int, top: Float): View {
         val col = card()
         val tag = hRow(sized(icon(R.drawable.ic_nav, Colors.INK), dp(14)), spaced(text(12f, white70, true).apply { text = "Maps" }, 6))
@@ -4743,6 +5076,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             when {
                 mode == Mode.IDLE -> openPanel()
                 mode == Mode.PANEL -> {}
+                content is Content.Siphon -> {}
                 content is Content.Note -> if (mode == Mode.COMPACT) openNote() else openCurrent()
                 content is Content.Popup && (content as Content.Popup).pop.kind == "charge" && mode == Mode.COMPACT -> {
                     IslandStore.holdPop(10_000L)
@@ -4771,6 +5105,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }
             }
             val c = content
+            if (c is Content.Siphon) return
             if (c is Content.Note) {
                 haptic()
                 IslandStore.dismissNotif()
@@ -4786,8 +5121,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
             if (skipped) return true
             val music = currentMusic()
-            // Sideways on an alert is for moving between alerts (handled above), never dismiss or music.
-            if (abs(velocityX) > abs(velocityY) && content is Content.Note) return true
+            // Sideways on an alert or Siphon card never skips music.
+            if (abs(velocityX) > abs(velocityY) && (content is Content.Note || content is Content.Siphon)) return true
             if (abs(velocityX) > abs(velocityY) && mode != Mode.PANEL) {
                 val tc = music?.controller?.transportControls ?: return false
                 haptic()
@@ -4800,6 +5135,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }
                 when {
                     mode == Mode.PANEL -> closePanel()
+                    content is Content.Siphon -> host.siphonClose()
                     content is Content.Note -> IslandStore.dismissNotif()
                     content is Content.Popup -> IslandStore.dismissPop()
                     mode == Mode.EXPANDED -> {
@@ -4824,7 +5160,29 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
     })
 
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP && content is Content.Siphon) {
+            host.siphonClose()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val siphonInput = (content as? Content.Siphon)?.info?.stage == SiphonStage.INPUT
+        if (siphonInput) {
+            if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                onOutsideTouch()
+                return true
+            }
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                pillRect(v(0), v(1), v(6), rect)
+                if (!rect.contains(ev.x, ev.y)) {
+                    onOutsideTouch()
+                    return true
+                }
+            }
+        }
         // Open cards light up under your finger (the glass glow follows it).
         val lit = mode != Mode.IDLE && mode != Mode.HIDDEN
         if (lit) {
@@ -4839,21 +5197,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 downX = ev.x
                 downY = ev.y
                 stretchTicked = false
-                // A squeeze, then a springy release (bigger cards give a little less).
-                val sq = if (mode == Mode.COMPACT || mode == Mode.IDLE) 0.93f else 0.98f
-                animate().scaleX(sq).scaleY(sq).setDuration(90L).setInterpolator(DecelerateInterpolator(2f)).start()
+                if (!siphonInput) {
+                    // A squeeze, then a springy release (bigger cards give a little less).
+                    val sq = if (mode == Mode.COMPACT || mode == Mode.IDLE) 0.93f else 0.98f
+                    animate().scaleX(sq).scaleY(sq).setDuration(90L).setInterpolator(DecelerateInterpolator(2f)).start()
+                }
                 if (lit) glowTo(1f)
             }
             MotionEvent.ACTION_MOVE -> {
                 if (lit && pressGlow > 0f) invalidate()
-                if (abs(ev.y - downY) > dpf(6f) || abs(ev.x - downX) > dpf(6f)) {
+                if (content !is Content.Siphon && (abs(ev.y - downY) > dpf(6f) || abs(ev.x - downX) > dpf(6f))) {
                     animate().cancel()
                     stretch(ev)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 // Let go: snaps back with a wobble (the morph to the new shape carries on from here).
-                animate().scaleX(1f).scaleY(1f).translationX(0f).translationY(0f).setDuration(560L).setInterpolator(android.view.animation.OvershootInterpolator(3.8f)).start()
+                if (!siphonInput) {
+                    animate().scaleX(1f).scaleY(1f).translationX(0f).translationY(0f).setDuration(560L).setInterpolator(android.view.animation.OvershootInterpolator(3.8f)).start()
+                }
                 if (pressGlow > 0f || lit) glowTo(0f)
             }
         }

@@ -56,6 +56,8 @@ class HaloService : AccessibilityService(), IslandView.Host {
     private var touch: TouchProxy? = null
     private var touchLp: WindowManager.LayoutParams? = null
     private var touchAttached = false
+    private var inputFocused = false
+    private val siphonIo = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     private var locked = false
     private var landscape = false
@@ -548,6 +550,10 @@ class HaloService : AccessibilityService(), IslandView.Host {
         } catch (_: Exception) {
         }
         Beat.stop()
+        try {
+            siphonIo.shutdownNow()
+        } catch (_: Exception) {
+        }
         if (instance === this) instance = null
         Debug.island = "not running"
     }
@@ -780,7 +786,12 @@ class HaloService : AccessibilityService(), IslandView.Host {
         if (IslandStore.torch != null && torchAge() < SETTLE_MS) this.main.postDelayed(settle, SETTLE_MS - torchAge() + 50L)
         val main: IslandView.Content
         val second: IslandView.Content?
+        val siphonState = IslandStore.siphon
         when {
+            siphonState != null -> {
+                main = IslandView.Content.Siphon(siphonState)
+                second = live.firstOrNull()
+            }
             note != null -> {
                 main = IslandView.Content.Note(note)
                 second = null
@@ -1074,7 +1085,12 @@ class HaloService : AccessibilityService(), IslandView.Host {
             "screenshot" -> main.postDelayed({ performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT) }, 450L)
             "torch" -> if (IslandStore.torch != null) torchOff() else torchOn()
             "record" -> recordTap()
-            "siphon" -> main.postDelayed({ SiphonDropActivity.launch(this) }, 160L)
+            "siphon" -> {
+                if (SiphonLink.isInstalled(this)) {
+                    island?.transformPanelToSiphon()
+                    IslandStore.setSiphon(SiphonInfo(IslandStore.nextId(), SiphonStage.INPUT))
+                }
+            }
             "dnd" -> if (nm.isNotificationPolicyAccessGranted) {
                 nm.setInterruptionFilter(if (dndOn()) NotificationManager.INTERRUPTION_FILTER_ALL else NotificationManager.INTERRUPTION_FILTER_PRIORITY)
             } else {
@@ -1358,6 +1374,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
     // ---------------------------------------------------------------------
 
     override fun setTouchArea(area: Rect?) {
+        if (inputFocused) return
         val w = wm ?: return
         val t = touch ?: return
         val p = touchLp ?: return
@@ -1378,6 +1395,142 @@ class HaloService : AccessibilityService(), IslandView.Host {
             }
         } catch (_: Exception) {
         }
+    }
+
+    override fun setInputFocus(want: Boolean) {
+        if (want == inputFocused) return
+        inputFocused = want
+        val w = wm ?: return
+        val v = island ?: return
+        val p = drawLp ?: return
+        try {
+            if (want) {
+                removeTouch()
+                p.flags = INPUT_DRAW_FLAGS
+                p.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                w.updateViewLayout(v, p)
+            } else {
+                try {
+                    val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                    imm.hideSoftInputFromWindow(v.windowToken, 0)
+                } catch (_: Exception) {
+                }
+                p.flags = DRAW_FLAGS
+                w.updateViewLayout(v, p)
+                v.post { v.reattachTouch() }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun siphonInspect(url: String) {
+        val clean = url.trim()
+        if (clean.isBlank()) return
+        setInputFocus(false)
+        val id = IslandStore.siphon?.id ?: IslandStore.nextId()
+        IslandStore.setSiphon(SiphonInfo(id = id, stage = SiphonStage.INSPECTING, url = clean))
+
+        siphonIo.execute {
+            val res = SiphonLink.inspect(this, clean)
+            main.post {
+                val cur = IslandStore.siphon
+                if (cur == null || cur.id != id) return@post
+                if (res.ok && res.formats.isNotEmpty()) {
+                    IslandStore.setSiphon(
+                        cur.copy(
+                            stage = SiphonStage.RESULTS,
+                            url = res.url,
+                            result = res,
+                            selectedIndex = 0,
+                            error = null,
+                            thumb = null,
+                        )
+                    )
+                    val thumbUrl = res.thumbnailUrl
+                    if (!thumbUrl.isNullOrBlank()) {
+                        siphonIo.execute {
+                            val bmp = fetchThumb(thumbUrl)
+                            if (bmp != null) {
+                                main.post {
+                                    val latest = IslandStore.siphon
+                                    if (latest != null && latest.id == id && latest.stage == SiphonStage.RESULTS) {
+                                        IslandStore.setSiphon(latest.copy(thumb = bmp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    IslandStore.setSiphon(
+                        cur.copy(
+                            stage = SiphonStage.INPUT,
+                            url = clean,
+                            error = res.error ?: "Could not inspect this link",
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    override fun siphonSelectFormat(index: Int) {
+        val cur = IslandStore.siphon ?: return
+        if (cur.selectedIndex == index) return
+        IslandStore.setSiphon(cur.copy(selectedIndex = index))
+    }
+
+    override fun siphonDownload(wifiOnly: Boolean) {
+        val cur = IslandStore.siphon ?: return
+        val meta = cur.result ?: return
+        val chosen = meta.formats.getOrNull(cur.selectedIndex) ?: meta.formats.firstOrNull() ?: return
+        val id = cur.id
+        setInputFocus(false)
+        IslandStore.setSiphon(cur.copy(stage = SiphonStage.SENDING))
+
+        siphonIo.execute {
+            val res = SiphonLink.enqueue(this, meta, chosen, wifiOnly)
+            main.post {
+                val latest = IslandStore.siphon
+                if (latest == null || latest.id != id) return@post
+                if (res.ok) {
+                    val shortStatus = if (res.message.contains("waitlist", ignoreCase = true)) "Waitlist" else "Downloading"
+                    IslandStore.setSiphon(null)
+                    IslandStore.showPop("SIPHON", shortStatus, Colors.INK, R.drawable.ic_download, 3_400L, "saved")
+                } else {
+                    IslandStore.setSiphon(latest.copy(stage = SiphonStage.RESULTS, error = res.message))
+                }
+            }
+        }
+    }
+
+    override fun siphonBackToInput() {
+        val cur = IslandStore.siphon ?: return
+        IslandStore.setSiphon(SiphonInfo(id = cur.id, stage = SiphonStage.INPUT, url = cur.url))
+    }
+
+    override fun siphonClose() {
+        setInputFocus(false)
+        IslandStore.setSiphon(null)
+    }
+
+    private fun fetchThumb(url: String): android.graphics.Bitmap? = try {
+        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 5000
+            readTimeout = 5000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+        }
+        try {
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.use { android.graphics.BitmapFactory.decodeStream(it) }
+            } else {
+                null
+            }
+        } finally {
+            conn.disconnect()
+        }
+    } catch (_: Exception) {
+        null
     }
 
     override fun clearAll() {
@@ -1438,6 +1591,12 @@ class HaloService : AccessibilityService(), IslandView.Host {
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
 
         private const val DRAW_FLAGS = COMMON or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        private const val INPUT_DRAW_FLAGS =
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         private const val TOUCH_FLAGS = COMMON or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
