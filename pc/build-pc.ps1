@@ -1,17 +1,49 @@
 $ErrorActionPreference = "Stop"
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-$wpf = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF"
 $outExe = Join-Path $dir "HaloPC.exe"
 
-& $csc /nologo /target:winexe /optimize+ `
-    "/out:$outExe" `
-    "/reference:$wpf\PresentationFramework.dll" `
-    "/reference:$wpf\PresentationCore.dll" `
-    "/reference:$wpf\WindowsBase.dll" `
-    "/reference:System.Xaml.dll" `
-    "/reference:System.Windows.Forms.dll" `
-    "/reference:System.Drawing.dll" `
-    (Join-Path $dir "HaloPC.cs")
+$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$wpf = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF"
+$fx  = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+$winmd = "C:\Windows\System32\WinMetadata"
 
-Write-Output "Built $outExe ($([Math]::Round((Get-Item $outExe).Length / 1KB, 1)) KB)"
+if (-not (Test-Path $csc)) {
+    throw "C# compiler not found at $csc"
+}
+
+$sources = @(
+    (Join-Path $dir "HaloTheme.cs"),
+    (Join-Path $dir "HaloConfig.cs"),
+    (Join-Path $dir "WindowsServices.cs"),
+    (Join-Path $dir "IslandWindow.cs"),
+    (Join-Path $dir "SettingsWindow.cs"),
+    (Join-Path $dir "Program.cs")
+)
+
+# Stop running HaloPC if currently open so the executable can be overwritten cleanly
+Get-Process -Name "HaloPC" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 250
+
+& $csc /nologo /target:winexe /platform:x64 /optimize+ `
+    /out:$outExe `
+    /r:"$wpf\PresentationCore.dll" `
+    /r:"$wpf\PresentationFramework.dll" `
+    /r:"$wpf\WindowsBase.dll" `
+    /r:"$fx\System.Xaml.dll" `
+    /r:"$fx\System.dll" `
+    /r:"$fx\System.Core.dll" `
+    /r:"$fx\System.Drawing.dll" `
+    /r:"$fx\System.Windows.Forms.dll" `
+    /r:"$fx\System.Runtime.dll" `
+    /r:"$fx\System.Threading.Tasks.dll" `
+    /r:"$winmd\Windows.Foundation.winmd" `
+    /r:"$winmd\Windows.Media.winmd" `
+    /r:"$winmd\Windows.Storage.winmd" `
+    $sources
+
+if ($LASTEXITCODE -ne 0) {
+    throw "HaloPC compilation failed with exit code $LASTEXITCODE"
+}
+
+$info = Get-Item $outExe
+Write-Host "Built HaloPC.exe successfully ($($info.Length) bytes): $outExe"

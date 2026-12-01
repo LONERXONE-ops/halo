@@ -31,7 +31,8 @@
 
 1. Download **`HaloPC.exe`** from **Assets** on the [Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest) page (or directly from [`pc/HaloPC.exe`](pc/HaloPC.exe)).
 2. Double-click `HaloPC.exe` (or run [`pc/Launch-Halo-PC.bat`](pc/Launch-Halo-PC.bat)). No extra runtime or installer is required on Windows 10/11.
-3. Want to compile it yourself from source? Run PowerShell script [`pc/build-pc.ps1`](pc/build-pc.ps1) against [`pc/HaloPC.cs`](pc/HaloPC.cs).
+3. On first launch, the **Halo PC Settings App** opens alongside a system tray icon. By default Halo stays tucked out of sight until you **wiggle your cursor at the top of your screen**, drag a file up to the top edge, or trigger a live moment (volume, charging, or music).
+4. Want to compile it yourself from source? Run PowerShell script [`pc/build-pc.ps1`](pc/build-pc.ps1) inside [`pc/`](pc/).
 
 ---
 
@@ -102,11 +103,15 @@ A padlock that springs open when you unlock. A wrong PIN, pattern or fingerprint
 
 ## Halo for Windows PC
 
-Halo is ported to Windows as a lightweight native WPF desktop overlay (`pc/HaloPC.exe`):
-- **Top-center floating Dynamic Island** pinned cleanly at the top of your primary monitor.
-- **Spring-animated expand and collapse** on hover or click, staying sleek and unobtrusive while you work or game.
-- **Live clock, battery/system status, media playback controls, and quick actions** right from the top pill.
-- **Tiny single executable** (~20 KB) compiled directly for Windows 10 and Windows 11 with no third-party dependencies.
+Halo is ported natively to Windows (`pc/HaloPC.exe`) with mobile Halo's exact closed-form spring physics, vector icons, Liquid Glass aesthetic, and a full desktop Settings & Customization app:
+
+- **Wiggle at top & smart triggers**: Stays completely hidden and out of your way by default. Wiggle your cursor left and right at the top of your screen to drop Halo down, or switch to **Top hover**, **Smart auto** (appears while music plays), or **Always on**. Automatically hides in fullscreen games and videos.
+- **Sleek compact pill & shape styles**: Tiny compact pill (`186 × 32 px` default) that switches between **Floating capsule** and **Docked top notch**, with exact width, height, horizontal offset, top margin, and multi-monitor controls.
+- **Mobile Halo customization ported to PC**: Set any custom **Island Wallpaper** with a **Wallpaper Dim** slider, adjust **Liquid Glass strength**, toggle **Album Art colour wash**, and tune **Motion speed** (Relaxed, Normal, Quick) and **Motion bounce** (Subtle, Normal, Bouncy).
+- **Live Now Playing & Audio Visualizer**: Connects natively to Windows System Media Transport Controls (Spotify, YouTube in Chrome/Edge, Apple Music, VLC) for real-time album art, song info, playback controls, and animated beat bars driven by Windows CoreAudio peaks.
+- **Drag & Drop File Shelf**: Drag any file to the top of your monitor (even while Halo is hidden) to open the File Shelf, stash files cleanly, click to open, or drag them straight back out into any app.
+- **Volume HUD, Charging Moments, Quick Hub & Clipboard**: Compact volume/mute bar pill, charging/battery pops, live CPU/RAM/battery readout, one-click Snip / 5m Timer / Mute / Lock tiles, scroll-wheel volume & tab switching, and clipboard history.
+- **Full Halo PC App & Self-Updater**: System tray icon + full black-on-black Halo Settings window (Home, Behavior, Look & Feel, Features, Updates, About) with **Start with Windows** and one-click updates straight from GitHub Releases.
 
 Download it directly from the [Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest) (`HaloPC.exe`) or [`pc/HaloPC.exe`](https://github.com/LONERXONE-ops/halo/raw/main/pc/HaloPC.exe).
 
