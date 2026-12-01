@@ -14,6 +14,7 @@ if (-not (Test-Path $csc)) {
 $sources = @(
     (Join-Path $dir "HaloTheme.cs"),
     (Join-Path $dir "HaloConfig.cs"),
+    (Join-Path $dir "HaloWidgets.cs"),
     (Join-Path $dir "WindowsServices.cs"),
     (Join-Path $dir "IslandWindow.cs"),
     (Join-Path $dir "SettingsWindow.cs"),

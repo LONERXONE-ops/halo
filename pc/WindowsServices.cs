@@ -24,6 +24,7 @@ namespace HaloPC
         public string Artist = "";
         public string SourceApp = "";
         public BitmapSource AlbumArt;
+        public BitmapSource BlurredAlbumArt;
         public Color AccentColor = Color.FromRgb(255, 255, 255);
         public TimeSpan Position = TimeSpan.Zero;
         public TimeSpan Duration = TimeSpan.Zero;
@@ -46,6 +47,7 @@ namespace HaloPC
         private GlobalSystemMediaTransportControlsSession _current;
         private string _lastArtKey = "";
         private BitmapSource _cachedArt;
+        private BitmapSource _cachedBlurArt;
         private Color _cachedAccent = Color.FromRgb(255, 255, 255);
         private bool _busy;
 
@@ -130,6 +132,7 @@ namespace HaloPC
                 {
                     _lastArtKey = artKey;
                     _cachedArt = null;
+                    _cachedBlurArt = null;
                     _cachedAccent = Color.FromRgb(255, 255, 255);
                     if (props.Thumbnail != null)
                     {
@@ -141,6 +144,7 @@ namespace HaloPC
                             {
                                 _cachedArt = bmp;
                                 _cachedAccent = ExtractDominantColor(bmp);
+                                _cachedBlurArt = CreateBlurredCover(bmp);
                             }
                         }
                     }
@@ -153,6 +157,7 @@ namespace HaloPC
                 next.Artist = artist.Trim();
                 next.SourceApp = CleanAppName(app);
                 next.AlbumArt = _cachedArt;
+                next.BlurredAlbumArt = _cachedBlurArt;
                 next.AccentColor = _cachedAccent;
                 next.Position = pos;
                 next.Duration = dur;
@@ -313,6 +318,78 @@ namespace HaloPC
             catch
             {
                 return Color.FromRgb(255, 255, 255);
+            }
+        }
+
+        /// <summary>
+        /// Fast box-blurred album cover (matching mobile Halo's BitmapFx.blur) for smooth music backdrop cross-fade.
+        /// </summary>
+        private static BitmapSource CreateBlurredCover(BitmapSource src)
+        {
+            try
+            {
+                int w = 48;
+                int h = 48;
+                var scaled = new TransformedBitmap(src, new ScaleTransform((double)w / src.PixelWidth, (double)h / src.PixelHeight));
+                var fmt = new FormatConvertedBitmap(scaled, PixelFormats.Bgra32, null, 0);
+                byte[] px = new byte[w * h * 4];
+                fmt.CopyPixels(px, w * 4, 0);
+                byte[] tmp = new byte[px.Length];
+
+                // 3-pass separable radius-3 blur -> creamy Gaussian look in <1ms
+                int r = 3;
+                for (int pass = 0; pass < 3; pass++)
+                {
+                    // Horizontal
+                    for (int y = 0; y < h; y++)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            int sb = 0, sg = 0, sr = 0, cnt = 0;
+                            for (int k = -r; k <= r; k++)
+                            {
+                                int xx = x + k;
+                                if (xx < 0) xx = 0;
+                                if (xx >= w) xx = w - 1;
+                                int idx = (y * w + xx) * 4;
+                                sb += px[idx]; sg += px[idx + 1]; sr += px[idx + 2]; cnt++;
+                            }
+                            int o = (y * w + x) * 4;
+                            tmp[o] = (byte)(sb / cnt);
+                            tmp[o + 1] = (byte)(sg / cnt);
+                            tmp[o + 2] = (byte)(sr / cnt);
+                            tmp[o + 3] = 255;
+                        }
+                    }
+                    // Vertical
+                    for (int y = 0; y < h; y++)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            int sb = 0, sg = 0, sr = 0, cnt = 0;
+                            for (int k = -r; k <= r; k++)
+                            {
+                                int yy = y + k;
+                                if (yy < 0) yy = 0;
+                                if (yy >= h) yy = h - 1;
+                                int idx = (yy * w + x) * 4;
+                                sb += tmp[idx]; sg += tmp[idx + 1]; sr += tmp[idx + 2]; cnt++;
+                            }
+                            int o = (y * w + x) * 4;
+                            px[o] = (byte)(sb / cnt);
+                            px[o + 1] = (byte)(sg / cnt);
+                            px[o + 2] = (byte)(sr / cnt);
+                            px[o + 3] = 255;
+                        }
+                    }
+                }
+                var wb = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, px, w * 4);
+                wb.Freeze();
+                return wb;
+            }
+            catch
+            {
+                return null;
             }
         }
 
