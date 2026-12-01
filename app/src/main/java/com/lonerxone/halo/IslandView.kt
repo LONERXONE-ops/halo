@@ -269,6 +269,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var clockText: TextView? = null
     private var batteryText: TextView? = null
     private var siphonThumbImage: ImageView? = null
+    private var siphonThumbBound: Bitmap? = null
+    private var siphonLastSelected = -1
+    private var siphonPulseAnim: android.animation.Animator? = null
     private val siphonFormatViews = ArrayList<Triple<View, TextView, TextView?>>()
     private var lastTouch = 0L
 
@@ -591,6 +594,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         lockGlyph = null
         unlockCheck = null
         siphonThumbImage = null
+        siphonThumbBound = null
+        siphonLastSelected = -1
+        siphonPulseAnim?.cancel()
+        siphonPulseAnim = null
         siphonFormatViews.clear()
     }
 
@@ -691,7 +698,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 val r = min(dpf(32f), h / 2f)
                 val cy = cyFor(m, h)
                 swapContent(view, w.toInt(), h.toInt(), r, cy)
-                animateTo(w, h, r, 1f, glassStrength, if (lowPower) 0f else 1f, 1f, cy, grow = true)
+                val cardGrowing = if (previous == Mode.PANEL && m == Mode.EXPANDED) h >= v(1) else true
+                animateTo(w, h, r, 1f, glassStrength, if (lowPower) 0f else 1f, 1f, cy, grow = cardGrowing)
                 lastTouch = SystemClock.uptimeMillis()
                 // A message shown during Do Not Disturb arrives without a tap.
                 if ((content as? Content.Note)?.note?.silent != true) haptic()
@@ -788,19 +796,35 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             is Content.Siphon -> {
                 val info = c.info
-                if (info.thumb != null) {
+                val bmp = info.thumb
+                if (bmp != null && bmp !== siphonThumbBound) {
+                    siphonThumbBound = bmp
                     siphonThumbImage?.let { img ->
+                        img.background = null
                         img.clearColorFilter()
                         img.scaleType = ImageView.ScaleType.CENTER_CROP
                         img.setPadding(0, 0, 0, 0)
-                        img.setImageBitmap(info.thumb)
+                        img.setImageBitmap(bmp)
+                        if (animScale() > 0f) {
+                            img.alpha = 0f
+                            img.animate().alpha(1f).setDuration(240L).setInterpolator(DecelerateInterpolator(1.6f)).start()
+                        }
                     }
                 }
-                siphonFormatViews.forEachIndexed { idx, (row, titleView, sizeView) ->
-                    val picked = idx == info.selectedIndex
-                    row.background = HaloButtons.background(if (picked) BtnStyle.MAIN else BtnStyle.CLEAR, dpf(16f))
-                    titleView.setTextColor(if (picked) Color.BLACK else Color.WHITE)
-                    sizeView?.setTextColor(if (picked) Color.argb(180, 0, 0, 0) else white70)
+                if (info.selectedIndex != siphonLastSelected) {
+                    siphonLastSelected = info.selectedIndex
+                    siphonFormatViews.forEachIndexed { idx, (row, titleView, sizeView) ->
+                        val picked = idx == info.selectedIndex
+                        row.background = HaloButtons.background(if (picked) BtnStyle.MAIN else BtnStyle.CLEAR, dpf(16f))
+                        titleView.setTextColor(if (picked) Color.BLACK else Color.WHITE)
+                        sizeView?.setTextColor(if (picked) Color.argb(175, 0, 0, 0) else white70)
+                        if (picked && animScale() > 0f) {
+                            row.scaleX = 0.94f
+                            row.scaleY = 0.94f
+                            row.animate().scaleX(1f).scaleY(1f).setDuration(300L)
+                                .setInterpolator(android.view.animation.OvershootInterpolator(2.6f)).start()
+                        }
+                    }
                 }
             }
             else -> {}
@@ -1811,21 +1835,34 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun cascade() {
         if (animScale() <= 0f) return
         val root = (slot?.getChildAt(0) as? ViewGroup) ?: return
-        val parts = if (root.childCount == 1 && root.getChildAt(0) is ViewGroup && root.getChildAt(0) !is android.widget.ScrollView) root.getChildAt(0) as ViewGroup else root
+        // Standard cards have cameraRow + body(): cascade the camera strip softly, then each section inside body().
+        val hasCameraAndBody = root.childCount == 2 && root.getChildAt(1) is LinearLayout
+        if (hasCameraAndBody) {
+            val topBar = root.getChildAt(0)
+            if (topBar.visibility == View.VISIBLE) {
+                topBar.alpha = 0f
+                topBar.translationY = dpf(8f)
+                topBar.animate().alpha(1f).translationY(0f).setStartDelay(12L).setDuration(300L)
+                    .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)).start()
+            }
+        }
+        val parts = when {
+            hasCameraAndBody -> root.getChildAt(1) as ViewGroup
+            root.childCount == 1 && root.getChildAt(0) is ViewGroup && root.getChildAt(0) !is android.widget.ScrollView -> root.getChildAt(0) as ViewGroup
+            else -> root
+        }
         val n = parts.childCount.coerceAtMost(8)
         for (i in 0 until n) {
             val c = parts.getChildAt(i)
             if (c.visibility != View.VISIBLE) continue
-            // Each row drips in: stretched tall and thin as it rises, it lands with a
-            // squash (wider and flatter for a moment) and wobbles into shape.
             c.alpha = 0f
-            c.translationY = dpf(18f)
+            c.translationY = dpf(14f)
             c.pivotY = 0f
-            c.scaleX = 0.88f
-            c.scaleY = 1.22f
+            c.scaleX = 0.95f
+            c.scaleY = 1.06f
             c.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                .setStartDelay(20L + i * HaloTheme.CASCADE_STEP_MS).setDuration(480L)
-                .setInterpolator(android.view.animation.OvershootInterpolator(2.8f)).start()
+                .setStartDelay(22L + i * HaloTheme.CASCADE_STEP_MS).setDuration(420L)
+                .setInterpolator(android.view.animation.OvershootInterpolator(1.75f)).start()
         }
     }
 
@@ -2715,18 +2752,31 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun compactSiphon(s: SiphonInfo): Sides {
-        val left = icon(R.drawable.ic_download, Colors.INK)
-        val label = text(12.5f, Color.WHITE, true).apply {
-            text = if (s.stage == SiphonStage.SENDING) "Sending" else "Inspecting"
+        val sending = s.stage == SiphonStage.SENDING
+        val tint = if (sending) Colors.GREEN else Colors.INK
+        val glyph = icon(R.drawable.ic_download, tint)
+        if (animScale() > 0f) {
+            siphonPulseAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 900L
+                repeatCount = android.animation.ValueAnimator.INFINITE
+                repeatMode = android.animation.ValueAnimator.REVERSE
+                interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+                addUpdateListener { a ->
+                    val f = a.animatedValue as Float
+                    glyph.alpha = 0.68f + 0.32f * f
+                    val sc = 0.94f + 0.12f * f
+                    glyph.scaleX = sc
+                    glyph.scaleY = sc
+                }
+                start()
+            }
         }
         val spinner = DoneRing(context).apply {
-            color = Colors.INK
+            color = tint
+            thickness = 0.16f
             progress = -1f
         }
-        val right = hRow(label).apply {
-            addView(spinner, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginStart = dp(8) })
-        }
-        return Sides(left, right, dp(18))
+        return Sides(glyph, spinner, dp(17), dp(18), dp(18))
     }
 
     // ----- One-time codes -----
@@ -3990,7 +4040,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             return col
         }
 
-        // SiphonStage.RESULTS: dropdown card showing found media, selectable sizes, and WiFi / data actions.
+        // SiphonStage.RESULTS: redesigned dropdown with hero video thumbnail, 2-column quality grid, and WiFi / data actions.
         val res = s.result
         val newLinkBtn = text(12f, white70, true).apply {
             text = "New link"
@@ -4008,36 +4058,161 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             return col
         }
 
-        val thumb = roundImage(s.thumb, dpf(14f), Colors.GRAPHITE, R.drawable.ic_download)
-        siphonThumbImage = thumb
-        val metaCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, 0, 0)
-        }
-        metaCol.addView(text(14.5f, Color.WHITE, true).apply {
-            text = res.title.ifBlank { "Download" }
-            maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        val subParts = ArrayList<String>()
-        if (res.site.isNotBlank()) subParts += res.site
-        if (res.formattedDuration.isNotBlank()) subParts += res.formattedDuration
-        if (res.isDirectFile) subParts += "Direct file"
-        if (subParts.isNotEmpty()) {
-            metaCol.addView(text(11.5f, white55, false).apply {
-                text = subParts.joinToString(" · ")
-                maxLines = 1
+        val formats = if (res.formats.isNotEmpty()) res.formats else listOf(
+            SiphonLink.FormatOption("best", "Best quality", "mp4", 0L, "", false),
+        )
+        siphonLastSelected = s.selectedIndex
+        val showHero = s.thumb != null || (!res.thumbnailUrl.isNullOrBlank() && !res.isDirectFile)
+
+        if (showHero) {
+            val heroR = dpf(20f)
+            val hero = FrameLayout(context).apply {
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(95, 28, 28, 32))
+                    cornerRadius = heroR
+                }
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(v: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, v.width, v.height, heroR)
+                    }
+                }
+                clipToOutline = true
+            }
+            val thumbView = ImageView(context).apply {
+                if (s.thumb != null) {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageBitmap(s.thumb)
+                    siphonThumbBound = s.thumb
+                } else {
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    setImageResource(R.drawable.ic_download)
+                    setColorFilter(Color.argb(120, 255, 255, 255))
+                    setPadding(dp(44), dp(44), dp(44), dp(44))
+                }
+            }
+            siphonThumbImage = thumbView
+            hero.addView(thumbView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+            val scrim = View(context).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(
+                        Color.argb(30, 0, 0, 0),
+                        Color.argb(85, 0, 0, 0),
+                        Color.argb(228, 0, 0, 0),
+                    ),
+                )
+            }
+            hero.addView(scrim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+            // Top-right frosted badge showing site or format count.
+            val topChipLabel = when {
+                res.site.isNotBlank() -> res.site
+                formats.size > 1 -> "${formats.size} options"
+                else -> "Ready"
+            }
+            val topChip = text(10.5f, Color.WHITE, true).apply {
+                text = topChipLabel
+                setPadding(dp(9), dp(4), dp(9), dp(4))
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(145, 0, 0, 0))
+                    cornerRadius = dpf(10f)
+                }
+            }
+            hero.addView(topChip, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(10)
+                marginEnd = dp(10)
+            })
+
+            // Bottom overlay: crisp video title + duration pill.
+            val bottomOverlay = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM
+                setPadding(dp(14), dp(12), dp(12), dp(12))
+            }
+            val titleBlock = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            titleBlock.addView(text(14.5f, Color.WHITE, true).apply {
+                text = res.title.ifBlank { "Download" }
+                maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                setPadding(0, dp(3), 0, 0)
+                setShadowLayer(dpf(4f), 0f, dpf(1f), Color.argb(180, 0, 0, 0))
+            })
+            val subInfo = ArrayList<String>()
+            if (formats.size > 1) subInfo += "${formats.size} qualities found"
+            else subInfo += "Ready to download"
+            titleBlock.addView(text(11f, white70, false).apply {
+                text = subInfo.joinToString(" · ")
+                setPadding(0, dp(2), 0, 0)
+            })
+            bottomOverlay.addView(titleBlock, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            if (res.formattedDuration.isNotBlank()) {
+                val dur = text(11f, Color.WHITE, true).apply {
+                    text = res.formattedDuration
+                    fontFeatureSettings = "tnum"
+                    setPadding(dp(8), dp(3), dp(8), dp(3))
+                    background = GradientDrawable().apply {
+                        setColor(Color.argb(175, 0, 0, 0))
+                        cornerRadius = dpf(8f)
+                    }
+                }
+                bottomOverlay.addView(dur, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(8)
+                })
+            }
+            hero.addView(bottomOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+
+            // Subtle glass rim inside the thumbnail card.
+            val border = View(context).apply {
+                background = GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(1), Color.argb(46, 255, 255, 255))
+                    cornerRadius = heroR
+                }
+            }
+            hero.addView(border, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+            b.addView(hero, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(142)).apply {
+                bottomMargin = dp(12)
+            })
+        } else {
+            val fileBox = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = HaloButtons.background(BtnStyle.CLEAR, dpf(18f))
+            }
+            val thumb = roundImage(s.thumb, dpf(12f), Colors.GRAPHITE, R.drawable.ic_download)
+            siphonThumbImage = thumb
+            val metaCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), 0, 0, 0)
+            }
+            metaCol.addView(text(14f, Color.WHITE, true).apply {
+                text = res.title.ifBlank { "Download" }
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            val subParts = ArrayList<String>()
+            if (res.site.isNotBlank()) subParts += res.site
+            if (res.formattedDuration.isNotBlank()) subParts += res.formattedDuration
+            if (res.isDirectFile) subParts += "Direct file"
+            if (subParts.isNotEmpty()) {
+                metaCol.addView(text(11.5f, white55, false).apply {
+                    text = subParts.joinToString(" · ")
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, dp(3), 0, 0)
+                })
+            }
+            fileBox.addView(thumb, LinearLayout.LayoutParams(dp(44), dp(44)))
+            fileBox.addView(metaCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            b.addView(fileBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
             })
         }
-        val header = hRow().apply {
-            addView(thumb, LinearLayout.LayoutParams(dp(50), dp(50)))
-            addView(metaCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        b.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(12)
-        })
 
         if (!s.error.isNullOrBlank()) {
             val err = text(12f, Color.rgb(255, 138, 128), false).apply {
@@ -4054,86 +4229,105 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             })
         }
 
-        b.addView(text(11.5f, white55, true).apply {
-            text = if (res.isDirectFile) "File details" else "Choose quality and size"
-            setPadding(0, 0, 0, dp(8))
-        })
-
-        val formatsList = LinearLayout(context).apply {
+        // Compact 2-column quality & size picker (single wide tile if only 1 option).
+        val formatsGrid = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val formats = if (res.formats.isNotEmpty()) res.formats else listOf(
-            SiphonLink.FormatOption("best", "Best quality", "mp4", 0L, "", false),
-        )
-        formats.forEachIndexed { idx, fmt ->
+        val useTwoCols = formats.size > 1
+        fun makeTile(idx: Int, fmt: SiphonLink.FormatOption): View {
             val picked = idx == s.selectedIndex
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(10), dp(14), dp(10))
+            val tile = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(13), dp(9), dp(13), dp(9))
                 background = HaloButtons.background(if (picked) BtnStyle.MAIN else BtnStyle.CLEAR, dpf(16f))
             }
-            val labelText = if (fmt.ext.isNotBlank() && !fmt.label.contains(fmt.ext, ignoreCase = true)) {
-                "${fmt.label} · ${fmt.ext.uppercase()}"
-            } else {
-                fmt.label
-            }
             val titleView = text(13f, if (picked) Color.BLACK else Color.WHITE, true).apply {
-                text = labelText
+                text = fmt.label
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
             }
-            val sizeLabel = fmt.formattedSize.ifBlank { fmt.ext.uppercase() }
-            val sizeView = text(12f, if (picked) Color.argb(180, 0, 0, 0) else white70, true).apply {
-                text = sizeLabel
+            val detailParts = ArrayList<String>()
+            if (fmt.formattedSize.isNotBlank()) detailParts += fmt.formattedSize
+            if (fmt.ext.isNotBlank()) detailParts += fmt.ext.uppercase()
+            val detailText = if (detailParts.isNotEmpty()) detailParts.joinToString(" · ") else "Auto"
+            val sizeView = text(11f, if (picked) Color.argb(175, 0, 0, 0) else white70, true).apply {
+                text = detailText
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 fontFeatureSettings = "tnum"
+                setPadding(0, dp(2), 0, 0)
             }
-            row.addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(sizeView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(8)
-            })
-            HaloButtons.react(row, null, { hapticsEnabled }, depth = 0.96f)
-            row.setOnClickListener {
+            tile.addView(titleView)
+            tile.addView(sizeView)
+            HaloButtons.react(tile, null, { hapticsEnabled }, depth = 0.95f)
+            tile.setOnClickListener {
                 host.siphonSelectFormat(idx)
             }
-            siphonFormatViews += Triple(row, titleView, sizeView)
-            formatsList.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                if (idx > 0) topMargin = dp(6)
-            })
+            siphonFormatViews += Triple(tile, titleView, sizeView)
+            return tile
         }
-        formatsList.measure(
+
+        if (useTwoCols) {
+            var i = 0
+            while (i < formats.size) {
+                val pair = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                pair.addView(makeTile(i, formats[i]), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                if (i + 1 < formats.size) {
+                    pair.addView(
+                        makeTile(i + 1, formats[i + 1]),
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(7) },
+                    )
+                } else {
+                    pair.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(7) })
+                }
+                formatsGrid.addView(pair, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (i > 0) topMargin = dp(7)
+                })
+                i += 2
+            }
+        } else {
+            formatsGrid.addView(makeTile(0, formats[0]), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        formatsGrid.measure(
             MeasureSpec.makeMeasureSpec((w - dp(36)).coerceAtLeast(dp(120)), MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
         )
-        val scrollH = min(formatsList.measuredHeight, dp(192))
+        val scrollH = min(formatsGrid.measuredHeight, dp(140))
         val formatsScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
-            addView(formatsList, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(formatsGrid, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         b.addView(formatsScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollH))
 
+        val actionsCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
         val wifiBtn = pillButton("Download over WiFi", BtnStyle.MAIN) {
             host.siphonDownload(wifiOnly = true)
         }
         val dataBtn = pillButton("Download over data anyway", BtnStyle.CLEAR) {
             host.siphonDownload(wifiOnly = false)
         }
-        b.addView(wifiBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(12)
+        actionsCol.addView(wifiBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        actionsCol.addView(dataBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(7)
         })
-        b.addView(dataBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(8)
-        })
-        b.addView(text(11f, white55, false).apply {
+        actionsCol.addView(text(11f, white55, false).apply {
             text = if (res.isWifi) {
                 "Connected to WiFi. Starts right away in SIPHON."
             } else {
                 "Not on WiFi. WiFi option parks it in your SIPHON waitlist."
             }
             gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(7), 0, 0)
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        b.addView(actionsCol, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(12)
+        })
 
         col.addView(b)
         return col

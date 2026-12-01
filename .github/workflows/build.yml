@@ -40,7 +40,12 @@ jobs:
         run: |
           V="0.1.${{ github.run_number }}"
           cp app/build/outputs/apk/release/app-release.apk "Halo-$V.apk"
-          gh release create "v$V" "Halo-$V.apk" --title "Halo $V" --notes "${NOTES:-Manual build}"
+          if [ -f pc/HaloPC.exe ]; then
+            cp pc/HaloPC.exe "HaloPC.exe"
+            gh release create "v$V" "Halo-$V.apk" "HaloPC.exe" --title "Halo $V" --notes "${NOTES:-Manual build}"
+          else
+            gh release create "v$V" "Halo-$V.apk" --title "Halo $V" --notes "${NOTES:-Manual build}"
+          fi
 
       - name: Report failure
         if: failure()

@@ -1432,35 +1432,10 @@ class HaloService : AccessibilityService(), IslandView.Host {
 
         siphonIo.execute {
             val res = SiphonLink.inspect(this, clean)
-            main.post {
-                val cur = IslandStore.siphon
-                if (cur == null || cur.id != id) return@post
-                if (res.ok && res.formats.isNotEmpty()) {
-                    IslandStore.setSiphon(
-                        cur.copy(
-                            stage = SiphonStage.RESULTS,
-                            url = res.url,
-                            result = res,
-                            selectedIndex = 0,
-                            error = null,
-                            thumb = null,
-                        )
-                    )
-                    val thumbUrl = res.thumbnailUrl
-                    if (!thumbUrl.isNullOrBlank()) {
-                        siphonIo.execute {
-                            val bmp = fetchThumb(thumbUrl)
-                            if (bmp != null) {
-                                main.post {
-                                    val latest = IslandStore.siphon
-                                    if (latest != null && latest.id == id && latest.stage == SiphonStage.RESULTS) {
-                                        IslandStore.setSiphon(latest.copy(thumb = bmp))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
+            if (!res.ok || res.formats.isEmpty()) {
+                main.post {
+                    val cur = IslandStore.siphon
+                    if (cur == null || cur.id != id) return@post
                     IslandStore.setSiphon(
                         cur.copy(
                             stage = SiphonStage.INPUT,
@@ -1468,6 +1443,39 @@ class HaloService : AccessibilityService(), IslandView.Host {
                             error = res.error ?: "Could not inspect this link",
                         )
                     )
+                }
+                return@execute
+            }
+
+            // Fetch the video thumbnail while still in the compact inspecting pill so it appears on frame 1.
+            val thumbUrl = res.thumbnailUrl?.takeIf { it.isNotBlank() } ?: fallbackThumbUrl(res.url.ifBlank { clean })
+            val fastThumb = if (!thumbUrl.isNullOrBlank()) fetchThumb(thumbUrl, timeoutMs = 2400) else null
+
+            main.post {
+                val cur = IslandStore.siphon
+                if (cur == null || cur.id != id) return@post
+                IslandStore.setSiphon(
+                    cur.copy(
+                        stage = SiphonStage.RESULTS,
+                        url = res.url,
+                        result = res,
+                        selectedIndex = 0,
+                        error = null,
+                        thumb = fastThumb,
+                    )
+                )
+                if (fastThumb == null && !thumbUrl.isNullOrBlank()) {
+                    siphonIo.execute {
+                        val slowThumb = fetchThumb(thumbUrl, timeoutMs = 6000)
+                        if (slowThumb != null) {
+                            main.post {
+                                val latest = IslandStore.siphon
+                                if (latest != null && latest.id == id && latest.stage == SiphonStage.RESULTS) {
+                                    IslandStore.setSiphon(latest.copy(thumb = slowThumb))
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1493,9 +1501,9 @@ class HaloService : AccessibilityService(), IslandView.Host {
                 val latest = IslandStore.siphon
                 if (latest == null || latest.id != id) return@post
                 if (res.ok) {
-                    val shortStatus = if (res.message.contains("waitlist", ignoreCase = true)) "Waitlist" else "Downloading"
+                    val shortStatus = if (res.message.contains("waitlist", ignoreCase = true)) "Queued" else "Sent"
                     IslandStore.setSiphon(null)
-                    IslandStore.showPop("SIPHON", shortStatus, Colors.INK, R.drawable.ic_download, 3_400L, "saved")
+                    IslandStore.showPop("SIPHON", shortStatus, Colors.INK, R.drawable.ic_download, 2_800L, "saved")
                 } else {
                     IslandStore.setSiphon(latest.copy(stage = SiphonStage.RESULTS, error = res.message))
                 }
@@ -1513,23 +1521,67 @@ class HaloService : AccessibilityService(), IslandView.Host {
         IslandStore.setSiphon(null)
     }
 
-    private fun fetchThumb(url: String): android.graphics.Bitmap? = try {
-        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
-            connectTimeout = 5000
-            readTimeout = 5000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "Mozilla/5.0")
-        }
-        try {
-            if (conn.responseCode in 200..299) {
-                conn.inputStream.use { android.graphics.BitmapFactory.decodeStream(it) }
-            } else {
-                null
+    private fun fallbackThumbUrl(url: String): String? {
+        val yt = Regex("(?:youtube\\.com/(?:watch\\?v=|shorts/|embed/)|youtu\\.be/)([A-Za-z0-9_-]{11})", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.getOrNull(1)
+        return if (!yt.isNullOrBlank()) "https://i.ytimg.com/vi/$yt/hqdefault.jpg" else null
+    }
+
+    private fun fetchThumb(startUrl: String, timeoutMs: Int = 5000): android.graphics.Bitmap? = try {
+        var current = startUrl.trim()
+        var bytes: ByteArray? = null
+        for (hop in 0 until 5) {
+            val conn = (java.net.URL(current).openConnection() as java.net.HttpURLConnection).apply {
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+                setRequestProperty("Accept", "image/webp,image/apng,image/*,*/*;q=0.8")
             }
-        } finally {
-            conn.disconnect()
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location") ?: break
+                    current = java.net.URL(java.net.URL(current), loc).toString()
+                    continue
+                }
+                if (code in 200..299) {
+                    bytes = conn.inputStream.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > 4 * 1024 * 1024) break
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    }
+                }
+                break
+            } finally {
+                conn.disconnect()
+            }
         }
-    } catch (_: Exception) {
+        val raw = bytes?.takeIf { it.isNotEmpty() } ?: return null
+        try {
+            val src = android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(raw))
+            android.graphics.ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width
+                val h = info.size.height
+                val maxSide = maxOf(w, h)
+                if (maxSide > 720) {
+                    val scale = 720f / maxSide
+                    decoder.setTargetSize((w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1))
+                }
+            }
+        } catch (_: Throwable) {
+            android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size)
+        }
+    } catch (_: Throwable) {
         null
     }
 
