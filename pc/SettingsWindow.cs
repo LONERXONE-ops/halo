@@ -541,11 +541,26 @@ namespace HaloPC
             picCard.Child = picStack;
             _pageHost.Children.Add(picCard);
 
-            // Motion & Colour card (NO Liquid Glass!)
+            // Liquid Glass & Motion card
             var motionCard = MakeCard();
             var motionStack = new StackPanel();
-            motionStack.Children.Add(MakeSectionTitle("Motion & accent"));
-            motionStack.Children.Add(MakeToggleRow("Album art colour wash", "Add a subtle dark ambient tint from the active song's cover art", _cfg.AlbumArtBackdrop, delegate(bool v)
+            motionStack.Children.Add(MakeSectionTitle("Liquid Glass & Motion"));
+            motionStack.Children.Add(MakeToggleRow("Liquid Glass", "Use see through frosted glass tiles, specular rim, and top sheen so your wallpaper shines through", _cfg.LiquidGlass, delegate(bool v)
+            {
+                _cfg.LiquidGlass = v;
+                SaveAndApply(false);
+                RenderCurrentPage();
+            }));
+            if (_cfg.LiquidGlass)
+            {
+                motionStack.Children.Add(MakeHaloSlider("Glass strength", _cfg.GlassStrength, 0, 100, "%", delegate(int v)
+                {
+                    _cfg.GlassStrength = v;
+                    SaveAndApply(false);
+                }));
+            }
+            motionStack.Children.Add(MakeDivider());
+            motionStack.Children.Add(MakeToggleRow("Album art colour wash", "Add a subtle ambient tint from the active song's cover art", _cfg.AlbumArtBackdrop, delegate(bool v)
             {
                 _cfg.AlbumArtBackdrop = v;
                 SaveAndApply(false);

@@ -29,7 +29,7 @@ namespace HaloPC
         private readonly SystemTelemetry _telemetry;
         private readonly Action _openSettings;
 
-        // Window chrome & pure matte black layered visuals (no Liquid Glass haze)
+        // Window chrome & layered visuals
         private readonly Grid _canvasHost;
         private readonly Border _shell;
         private readonly ScaleTransform _liquidScale;
@@ -37,10 +37,11 @@ namespace HaloPC
         private readonly Image _wallpaperImg;
         private readonly Border _wallpaperDim;
         private readonly Border _albumWash;
-        private readonly Border _edgeHairline;
+        private readonly Border _glassSheen;
+        private readonly Border _glassRim;
         private readonly Grid _contentHost;
 
-        // Camera alignment reticle (shown during "Detect where the camera is")
+        // Camera alignment reticle
         private readonly Border _cameraGuideOverlay;
 
         // Compact pill views
@@ -55,23 +56,26 @@ namespace HaloPC
         private readonly TextBlock _compactRightText;
         private readonly ContentControl _compactRightIcon;
 
-        // HUD Pop view (Volume / Battery / Privacy / Saved checkmark)
+        // HUD Pop view
         private readonly Grid _hudView;
         private readonly ContentControl _hudIcon;
         private readonly Border _hudBarTrack;
         private readonly Border _hudBarFill;
         private readonly TextBlock _hudLabel;
 
-        // Expanded card view
+        // Expanded card view & themeable glass surfaces
         private readonly Grid _expandedView;
+        private readonly Border _tabRail;
         private readonly Border[] _tabButtons = new Border[4];
         private readonly Border _pinBtn;
         private readonly Grid _tabBodyHost;
+        private readonly List<Border> _glassSurfaces = new List<Border>();
 
-        // Tab 0: Media (with interactive seekable timeline scrubber!)
+        // Tab 0: Redesigned Music / Now Playing
         private readonly Grid _mediaTab;
         private readonly Image _mediaArt;
         private readonly Border _mediaArtPlaceholder;
+        private readonly TextBlock _mediaSourceBadge;
         private readonly TextBlock _mediaTitle;
         private readonly TextBlock _mediaArtist;
         private readonly StackPanel _mediaWave;
@@ -80,21 +84,24 @@ namespace HaloPC
         private readonly TextBlock _mediaDurationText;
         private readonly Border _scrubTrack;
         private readonly Border _scrubFill;
+        private readonly Ellipse _scrubThumb;
         private readonly ContentControl _playIconHost;
         private readonly Border _volTrack;
         private readonly Border _volFill;
         private readonly TextBlock _volPctText;
         private readonly ContentControl _volIconHost;
 
-        // Tab 1: File Shelf
+        // Tab 1: Redesigned File Shelf
         private readonly Grid _shelfTab;
+        private readonly Border _shelfDeck;
         private readonly WrapPanel _shelfWrap;
-        private readonly TextBlock _shelfEmptyHint;
+        private readonly StackPanel _shelfEmptyHint;
         private readonly TextBlock _shelfCountText;
         private readonly List<string> _shelfFiles = new List<string>();
 
-        // Tab 2: Quick Hub
+        // Tab 2: Redesigned Quick Hub (unified frosted telemetry bar + 5 sleek tiles)
         private readonly Grid _hubTab;
+        private readonly Border _hubTelemetryStrip;
         private readonly TextBlock _hubCpuVal;
         private readonly TextBlock _hubRamVal;
         private readonly TextBlock _hubBatVal;
@@ -104,7 +111,7 @@ namespace HaloPC
         private readonly Border _hubMuteTile;
         private readonly TextBlock _hubMuteLabel;
 
-        // Tab 3: Clipboard
+        // Tab 3: Redesigned Clipboard
         private readonly Grid _clipTab;
         private readonly StackPanel _clipList;
         private readonly List<string> _clipHistory = new List<string>();
@@ -132,8 +139,9 @@ namespace HaloPC
         private long _hoverStartMs = 0;
         private long _leaveStartMs = 0;
         private long _timerEndMs = 0;
+        private long _lastTopmostMs = 0;
 
-        // Hardware state trackers
+        // Hardware trackers
         private int _lastVolume = -1;
         private bool _lastMuted = false;
         private bool _lastCharging = false;
@@ -146,9 +154,9 @@ namespace HaloPC
         private Point _shelfDragStart;
         private string _shelfDragFile;
 
-        private readonly DispatcherTimer _wiggleTimer; // 120Hz (8ms) ultra-responsive wiggle sampler
-        private readonly DispatcherTimer _fastTimer;   // 30Hz state / HUD / hover manager
-        private readonly DispatcherTimer _slowTimer;   // 1Hz SMTC / telemetry / camera / clipboard
+        private readonly DispatcherTimer _wiggleTimer; // 120Hz (8ms)
+        private readonly DispatcherTimer _fastTimer;   // 30Hz
+        private readonly DispatcherTimer _slowTimer;   // 1Hz
 
         public IslandWindow(HaloConfig cfg, MediaMonitor media, AudioController audio, SystemTelemetry telemetry, Action openSettings)
         {
@@ -168,7 +176,7 @@ namespace HaloPC
             AllowDrop = true;
 
             Width = 540;
-            Height = 310;
+            Height = 320;
 
             _canvasHost = new Grid();
             _canvasHost.Background = Brushes.Transparent;
@@ -185,7 +193,7 @@ namespace HaloPC
             _shell.Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
-                BlurRadius = 24,
+                BlurRadius = 26,
                 ShadowDepth = 6,
                 Opacity = 0.56,
                 Direction = 270
@@ -194,7 +202,7 @@ namespace HaloPC
             _shellGrid = new Grid();
             _shellGrid.ClipToBounds = true;
 
-            // Layer 1: Custom Island Wallpaper (optional)
+            // Layer 1: Custom Island Wallpaper (adopts 100% edge-to-edge in BOTH Floating AND Notch styles!)
             _wallpaperImg = new Image();
             _wallpaperImg.Stretch = Stretch.UniformToFill;
             _wallpaperImg.Visibility = Visibility.Collapsed;
@@ -208,48 +216,60 @@ namespace HaloPC
             _wallpaperDim.IsHitTestVisible = false;
             _shellGrid.Children.Add(_wallpaperDim);
 
-            // Layer 3: Subtle Album Art Ambient Glow (pure dark surface, zero glass haze)
+            // Layer 3: Album Art Ambient Glow
             _albumWash = new Border();
             _albumWash.Opacity = 0.0;
             _albumWash.IsHitTestVisible = false;
             _shellGrid.Children.Add(_albumWash);
 
-            // Layer 4: Content Area
+            // Layer 4: Liquid Glass Top Sheen (controlled by LiquidGlass toggle + GlassStrength)
+            _glassSheen = new Border();
+            _glassSheen.IsHitTestVisible = false;
+            _glassSheen.Background = new LinearGradientBrush(
+                new GradientStopCollection
+                {
+                    new GradientStop(Color.FromArgb(52, 255, 255, 255), 0.0),
+                    new GradientStop(Color.FromArgb(10, 255, 255, 255), 0.34),
+                    new GradientStop(Color.FromArgb(0, 255, 255, 255), 0.65)
+                },
+                new Point(0.5, 0.0),
+                new Point(0.5, 1.0));
+            _shellGrid.Children.Add(_glassSheen);
+
+            // Layer 5: Content Area
             _contentHost = new Grid();
             _shellGrid.Children.Add(_contentHost);
 
-            // Layer 5: Camera Alignment Reticle Overlay (only visible during camera calibration)
+            // Layer 6: Camera Alignment Reticle Overlay
             _cameraGuideOverlay = BuildCameraGuideOverlay();
             _shellGrid.Children.Add(_cameraGuideOverlay);
 
-            // Layer 6: Ultra-subtle precision dark edge hairline (no glass sheen!)
-            _edgeHairline = new Border();
-            _edgeHairline.IsHitTestVisible = false;
-            _edgeHairline.BorderThickness = new Thickness(1.0);
-            _edgeHairline.BorderBrush = HaloTheme.Brush(HaloTheme.IslandEdge);
-            _shellGrid.Children.Add(_edgeHairline);
+            // Layer 7: Liquid Glass Specular Rim / Subtle Edge
+            _glassRim = new Border();
+            _glassRim.IsHitTestVisible = false;
+            _glassRim.BorderThickness = new Thickness(1.0);
+            _shellGrid.Children.Add(_glassRim);
 
             _shell.Child = _shellGrid;
             _canvasHost.Children.Add(_shell);
             Content = _canvasHost;
 
-            // Build views
+            // Build all redesigned sections
             _compactView = BuildCompactView(out _compactArt, out _compactArtWrap, out _compactDot, out _compactClock, out _privacyDot, out _compactWave, out _compactRightText, out _compactRightIcon);
             _hudView = BuildHudView(out _hudIcon, out _hudBarTrack, out _hudBarFill, out _hudLabel);
             _expandedView = BuildExpandedView(
-                out _pinBtn, out _tabBodyHost,
-                out _mediaTab, out _mediaArt, out _mediaArtPlaceholder, out _mediaTitle, out _mediaArtist, out _mediaWave,
-                out _mediaElapsedText, out _mediaDurationText, out _scrubTrack, out _scrubFill,
+                out _tabRail, out _pinBtn, out _tabBodyHost,
+                out _mediaTab, out _mediaArt, out _mediaArtPlaceholder, out _mediaSourceBadge, out _mediaTitle, out _mediaArtist, out _mediaWave,
+                out _mediaElapsedText, out _mediaDurationText, out _scrubTrack, out _scrubFill, out _scrubThumb,
                 out _playIconHost, out _volTrack, out _volFill, out _volPctText, out _volIconHost,
-                out _shelfTab, out _shelfWrap, out _shelfEmptyHint, out _shelfCountText,
-                out _hubTab, out _hubCpuVal, out _hubRamVal, out _hubBatVal, out _hubCamVal, out _hubTimerTile, out _hubTimerLabel, out _hubMuteTile, out _hubMuteLabel,
+                out _shelfTab, out _shelfDeck, out _shelfWrap, out _shelfEmptyHint, out _shelfCountText,
+                out _hubTab, out _hubTelemetryStrip, out _hubCpuVal, out _hubRamVal, out _hubBatVal, out _hubCamVal, out _hubTimerTile, out _hubTimerLabel, out _hubMuteTile, out _hubMuteLabel,
                 out _clipTab, out _clipList);
 
             _contentHost.Children.Add(_compactView);
             _contentHost.Children.Add(_hudView);
             _contentHost.Children.Add(_expandedView);
 
-            // Shell interactions
             _shell.MouseEnter += delegate
             {
                 _isPointerInside = true;
@@ -272,7 +292,6 @@ namespace HaloPC
             };
             _shell.MouseWheel += OnIslandMouseWheel;
 
-            // Drag & Drop File Shelf
             DragEnter += OnIslandDragEnter;
             DragOver += OnIslandDragOver;
             DragLeave += OnIslandDragLeave;
@@ -282,7 +301,9 @@ namespace HaloPC
             {
                 _hwnd = new WindowInteropHelper(this).Handle;
                 int ex = GetWindowLong(_hwnd, -20);
-                SetWindowLong(_hwnd, -20, ex | 0x00000080 | 0x08000000);
+                // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+                SetWindowLong(_hwnd, -20, ex | 0x00000080 | 0x08000000 | 0x00000008);
+                SystemTelemetry.EnsureTopmost(_hwnd);
                 PositionWindowOnMonitor();
                 ApplyVisualConfig();
                 if (_cfg.TriggerMode == "Always")
@@ -297,19 +318,16 @@ namespace HaloPC
 
             CompositionTarget.Rendering += OnRenderFrame;
 
-            // Ultra-responsive 120Hz (8ms) wiggle & drag-to-top detector
             _wiggleTimer = new DispatcherTimer(DispatcherPriority.Input);
             _wiggleTimer.Interval = TimeSpan.FromMilliseconds(8);
             _wiggleTimer.Tick += OnWiggleTick;
             _wiggleTimer.Start();
 
-            // 30Hz state / HUD / dwell manager
             _fastTimer = new DispatcherTimer();
             _fastTimer.Interval = TimeSpan.FromMilliseconds(32);
             _fastTimer.Tick += OnFastTick;
             _fastTimer.Start();
 
-            // 1Hz SMTC / timeline / CPU / RAM / battery / camera privacy / clipboard
             _slowTimer = new DispatcherTimer();
             _slowTimer.Interval = TimeSpan.FromMilliseconds(1000);
             _slowTimer.Tick += OnSlowTick;
@@ -318,13 +336,12 @@ namespace HaloPC
             Loaded += delegate { PollSlowNow(); };
         }
 
-        public CameraStatus LatestCameraStatus { get { return _camStatus; } }
-
         public void ApplyConfig(HaloConfig cfg, bool replayMotion)
         {
             _cfg = cfg;
             PositionWindowOnMonitor();
             ApplyVisualConfig();
+            ApplyShellFrame();
 
             if (replayMotion)
             {
@@ -335,8 +352,8 @@ namespace HaloPC
                 }
                 else
                 {
-                    _spW.Kick(160);
-                    _spH.Kick(-70);
+                    _spW.Kick(145);
+                    _spH.Kick(-65);
                     UpdateSpringTargets(true);
                 }
             }
@@ -371,7 +388,7 @@ namespace HaloPC
         {
             RevealFor(4500);
             SetMode(IslandMode.Compact);
-            _spW.Kick(130);
+            _spW.Kick(125);
         }
 
         public void ShowPreviewExpanded()
@@ -422,16 +439,14 @@ namespace HaloPC
         private double GetDpiX()
         {
             var src = PresentationSource.FromVisual(this);
-            if (src != null && src.CompositionTarget != null)
-                return src.CompositionTarget.TransformToDevice.M11;
+            if (src != null && src.CompositionTarget != null) return src.CompositionTarget.TransformToDevice.M11;
             return 1.0;
         }
 
         private double GetDpiY()
         {
             var src = PresentationSource.FromVisual(this);
-            if (src != null && src.CompositionTarget != null)
-                return src.CompositionTarget.TransformToDevice.M22;
+            if (src != null && src.CompositionTarget != null) return src.CompositionTarget.TransformToDevice.M22;
             return 1.0;
         }
 
@@ -449,12 +464,31 @@ namespace HaloPC
             Top = monTop;
         }
 
+        private Brush SurfaceFillBrush()
+        {
+            if (_cfg.LiquidGlass)
+                return HaloTheme.Brush(Color.FromArgb(30, 255, 255, 255));
+            return HaloTheme.Brush(HaloTheme.TileIdle);
+        }
+
+        private Brush SurfaceHoverBrush()
+        {
+            if (_cfg.LiquidGlass)
+                return HaloTheme.Brush(Color.FromArgb(54, 255, 255, 255));
+            return HaloTheme.Brush(HaloTheme.TileHover);
+        }
+
+        private Brush SurfaceBorderBrush()
+        {
+            if (_cfg.LiquidGlass)
+                return HaloTheme.Brush(Color.FromArgb(42, 255, 255, 255));
+            return HaloTheme.Brush(HaloTheme.SubtleBorder);
+        }
+
         private void ApplyVisualConfig()
         {
-            // Pure matte black base (Liquid Glass completely removed)
-            _shell.Background = HaloTheme.Brush(HaloTheme.Black);
-
-            // Optional custom Island Wallpaper
+            // Wallpaper fills the island cleanly in BOTH Floating AND Notch modes
+            bool hasWallpaper = false;
             if (!string.IsNullOrWhiteSpace(_cfg.IslandPicPath) && File.Exists(_cfg.IslandPicPath))
             {
                 if (_loadedWallpaperPath != _cfg.IslandPicPath)
@@ -464,7 +498,7 @@ namespace HaloPC
                         var bi = new BitmapImage();
                         bi.BeginInit();
                         bi.CacheOption = BitmapCacheOption.OnLoad;
-                        bi.DecodePixelWidth = 600;
+                        bi.DecodePixelWidth = 640;
                         bi.UriSource = new Uri(_cfg.IslandPicPath, UriKind.Absolute);
                         bi.EndInit();
                         bi.Freeze();
@@ -477,8 +511,9 @@ namespace HaloPC
                         _loadedWallpaperPath = "";
                     }
                 }
-                _wallpaperImg.Visibility = _wallpaperImg.Source != null ? Visibility.Visible : Visibility.Collapsed;
-                _wallpaperDim.Visibility = _wallpaperImg.Visibility;
+                hasWallpaper = _wallpaperImg.Source != null;
+                _wallpaperImg.Visibility = hasWallpaper ? Visibility.Visible : Visibility.Collapsed;
+                _wallpaperDim.Visibility = hasWallpaper ? Visibility.Visible : Visibility.Collapsed;
                 byte dimA = (byte)(255 * Math.Max(0, Math.Min(90, _cfg.PicDim)) / 100.0);
                 _wallpaperDim.Background = HaloTheme.Brush(Color.FromArgb(dimA, 0, 0, 0));
             }
@@ -490,6 +525,51 @@ namespace HaloPC
                 _wallpaperDim.Visibility = Visibility.Collapsed;
             }
 
+            // Liquid Glass toggle: translucent frosted glass tiles + rim & sheen when ON, pure matte black when OFF
+            if (_cfg.LiquidGlass)
+            {
+                double g = Math.Max(0.0, Math.Min(1.0, _cfg.GlassStrength / 100.0));
+                byte fillA = hasWallpaper ? (byte)255 : (byte)(255 - (int)(66 * g));
+                byte tint = (byte)(10 * g);
+                _shell.Background = HaloTheme.Brush(Color.FromArgb(fillA, tint, tint, (byte)(tint + 4 * g)));
+                _glassSheen.Visibility = Visibility.Visible;
+                _glassSheen.Opacity = 0.25 + g * 0.75;
+                _glassRim.BorderBrush = new LinearGradientBrush(
+                    new GradientStopCollection
+                    {
+                        new GradientStop(Color.FromArgb((byte)(90 + 95 * g), 255, 255, 255), 0.0),
+                        new GradientStop(Color.FromArgb((byte)(22 + 26 * g), 255, 255, 255), 0.45),
+                        new GradientStop(Color.FromArgb((byte)(48 + 44 * g), 255, 255, 255), 1.0)
+                    },
+                    new Point(0.0, 0.0),
+                    new Point(1.0, 1.0));
+                _glassRim.Opacity = 1.0;
+            }
+            else
+            {
+                _shell.Background = HaloTheme.Brush(HaloTheme.Black);
+                _glassSheen.Visibility = Visibility.Collapsed;
+                _glassRim.BorderBrush = HaloTheme.Brush(HaloTheme.IslandEdge);
+                _glassRim.Opacity = 1.0;
+            }
+
+            // Live-update every inner tile / rail / shelf / chip surface to frosted glass (no heavy black blocks!) or solid matte!
+            Brush fill = SurfaceFillBrush();
+            Brush border = SurfaceBorderBrush();
+            for (int i = 0; i < _glassSurfaces.Count; i++)
+            {
+                var surf = _glassSurfaces[i];
+                if (surf == null) continue;
+                // Don't overwrite active white/orange state on timer/mute tiles
+                if (surf == _hubTimerTile && _timerEndMs > 0) continue;
+                if (surf == _hubMuteTile && _lastMuted) continue;
+                surf.Background = fill;
+                surf.BorderBrush = border;
+                surf.BorderThickness = new Thickness(_cfg.LiquidGlass ? 0.8 : 0.0);
+            }
+
+            RefreshShelfUI();
+            RefreshClipUI();
             UpdateAlbumWash();
         }
 
@@ -500,23 +580,24 @@ namespace HaloPC
             {
                 Color c = m.AccentColor;
                 _albumWash.Background = new RadialGradientBrush(
-                    Color.FromArgb(62, c.R, c.G, c.B),
+                    Color.FromArgb(72, c.R, c.G, c.B),
                     Color.FromArgb(0, c.R, c.G, c.B))
                 {
-                    GradientOrigin = new Point(0.16, 0.25),
-                    Center = new Point(0.16, 0.25),
-                    RadiusX = 0.78,
-                    RadiusY = 0.90
+                    GradientOrigin = new Point(0.15, 0.25),
+                    Center = new Point(0.15, 0.25),
+                    RadiusX = 0.80,
+                    RadiusY = 0.92
                 };
-                double targetOp = _mode == IslandMode.Expanded && _tab == ActiveTab.Media ? 0.92 : 0.35;
-                var anim = new DoubleAnimation(targetOp, TimeSpan.FromMilliseconds(320));
-                anim.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                double targetOp = _mode == IslandMode.Expanded && _tab == ActiveTab.Media ? 0.95 : 0.35;
+                var anim = new DoubleAnimation(targetOp, TimeSpan.FromMilliseconds(320))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                };
                 _albumWash.BeginAnimation(OpacityProperty, anim);
             }
             else
             {
-                var anim = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(260));
-                _albumWash.BeginAnimation(OpacityProperty, anim);
+                _albumWash.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(240)));
             }
         }
 
@@ -526,7 +607,7 @@ namespace HaloPC
             _spW.Snap(Math.Max(104, _cfg.CompactWidth * 0.7));
             _spH.Snap(4.0);
             _spR.Snap(2.0);
-            _spY.Snap(-34.0);
+            _spY.Snap(_cfg.IslandStyle == "Notch" ? -26.0 : -34.0);
             _spAlpha.Snap(0.0);
             ApplyShellFrame();
             SetClickThrough(true);
@@ -542,7 +623,7 @@ namespace HaloPC
         }
 
         /// <summary>
-        /// Smoothly fades & glides a content layer in (zero hard pop transitions!).
+        /// Smooth coordinated content entrance (fade + gentle slide + micro-scale) so dropdown opening feels seamless.
         /// </summary>
         private static void AnimateContentReveal(UIElement el, double fromY, double fromScale, int ms)
         {
@@ -552,7 +633,7 @@ namespace HaloPC
             var tr = new TranslateTransform(0, fromY);
             tg.Children.Add(sc);
             tg.Children.Add(tr);
-            el.RenderTransformOrigin = new Point(0.5, 0.2);
+            el.RenderTransformOrigin = new Point(0.5, 0.0);
             el.RenderTransform = tg;
 
             var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
@@ -578,7 +659,7 @@ namespace HaloPC
                 sc.BeginAnimation(ScaleTransform.ScaleXProperty, down);
                 sc.BeginAnimation(ScaleTransform.ScaleYProperty, down);
             };
-            MouseButtonEventHandler upHandler = delegate
+            el.PreviewMouseLeftButtonUp += delegate
             {
                 var up = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(220))
                 {
@@ -587,7 +668,6 @@ namespace HaloPC
                 sc.BeginAnimation(ScaleTransform.ScaleXProperty, up);
                 sc.BeginAnimation(ScaleTransform.ScaleYProperty, up);
             };
-            el.PreviewMouseLeftButtonUp += upHandler;
             el.MouseLeave += delegate
             {
                 var back = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(160));
@@ -601,18 +681,26 @@ namespace HaloPC
             if (_mode == next)
             {
                 UpdateSpringTargets(false);
+                if (next != IslandMode.Hidden) SystemTelemetry.EnsureTopmost(_hwnd);
                 return;
             }
             IslandMode prev = _mode;
             _mode = next;
 
+            // Always guarantee Z-order above Chrome / apps whenever visible!
+            if (next != IslandMode.Hidden)
+            {
+                SystemTelemetry.EnsureTopmost(_hwnd);
+                _lastTopmostMs = Environment.TickCount;
+            }
+
             _compactView.Visibility = Visibility.Collapsed;
             _hudView.Visibility = Visibility.Collapsed;
             _expandedView.Visibility = Visibility.Collapsed;
 
-            if (next == IslandMode.Compact) AnimateContentReveal(_compactView, -4.0, 0.94, 180);
-            else if (next == IslandMode.HudPop) AnimateContentReveal(_hudView, -4.0, 0.94, 160);
-            else if (next == IslandMode.Expanded) AnimateContentReveal(_expandedView, -8.0, 0.96, 220);
+            if (next == IslandMode.Compact) AnimateContentReveal(_compactView, -6.0, 0.94, 190);
+            else if (next == IslandMode.HudPop) AnimateContentReveal(_hudView, -5.0, 0.94, 170);
+            else if (next == IslandMode.Expanded) AnimateContentReveal(_expandedView, -10.0, 0.96, 240);
 
             SetClickThrough(next == IslandMode.Hidden);
             UpdateAlbumWash();
@@ -622,25 +710,25 @@ namespace HaloPC
 
             if (prev == IslandMode.Hidden && next != IslandMode.Hidden)
             {
-                _spY.Kick(125);
-                _spH.Kick(95);
+                _spY.Kick(_cfg.IslandStyle == "Notch" ? 65 : 120);
+                _spH.Kick(90);
             }
             else if (next == IslandMode.Expanded && prev == IslandMode.Compact)
             {
-                _spW.Kick(145);
+                _spW.Kick(130);
             }
             else if (next == IslandMode.Compact && prev == IslandMode.Expanded)
             {
-                _spH.Kick(-85);
+                _spH.Kick(-80);
             }
         }
 
         private double TargetExpandedHeight()
         {
-            if (_tab == ActiveTab.Media) return 190.0;
-            if (_tab == ActiveTab.Shelf) return _shelfFiles.Count > 2 ? 186.0 : 154.0;
-            if (_tab == ActiveTab.Hub) return 162.0;
-            return 174.0;
+            if (_tab == ActiveTab.Media) return 196.0;
+            if (_tab == ActiveTab.Shelf) return _shelfFiles.Count > 2 ? 190.0 : 158.0;
+            if (_tab == ActiveTab.Hub) return 164.0;
+            return 178.0;
         }
 
         private void UpdateSpringTargets(bool growing)
@@ -657,32 +745,30 @@ namespace HaloPC
 
             if (_mode == IslandMode.Hidden)
             {
-                _spW.To(Math.Max(98.0, _cfg.CompactWidth * 0.70), k, Math.Max(z, 0.80));
-                _spH.To(5.0, k * 1.18, Math.Max(z, 0.82));
-                _spR.To(2.5, k, 0.86);
-                _spY.To(-36.0, k * 1.15, Math.Max(z, 0.82));
+                _spW.To(Math.Max(98.0, _cfg.CompactWidth * 0.72), k, Math.Max(z, 0.80));
+                _spH.To(notch ? 0.0 : 5.0, k * 1.18, Math.Max(z, 0.82));
+                _spR.To(notch ? 6.0 : 2.5, k, 0.86);
+                _spY.To(notch ? -2.0 : -36.0, k * 1.15, Math.Max(z, 0.82));
                 _spAlpha.To(0.0, k * 1.8, 0.96);
             }
             else if (_mode == IslandMode.Compact)
             {
                 double w = _cfg.CompactWidth;
                 if (_cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying)
-                {
-                    w = Math.Max(152.0, Math.Min(206.0, _cfg.CompactWidth));
-                }
+                    w = Math.Max(154.0, Math.Min(210.0, _cfg.CompactWidth));
                 double h = _cfg.CompactHeight;
                 _spW.To(w, growing ? k * 1.14 : k, z);
                 _spH.To(h, growing ? k : k * 1.16, growing ? z : Math.Max(z, 0.74));
-                _spR.To(notch ? 14.0 : h / 2.0, k, z);
+                _spR.To(notch ? 15.0 : h / 2.0, k, z);
                 _spY.To(topY, k, growing ? z : Math.Max(z, 0.74));
                 _spAlpha.To(1.0, k * 1.9, 0.94);
             }
             else if (_mode == IslandMode.HudPop)
             {
                 double h = Math.Max(30.0, _cfg.CompactHeight + 2.0);
-                _spW.To(Math.Max(188.0, _cfg.CompactWidth + 14.0), k * 1.15, z);
+                _spW.To(Math.Max(190.0, _cfg.CompactWidth + 14.0), k * 1.15, z);
                 _spH.To(h, k, z);
-                _spR.To(notch ? 15.0 : h / 2.0, k, z);
+                _spR.To(notch ? 16.0 : h / 2.0, k, z);
                 _spY.To(topY, k, z);
                 _spAlpha.To(1.0, k * 2.0, 0.94);
             }
@@ -690,8 +776,7 @@ namespace HaloPC
             {
                 double w = _cfg.ExpandedWidth;
                 double h = TargetExpandedHeight();
-                // Asymmetric spring: width leads height on expansion for fluid Alcove / iOS morph
-                _spW.To(w, k * 1.16, z);
+                _spW.To(w, k * 1.15, z);
                 _spH.To(h, k * 0.98, z);
                 _spR.To(26.0, k, z);
                 _spY.To(topY, k, z);
@@ -722,14 +807,13 @@ namespace HaloPC
                 _liquidScale.ScaleY = 1.0;
             }
 
-            // Live beat bars
             if (_mode != IslandMode.Hidden && _cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying)
             {
                 _wavePhase += dt * 7.8;
                 float peak = _audio.GetAudioPeak();
                 double energy = 0.24 + Math.Min(1.0, peak * 1.9) * 0.76;
                 AnimateBars(_compactBars, 12.0, energy);
-                AnimateBars(_mediaBars, 20.0, energy);
+                AnimateBars(_mediaBars, 22.0, energy);
             }
         }
 
@@ -744,21 +828,44 @@ namespace HaloPC
             }
         }
 
+        /// <summary>
+        /// Builds an exact shell clip geometry: full rounded pill for Floating mode,
+        /// or flat top-bezel + rounded bottom corners for Notch mode so the wallpaper fills 100% edge-to-edge with ZERO black corners!
+        /// </summary>
+        private static Geometry BuildShellGeometry(double w, double h, double r, bool notch)
+        {
+            if (!notch)
+            {
+                return new RectangleGeometry(new Rect(0, 0, w, h), r, r);
+            }
+            double br = Math.Min(r, Math.Min(h, w / 2.0));
+            var fig = new PathFigure();
+            fig.StartPoint = new Point(0, 0);
+            fig.IsClosed = true;
+            fig.Segments.Add(new LineSegment(new Point(w, 0), true));
+            fig.Segments.Add(new LineSegment(new Point(w, Math.Max(0, h - br)), true));
+            fig.Segments.Add(new ArcSegment(new Point(w - br, h), new Size(br, br), 0, false, SweepDirection.Clockwise, true));
+            fig.Segments.Add(new LineSegment(new Point(br, h), true));
+            fig.Segments.Add(new ArcSegment(new Point(0, Math.Max(0, h - br)), new Size(br, br), 0, false, SweepDirection.Clockwise, true));
+            var geo = new PathGeometry();
+            geo.Figures.Add(fig);
+            return geo;
+        }
+
         private void ApplyShellFrame()
         {
             double w = Math.Max(40.0, _spW.Value);
-            double h = Math.Max(4.0, _spH.Value);
+            double h = Math.Max(2.0, _spH.Value);
             double r = Math.Max(2.0, Math.Min(_spR.Value, h / 2.0));
             double a = Math.Max(0.0, Math.Min(1.0, _spAlpha.Value));
+            bool notch = _cfg.IslandStyle == "Notch";
 
-            // Subtle velocity-driven liquid squash & stretch (ported from mobile Halo computeLiquid)
-            double cap = _mode == IslandMode.Expanded ? 0.015 : 0.035;
-            double sx = 1.0 + Math.Max(-cap, Math.Min(cap, (_spW.Velocity / 4800.0) - (_spH.Velocity / 7200.0)));
-            double sy = 1.0 + Math.Max(-cap, Math.Min(cap, (_spH.Velocity / 4800.0) - (_spW.Velocity / 7200.0)));
+            double cap = _mode == IslandMode.Expanded ? 0.015 : 0.032;
+            double sx = 1.0 + Math.Max(-cap, Math.Min(cap, (_spW.Velocity / 5000.0) - (_spH.Velocity / 7400.0)));
+            double sy = 1.0 + Math.Max(-cap, Math.Min(cap, (_spH.Velocity / 5000.0) - (_spW.Velocity / 7400.0)));
             _liquidScale.ScaleX = sx;
             _liquidScale.ScaleY = sy;
 
-            bool notch = _cfg.IslandStyle == "Notch";
             var cr = notch ? new CornerRadius(0, 0, r, r) : new CornerRadius(r);
 
             _shell.Width = w;
@@ -767,54 +874,45 @@ namespace HaloPC
             _shell.Margin = new Thickness(0, _spY.Value, 0, 0);
             _shell.Opacity = a;
 
-            _edgeHairline.CornerRadius = cr;
+            _glassSheen.CornerRadius = cr;
+            _glassRim.CornerRadius = cr;
+            _glassRim.BorderThickness = notch ? new Thickness(1.0, 0.0, 1.0, 1.0) : new Thickness(1.0);
             _wallpaperDim.CornerRadius = cr;
             _albumWash.CornerRadius = cr;
 
-            _shellGrid.Clip = new RectangleGeometry(new Rect(0, 0, w, h), r, r);
+            // Exact Notch or Floating geometry so wallpaper NEVER leaves black triangles in top corners!
+            _shellGrid.Clip = BuildShellGeometry(w, h, r, notch);
         }
 
-        /// <summary>
-        /// High-frequency 120Hz (8ms) trigger loop: makes cursor wiggle and file-drag reveal feel instantaneous!
-        /// </summary>
         private void OnWiggleTick(object sender, EventArgs e)
         {
             var mon = SystemTelemetry.GetMonitor(_cfg.MonitorIndex);
             bool fs = _cfg.HideInFullscreen && SystemTelemetry.IsFullscreenActive(mon, _hwnd);
             if (fs && !_pinned && !_cameraGuideActive && !_draggingFileOver) return;
 
-            // Global file-drag reveal
             if (_cfg.ShowFileShelf && _mode == IslandMode.Hidden && SystemTelemetry.IsLeftMouseDown())
             {
                 if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 180, 34))
                 {
-                    SelectTab(ActiveTab.Shelf);
+                    SelectTab(ActiveTab.Shelf, true);
                     RevealFor(4500);
                     SetMode(IslandMode.Expanded);
                     return;
                 }
             }
 
-            // Ultra-responsive wiggle at top edge
             if (_telemetry.CheckTopWiggle(mon, _cfg.WiggleSensitivity))
             {
                 RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
                 if (_mode == IslandMode.Hidden)
-                {
                     SetMode(IslandMode.Compact);
-                }
                 else if (_mode == IslandMode.Compact)
-                {
                     SetMode(IslandMode.Expanded);
-                }
                 else if (_mode == IslandMode.Expanded && !_pinned)
-                {
                     SetMode(_cfg.TriggerMode == "Always" ? IslandMode.Compact : IslandMode.Hidden);
-                }
                 return;
             }
 
-            // Hover trigger mode
             if (_cfg.TriggerMode == "Hover" && _mode == IslandMode.Hidden)
             {
                 if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 120, 12))
@@ -830,6 +928,13 @@ namespace HaloPC
             long now = Environment.TickCount;
             var mon = SystemTelemetry.GetMonitor(_cfg.MonitorIndex);
 
+            // Periodically re-assert HWND_TOPMOST while visible so Chrome / other apps never cover Halo!
+            if (_mode != IslandMode.Hidden && (now - _lastTopmostMs) > 1200)
+            {
+                _lastTopmostMs = now;
+                SystemTelemetry.EnsureTopmost(_hwnd);
+            }
+
             bool fs = _cfg.HideInFullscreen && SystemTelemetry.IsFullscreenActive(mon, _hwnd);
             if (fs && !_pinned && !_cameraGuideActive && _mode != IslandMode.Hidden && !_draggingFileOver)
             {
@@ -837,7 +942,6 @@ namespace HaloPC
                 return;
             }
 
-            // Volume / Mute HUD
             if (_cfg.ShowVolumeHud)
             {
                 int vol = _audio.GetVolumePercent();
@@ -865,14 +969,12 @@ namespace HaloPC
                 }
             }
 
-            // Smooth hover dwell to expand (170ms)
             if (_mode == IslandMode.Compact && _isPointerInside && !_cameraGuideActive && _hoverStartMs > 0 && (now - _hoverStartMs) > 170)
             {
                 _hoverStartMs = 0;
                 SetMode(IslandMode.Expanded);
             }
 
-            // Smooth auto-collapse when cursor leaves Expanded
             if (_mode == IslandMode.Expanded && !_isPointerInside && !_pinned && !_draggingFileOver && _leaveStartMs > 0 && (now - _leaveStartMs) > 460)
             {
                 _leaveStartMs = 0;
@@ -880,28 +982,25 @@ namespace HaloPC
                 else SetMode(IslandMode.Hidden);
             }
 
-            // HUD Pop expiry
             if (_mode == IslandMode.HudPop && now > _hudUntilMs)
             {
                 if (ShouldStayCompact()) SetMode(IslandMode.Compact);
                 else SetMode(IslandMode.Hidden);
             }
 
-            // Compact auto-hide
             if (_mode == IslandMode.Compact && !_isPointerInside && !_pinned && !_cameraGuideActive && !ShouldStayCompact())
             {
                 SetMode(IslandMode.Hidden);
             }
 
-            // Countdown timer
             if (_timerEndMs > 0)
             {
                 long rem = _timerEndMs - now;
                 if (rem <= 0)
                 {
                     _timerEndMs = 0;
-                    _hubTimerLabel.Text = "5m Timer";
-                    _hubTimerTile.Background = HaloTheme.Brush(HaloTheme.TileIdle);
+                    _hubTimerLabel.Text = "Timer";
+                    _hubTimerTile.Background = SurfaceFillBrush();
                     ShowHudMoment(HaloTheme.IcTimer, HaloTheme.Orange, "Time's up", -1, 3200);
                 }
                 else
@@ -917,7 +1016,6 @@ namespace HaloPC
                 }
             }
 
-            // Smooth live scrubber advance while expanded on Media tab
             if (_mode == IslandMode.Expanded && _tab == ActiveTab.Media && _cfg.ShowMedia)
             {
                 UpdateScrubberUI();
@@ -936,10 +1034,7 @@ namespace HaloPC
             return false;
         }
 
-        private void OnSlowTick(object sender, EventArgs e)
-        {
-            PollSlowNow();
-        }
+        private void OnSlowTick(object sender, EventArgs e) { PollSlowNow(); }
 
         private async void PollSlowNow()
         {
@@ -970,14 +1065,11 @@ namespace HaloPC
             _lastCharging = charging;
             _lastBatteryPct = batPct;
 
-            // Camera & Microphone privacy check
             _camStatus = SystemTelemetry.DetectCameraAndPrivacy();
             if (_cfg.ShowPrivacyIndicator)
             {
                 if (_camStatus.CameraInUse && !_prevCamInUse)
-                {
                     ShowHudMoment(HaloTheme.IcCamera, HaloTheme.Green, "Camera on", -1, 2000);
-                }
                 _prevCamInUse = _camStatus.CameraInUse;
                 if (_camStatus.CameraInUse)
                 {
@@ -999,14 +1091,13 @@ namespace HaloPC
                 _privacyDot.Visibility = Visibility.Collapsed;
             }
 
-            // Telemetry cards in Quick Hub
             _telemetry.SampleCpu();
             _hubCpuVal.Text = _telemetry.CpuPercent + "%";
             _hubRamVal.Text = _telemetry.RamPercent() + "%";
             _hubBatVal.Text = hasBat ? (batPct + (charging ? "% ⚡" : "%")) : (SystemTelemetry.IsOnline() ? "Online" : "Offline");
             if (_camStatus.CameraInUse)
             {
-                _hubCamVal.Text = "Cam On";
+                _hubCamVal.Text = "Active";
                 _hubCamVal.Foreground = HaloTheme.Brush(HaloTheme.Green);
             }
             else if (_camStatus.MicInUse)
@@ -1016,11 +1107,10 @@ namespace HaloPC
             }
             else
             {
-                _hubCamVal.Text = _camStatus.HardwareFound ? "Ready" : "None";
+                _hubCamVal.Text = _camStatus.HardwareFound ? "Ready" : "Off";
                 _hubCamVal.Foreground = HaloTheme.Brush(HaloTheme.White70);
             }
 
-            // Clipboard history
             if (_cfg.ShowClipboard)
             {
                 try
@@ -1075,8 +1165,7 @@ namespace HaloPC
                 _compactRightText.Visibility = Visibility.Collapsed;
                 _compactRightIcon.Visibility = Visibility.Collapsed;
 
-                // Tint beat bars subtly with the album's colour (or clean white)
-                Color barCol = _cfg.AlbumArtBackdrop && m.AlbumArt != null ? Lighten(m.AccentColor, 0.45) : HaloTheme.Ink;
+                Color barCol = _cfg.AlbumArtBackdrop && m.AlbumArt != null ? Lighten(m.AccentColor, 0.48) : HaloTheme.Ink;
                 var br = HaloTheme.Brush(barCol);
                 for (int i = 0; i < _compactBars.Length; i++) _compactBars[i].Fill = br;
                 for (int i = 0; i < _mediaBars.Length; i++) _mediaBars[i].Fill = br;
@@ -1088,11 +1177,9 @@ namespace HaloPC
 
             if (hasSession)
             {
+                _mediaSourceBadge.Text = string.IsNullOrWhiteSpace(m.SourceApp) ? "NOW PLAYING" : m.SourceApp.ToUpperInvariant();
                 _mediaTitle.Text = m.Title;
-                string sub = m.Artist;
-                if (!string.IsNullOrWhiteSpace(m.SourceApp))
-                    sub = string.IsNullOrWhiteSpace(sub) ? m.SourceApp : (sub + "  ·  " + m.SourceApp);
-                _mediaArtist.Text = string.IsNullOrWhiteSpace(sub) ? "Active Media" : sub;
+                _mediaArtist.Text = string.IsNullOrWhiteSpace(m.Artist) ? "Playing media" : m.Artist;
                 _mediaArt.Source = m.AlbumArt;
                 _mediaArt.Visibility = m.AlbumArt != null ? Visibility.Visible : Visibility.Collapsed;
                 _mediaArtPlaceholder.Visibility = m.AlbumArt == null ? Visibility.Visible : Visibility.Collapsed;
@@ -1101,8 +1188,9 @@ namespace HaloPC
             }
             else
             {
+                _mediaSourceBadge.Text = "MEDIA";
                 _mediaTitle.Text = "Nothing playing";
-                _mediaArtist.Text = "Play Spotify, YouTube, or any media app";
+                _mediaArtist.Text = "Spotify, Chrome, YouTube, or VLC";
                 _mediaArt.Source = null;
                 _mediaArt.Visibility = Visibility.Collapsed;
                 _mediaArtPlaceholder.Visibility = Visibility.Visible;
@@ -1122,6 +1210,7 @@ namespace HaloPC
                 _mediaElapsedText.Text = "0:00";
                 _mediaDurationText.Text = "0:00";
                 _scrubFill.Width = 0;
+                _scrubThumb.Visibility = Visibility.Collapsed;
                 return;
             }
             TimeSpan pos = m.Position;
@@ -1134,7 +1223,10 @@ namespace HaloPC
             _mediaDurationText.Text = FormatTime(m.Duration);
             double trackW = _scrubTrack.ActualWidth > 10 ? _scrubTrack.ActualWidth : 280.0;
             double frac = Math.Max(0.0, Math.Min(1.0, pos.TotalSeconds / m.Duration.TotalSeconds));
-            _scrubFill.Width = trackW * frac;
+            double px = trackW * frac;
+            _scrubFill.Width = px;
+            _scrubThumb.Visibility = Visibility.Visible;
+            _scrubThumb.Margin = new Thickness(Math.Max(0, px - 4.5), 0, 0, 0);
         }
 
         private static string FormatTime(TimeSpan ts)
@@ -1208,18 +1300,18 @@ namespace HaloPC
             _volIconHost.Content = HaloTheme.Icon(muted ? HaloTheme.IcMute : HaloTheme.IcSpeaker, 13, muted ? HaloTheme.Red : HaloTheme.White70);
             double trackW = _volTrack.ActualWidth > 10 ? _volTrack.ActualWidth : 120.0;
             _volFill.Width = muted ? 0.0 : (trackW * Math.Max(0, Math.Min(100, vol)) / 100.0);
-            _hubMuteTile.Background = HaloTheme.Brush(muted ? HaloTheme.Ink : HaloTheme.TileIdle);
-            _hubMuteLabel.Foreground = HaloTheme.Brush(muted ? HaloTheme.Black : HaloTheme.White70);
+            _hubMuteTile.Background = muted ? HaloTheme.Brush(HaloTheme.Ink) : SurfaceFillBrush();
+            _hubMuteLabel.Foreground = HaloTheme.Brush(muted ? HaloTheme.Black : HaloTheme.Ink);
         }
 
         // =====================================================================
-        // View Builders (Redesigned Pure Matte Black Look & Feel)
+        // Ground-Up Redesigned Island Sections (Translucent Frosted Glass over Wallpaper!)
         // =====================================================================
 
         private Border BuildCameraGuideOverlay()
         {
             var b = new Border();
-            b.Background = HaloTheme.Brush(Color.FromArgb(220, 0, 0, 0));
+            b.Background = HaloTheme.Brush(Color.FromArgb(215, 0, 0, 0));
             b.Visibility = Visibility.Collapsed;
             b.IsHitTestVisible = false;
 
@@ -1263,7 +1355,7 @@ namespace HaloPC
             artWrap.Height = 19;
             artWrap.CornerRadius = new CornerRadius(9.5);
             artWrap.ClipToBounds = true;
-            artWrap.Background = HaloTheme.Brush(HaloTheme.CardElevated);
+            artWrap.Background = HaloTheme.Brush(Color.FromArgb(40, 255, 255, 255));
             artWrap.Visibility = Visibility.Collapsed;
             art = new Image();
             art.Stretch = Stretch.UniformToFill;
@@ -1359,7 +1451,7 @@ namespace HaloPC
             barTrack.Width = 66;
             barTrack.Height = 5;
             barTrack.CornerRadius = new CornerRadius(2.5);
-            barTrack.Background = HaloTheme.Brush(HaloTheme.TileHover);
+            barTrack.Background = HaloTheme.Brush(Color.FromArgb(46, 255, 255, 255));
             barTrack.Margin = new Thickness(0, 0, 8, 0);
             barTrack.VerticalAlignment = VerticalAlignment.Center;
 
@@ -1384,12 +1476,12 @@ namespace HaloPC
         }
 
         private Grid BuildExpandedView(
-            out Border pinBtn, out Grid tabBodyHost,
-            out Grid mediaTab, out Image mediaArt, out Border mediaArtPh, out TextBlock mediaTitle, out TextBlock mediaArtist, out StackPanel mediaWave,
-            out TextBlock elapsedTxt, out TextBlock durTxt, out Border scrubTrack, out Border scrubFill,
+            out Border tabRail, out Border pinBtn, out Grid tabBodyHost,
+            out Grid mediaTab, out Image mediaArt, out Border mediaArtPh, out TextBlock mediaSrcBadge, out TextBlock mediaTitle, out TextBlock mediaArtist, out StackPanel mediaWave,
+            out TextBlock elapsedTxt, out TextBlock durTxt, out Border scrubTrack, out Border scrubFill, out Ellipse scrubThumb,
             out ContentControl playIconHost, out Border volTrack, out Border volFill, out TextBlock volPct, out ContentControl volIconHost,
-            out Grid shelfTab, out WrapPanel shelfWrap, out TextBlock shelfEmpty, out TextBlock shelfCount,
-            out Grid hubTab, out TextBlock hubCpu, out TextBlock hubRam, out TextBlock hubBat, out TextBlock hubCam,
+            out Grid shelfTab, out Border shelfDeck, out WrapPanel shelfWrap, out StackPanel shelfEmpty, out TextBlock shelfCount,
+            out Grid hubTab, out Border hubTelemetryStrip, out TextBlock hubCpu, out TextBlock hubRam, out TextBlock hubBat, out TextBlock hubCam,
             out Border hubTimerTile, out TextBlock hubTimerLabel, out Border hubMuteTile, out TextBlock hubMuteLabel,
             out Grid clipTab, out StackPanel clipList)
         {
@@ -1399,43 +1491,48 @@ namespace HaloPC
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            // Top segmented bar
+            // --- REDESIGNED TOP BAR: Unified sleek frosted segmented pill rail + clean ghost window icons ---
             var topBar = new Grid();
             topBar.Margin = new Thickness(0, 0, 0, 11);
 
+            tabRail = new Border();
+            tabRail.CornerRadius = new CornerRadius(14);
+            tabRail.Padding = new Thickness(3);
+            tabRail.HorizontalAlignment = HorizontalAlignment.Left;
+            tabRail.VerticalAlignment = VerticalAlignment.Center;
+            _glassSurfaces.Add(tabRail);
+
             var tabs = new StackPanel();
             tabs.Orientation = Orientation.Horizontal;
-            tabs.HorizontalAlignment = HorizontalAlignment.Left;
-            tabs.VerticalAlignment = VerticalAlignment.Center;
-
-            _tabButtons[0] = MakeTabPill(ActiveTab.Media, HaloTheme.IcNote, "Media");
+            _tabButtons[0] = MakeTabPill(ActiveTab.Media, HaloTheme.IcNote, "Music");
             _tabButtons[1] = MakeTabPill(ActiveTab.Shelf, HaloTheme.IcFolder, "Shelf");
             _tabButtons[2] = MakeTabPill(ActiveTab.Hub, HaloTheme.IcGrid, "Hub");
             _tabButtons[3] = MakeTabPill(ActiveTab.Clip, HaloTheme.IcClip, "Clip");
             for (int i = 0; i < 4; i++) tabs.Children.Add(_tabButtons[i]);
-            topBar.Children.Add(tabs);
+            tabRail.Child = tabs;
+            topBar.Children.Add(tabRail);
 
             var rightBtns = new StackPanel();
             rightBtns.Orientation = Orientation.Horizontal;
             rightBtns.HorizontalAlignment = HorizontalAlignment.Right;
             rightBtns.VerticalAlignment = VerticalAlignment.Center;
 
-            pinBtn = MakeCircleIconBtn(HaloTheme.IcPin, 11.5, "Pin island open", delegate
+            pinBtn = MakeGhostIconBtn(HaloTheme.IcPin, 12, "Pin island open", delegate
             {
                 _pinned = !_pinned;
                 UpdatePinVisual();
             });
-            pinBtn.Margin = new Thickness(0, 0, 5, 0);
+            pinBtn.Margin = new Thickness(0, 0, 3, 0);
             rightBtns.Children.Add(pinBtn);
 
-            var settingsBtn = MakeCircleIconBtn(HaloTheme.IcSettings, 11.5, "Halo Settings", delegate
+            var settingsBtn = MakeGhostIconBtn(HaloTheme.IcSettings, 12.5, "Halo Settings", delegate
             {
                 if (_openSettings != null) _openSettings();
             });
-            settingsBtn.Margin = new Thickness(0, 0, 5, 0);
+            settingsBtn.Margin = new Thickness(0, 0, 3, 0);
             rightBtns.Children.Add(settingsBtn);
 
-            var closeBtn = MakeCircleIconBtn(HaloTheme.IcClose, 10.5, "Hide island", delegate
+            var closeBtn = MakeGhostIconBtn(HaloTheme.IcClose, 11.5, "Hide island", delegate
             {
                 _pinned = false;
                 UpdatePinVisual();
@@ -1451,7 +1548,9 @@ namespace HaloPC
             Grid.SetRow(tabBodyHost, 1);
             root.Children.Add(tabBodyHost);
 
-            // --- TAB 0: MEDIA (with interactive scrubber!) ---
+            // =================================================================
+            // SECTION 0: REDESIGNED MUSIC / NOW PLAYING
+            // =================================================================
             mediaTab = new Grid();
             mediaTab.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             mediaTab.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -1463,17 +1562,17 @@ namespace HaloPC
             mediaTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             var artBox = new Border();
-            artBox.Width = 56;
-            artBox.Height = 56;
-            artBox.CornerRadius = new CornerRadius(15);
+            artBox.Width = 62;
+            artBox.Height = 62;
+            artBox.CornerRadius = new CornerRadius(16);
             artBox.ClipToBounds = true;
-            artBox.Background = HaloTheme.Brush(HaloTheme.TileIdle);
+            _glassSurfaces.Add(artBox);
             var artGrid = new Grid();
             mediaArt = new Image();
             mediaArt.Stretch = Stretch.UniformToFill;
             mediaArt.Visibility = Visibility.Collapsed;
             mediaArtPh = new Border();
-            mediaArtPh.Child = HaloTheme.Icon(HaloTheme.IcNote, 22, HaloTheme.White55);
+            mediaArtPh.Child = HaloTheme.Icon(HaloTheme.IcNote, 24, HaloTheme.White70);
             artGrid.Children.Add(mediaArtPh);
             artGrid.Children.Add(mediaArt);
             artBox.Child = artGrid;
@@ -1482,21 +1581,30 @@ namespace HaloPC
 
             var metaStack = new StackPanel();
             metaStack.VerticalAlignment = VerticalAlignment.Center;
-            metaStack.Margin = new Thickness(12, 0, 10, 0);
+            metaStack.Margin = new Thickness(13, 0, 10, 0);
+
+            mediaSrcBadge = new TextBlock();
+            mediaSrcBadge.Text = "MEDIA";
+            mediaSrcBadge.Foreground = HaloTheme.Brush(HaloTheme.White55);
+            mediaSrcBadge.FontFamily = new FontFamily("Segoe UI Semibold");
+            mediaSrcBadge.FontSize = 9.5;
+            metaStack.Children.Add(mediaSrcBadge);
+
             mediaTitle = new TextBlock();
             mediaTitle.Text = "Nothing playing";
             mediaTitle.Foreground = HaloTheme.Brush(HaloTheme.Ink);
             mediaTitle.FontFamily = new FontFamily("Segoe UI Semibold");
-            mediaTitle.FontSize = 14;
+            mediaTitle.FontSize = 15;
+            mediaTitle.Margin = new Thickness(0, 1, 0, 0);
             mediaTitle.TextTrimming = TextTrimming.CharacterEllipsis;
             metaStack.Children.Add(mediaTitle);
 
             mediaArtist = new TextBlock();
-            mediaArtist.Text = "Play Spotify, YouTube, or any media app";
-            mediaArtist.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
+            mediaArtist.Text = "Spotify, Chrome, YouTube, or VLC";
+            mediaArtist.Foreground = HaloTheme.Brush(HaloTheme.White70);
             mediaArtist.FontFamily = new FontFamily("Segoe UI");
-            mediaArtist.FontSize = 11.5;
-            mediaArtist.Margin = new Thickness(0, 2, 0, 0);
+            mediaArtist.FontSize = 12;
+            mediaArtist.Margin = new Thickness(0, 1, 0, 0);
             mediaArtist.TextTrimming = TextTrimming.CharacterEllipsis;
             metaStack.Children.Add(mediaArtist);
             Grid.SetColumn(metaStack, 1);
@@ -1505,7 +1613,7 @@ namespace HaloPC
             mediaWave = new StackPanel();
             mediaWave.Orientation = Orientation.Horizontal;
             mediaWave.VerticalAlignment = VerticalAlignment.Center;
-            mediaWave.Height = 20;
+            mediaWave.Height = 22;
             for (int i = 0; i < _mediaBars.Length; i++)
             {
                 var r = new Rectangle();
@@ -1524,37 +1632,52 @@ namespace HaloPC
             Grid.SetRow(mediaTop, 0);
             mediaTab.Children.Add(mediaTop);
 
-            // Interactive Media Scrubber row
+            // Interactive Scrubber with glowing thumb dot
             var scrubRow = new Grid();
-            scrubRow.Margin = new Thickness(0, 11, 0, 0);
+            scrubRow.Margin = new Thickness(0, 12, 0, 0);
             scrubRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             scrubRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             scrubRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             elapsedTxt = new TextBlock();
             elapsedTxt.Text = "0:00";
-            elapsedTxt.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
+            elapsedTxt.Foreground = HaloTheme.Brush(HaloTheme.White55);
             elapsedTxt.FontFamily = new FontFamily("Segoe UI Semibold");
             elapsedTxt.FontSize = 10.5;
             elapsedTxt.VerticalAlignment = VerticalAlignment.Center;
             Grid.SetColumn(elapsedTxt, 0);
             scrubRow.Children.Add(elapsedTxt);
 
+            var scrubHost = new Grid();
+            scrubHost.Height = 14;
+            scrubHost.Margin = new Thickness(8, 0, 8, 0);
+            scrubHost.Background = Brushes.Transparent;
+            scrubHost.Cursor = Cursors.Hand;
+
             var localScrubTrack = new Border();
-            localScrubTrack.Height = 5;
-            localScrubTrack.CornerRadius = new CornerRadius(2.5);
-            localScrubTrack.Background = HaloTheme.Brush(HaloTheme.TileHover);
-            localScrubTrack.Margin = new Thickness(8, 0, 8, 0);
+            localScrubTrack.Height = 4.5;
+            localScrubTrack.CornerRadius = new CornerRadius(2.25);
+            localScrubTrack.Background = HaloTheme.Brush(Color.FromArgb(46, 255, 255, 255));
             localScrubTrack.VerticalAlignment = VerticalAlignment.Center;
-            localScrubTrack.Cursor = Cursors.Hand;
             var localScrubFill = new Border();
-            localScrubFill.Height = 5;
-            localScrubFill.CornerRadius = new CornerRadius(2.5);
+            localScrubFill.Height = 4.5;
+            localScrubFill.CornerRadius = new CornerRadius(2.25);
             localScrubFill.Background = HaloTheme.Brush(HaloTheme.Ink);
             localScrubFill.HorizontalAlignment = HorizontalAlignment.Left;
             localScrubFill.Width = 0;
             localScrubTrack.Child = localScrubFill;
-            localScrubTrack.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            scrubHost.Children.Add(localScrubTrack);
+
+            var localScrubThumb = new Ellipse();
+            localScrubThumb.Width = 9;
+            localScrubThumb.Height = 9;
+            localScrubThumb.Fill = HaloTheme.Brush(HaloTheme.Ink);
+            localScrubThumb.HorizontalAlignment = HorizontalAlignment.Left;
+            localScrubThumb.VerticalAlignment = VerticalAlignment.Center;
+            localScrubThumb.Visibility = Visibility.Collapsed;
+            scrubHost.Children.Add(localScrubThumb);
+
+            scrubHost.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 Point p = e.GetPosition(localScrubTrack);
                 double w = Math.Max(1.0, localScrubTrack.ActualWidth);
@@ -1565,12 +1688,13 @@ namespace HaloPC
             };
             scrubTrack = localScrubTrack;
             scrubFill = localScrubFill;
-            Grid.SetColumn(localScrubTrack, 1);
-            scrubRow.Children.Add(localScrubTrack);
+            scrubThumb = localScrubThumb;
+            Grid.SetColumn(scrubHost, 1);
+            scrubRow.Children.Add(scrubHost);
 
             durTxt = new TextBlock();
             durTxt.Text = "0:00";
-            durTxt.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
+            durTxt.Foreground = HaloTheme.Brush(HaloTheme.White55);
             durTxt.FontFamily = new FontFamily("Segoe UI Semibold");
             durTxt.FontSize = 10.5;
             durTxt.VerticalAlignment = VerticalAlignment.Center;
@@ -1580,9 +1704,9 @@ namespace HaloPC
             Grid.SetRow(scrubRow, 1);
             mediaTab.Children.Add(scrubRow);
 
-            // Transport + Volume bottom row
+            // Airy ghost Prev / Play / Next + sleek volume bar
             var mediaBottom = new Grid();
-            mediaBottom.Margin = new Thickness(0, 11, 0, 0);
+            mediaBottom.Margin = new Thickness(0, 9, 0, 0);
             mediaBottom.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             mediaBottom.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
@@ -1590,19 +1714,19 @@ namespace HaloPC
             transport.Orientation = Orientation.Horizontal;
             transport.VerticalAlignment = VerticalAlignment.Center;
 
-            var prevBtn = MakeCircleIconBtn(HaloTheme.IcPrev, 14, "Previous", delegate { _media.PreviousTrack(); });
+            var prevBtn = MakeGhostIconBtn(HaloTheme.IcPrev, 16, "Previous", delegate { _media.PreviousTrack(); });
             prevBtn.Width = 32;
             prevBtn.Height = 32;
             prevBtn.CornerRadius = new CornerRadius(16);
             transport.Children.Add(prevBtn);
 
             playIconHost = new ContentControl();
-            playIconHost.Content = HaloTheme.Icon(HaloTheme.IcPlay, 15, HaloTheme.Black);
+            playIconHost.Content = HaloTheme.Icon(HaloTheme.IcPlay, 15.5, HaloTheme.Black);
             var playBtn = new Border();
-            playBtn.Width = 36;
-            playBtn.Height = 36;
-            playBtn.CornerRadius = new CornerRadius(18);
-            playBtn.Margin = new Thickness(7, 0, 7, 0);
+            playBtn.Width = 38;
+            playBtn.Height = 38;
+            playBtn.CornerRadius = new CornerRadius(19);
+            playBtn.Margin = new Thickness(6, 0, 6, 0);
             playBtn.Background = HaloTheme.Brush(HaloTheme.Ink);
             playBtn.Cursor = Cursors.Hand;
             playBtn.Child = playIconHost;
@@ -1614,7 +1738,7 @@ namespace HaloPC
             };
             transport.Children.Add(playBtn);
 
-            var nextBtn = MakeCircleIconBtn(HaloTheme.IcNext, 14, "Next", delegate { _media.NextTrack(); });
+            var nextBtn = MakeGhostIconBtn(HaloTheme.IcNext, 16, "Next", delegate { _media.NextTrack(); });
             nextBtn.Width = 32;
             nextBtn.Height = 32;
             nextBtn.CornerRadius = new CornerRadius(16);
@@ -1623,14 +1747,14 @@ namespace HaloPC
             mediaBottom.Children.Add(transport);
 
             var volBox = new Grid();
-            volBox.Margin = new Thickness(16, 0, 0, 0);
+            volBox.Margin = new Thickness(18, 0, 0, 0);
             volBox.VerticalAlignment = VerticalAlignment.Center;
             volBox.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             volBox.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             volBox.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             volIconHost = new ContentControl();
-            volIconHost.Content = HaloTheme.Icon(HaloTheme.IcSpeaker, 13, HaloTheme.White70);
+            volIconHost.Content = HaloTheme.Icon(HaloTheme.IcSpeaker, 13.5, HaloTheme.White70);
             volIconHost.Cursor = Cursors.Hand;
             volIconHost.VerticalAlignment = VerticalAlignment.Center;
             volIconHost.Margin = new Thickness(0, 0, 8, 0);
@@ -1646,7 +1770,7 @@ namespace HaloPC
             var localTrack = new Border();
             localTrack.Height = 5;
             localTrack.CornerRadius = new CornerRadius(2.5);
-            localTrack.Background = HaloTheme.Brush(HaloTheme.TileHover);
+            localTrack.Background = HaloTheme.Brush(Color.FromArgb(46, 255, 255, 255));
             localTrack.Cursor = Cursors.Hand;
             localTrack.VerticalAlignment = VerticalAlignment.Center;
             var localFill = new Border();
@@ -1674,7 +1798,7 @@ namespace HaloPC
 
             volPct = new TextBlock();
             volPct.Text = "50%";
-            volPct.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
+            volPct.Foreground = HaloTheme.Brush(HaloTheme.White70);
             volPct.FontFamily = new FontFamily("Segoe UI Semibold");
             volPct.FontSize = 11;
             volPct.Margin = new Thickness(8, 0, 0, 0);
@@ -1687,27 +1811,29 @@ namespace HaloPC
             Grid.SetRow(mediaBottom, 2);
             mediaTab.Children.Add(mediaBottom);
 
-            // --- TAB 1: FILE SHELF ---
+            // =================================================================
+            // SECTION 1: REDESIGNED FILE SHELF (Frosted AirDrop Deck)
+            // =================================================================
             shelfTab = new Grid();
             shelfTab.Visibility = Visibility.Collapsed;
             shelfTab.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             shelfTab.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
             var shelfHeader = new Grid();
-            shelfHeader.Margin = new Thickness(0, 0, 0, 8);
+            shelfHeader.Margin = new Thickness(2, 0, 2, 8);
             shelfCount = new TextBlock();
-            shelfCount.Text = "Drop files here to stash and drag anywhere";
-            shelfCount.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
-            shelfCount.FontFamily = new FontFamily("Segoe UI");
+            shelfCount.Text = "File Shelf";
+            shelfCount.Foreground = HaloTheme.Brush(HaloTheme.White70);
+            shelfCount.FontFamily = new FontFamily("Segoe UI Semibold");
             shelfCount.FontSize = 11.5;
             shelfCount.VerticalAlignment = VerticalAlignment.Center;
             shelfHeader.Children.Add(shelfCount);
 
             var clearShelf = new TextBlock();
-            clearShelf.Text = "Clear";
-            clearShelf.Foreground = HaloTheme.Brush(HaloTheme.White70);
+            clearShelf.Text = "Clear all";
+            clearShelf.Foreground = HaloTheme.Brush(HaloTheme.White55);
             clearShelf.FontFamily = new FontFamily("Segoe UI Semibold");
-            clearShelf.FontSize = 11.5;
+            clearShelf.FontSize = 11;
             clearShelf.HorizontalAlignment = HorizontalAlignment.Right;
             clearShelf.Cursor = Cursors.Hand;
             clearShelf.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
@@ -1720,45 +1846,74 @@ namespace HaloPC
             Grid.SetRow(shelfHeader, 0);
             shelfTab.Children.Add(shelfHeader);
 
-            var shelfZone = new Border();
-            shelfZone.CornerRadius = new CornerRadius(14);
-            shelfZone.Background = HaloTheme.Brush(HaloTheme.CardBg);
-            shelfZone.BorderBrush = HaloTheme.Brush(HaloTheme.SubtleBorder);
-            shelfZone.BorderThickness = new Thickness(1);
-            shelfZone.Padding = new Thickness(8);
+            shelfDeck = new Border();
+            shelfDeck.CornerRadius = new CornerRadius(15);
+            shelfDeck.Padding = new Thickness(9);
+            _glassSurfaces.Add(shelfDeck);
 
             var shelfInner = new Grid();
-            shelfEmpty = new TextBlock();
-            shelfEmpty.Text = "Drag any file to the top of your screen";
-            shelfEmpty.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
-            shelfEmpty.FontFamily = new FontFamily("Segoe UI");
-            shelfEmpty.FontSize = 12;
+            shelfEmpty = new StackPanel();
             shelfEmpty.HorizontalAlignment = HorizontalAlignment.Center;
             shelfEmpty.VerticalAlignment = VerticalAlignment.Center;
+            shelfEmpty.Children.Add(HaloTheme.Icon(HaloTheme.IcFolder, 20, HaloTheme.White70));
+            var emptyTitle = new TextBlock();
+            emptyTitle.Text = "Drop any file here to stash";
+            emptyTitle.Foreground = HaloTheme.Brush(HaloTheme.Ink);
+            emptyTitle.FontFamily = new FontFamily("Segoe UI Semibold");
+            emptyTitle.FontSize = 12;
+            emptyTitle.HorizontalAlignment = HorizontalAlignment.Center;
+            emptyTitle.Margin = new Thickness(0, 5, 0, 0);
+            shelfEmpty.Children.Add(emptyTitle);
+            var emptySub = new TextBlock();
+            emptySub.Text = "Click to open or drag back out into any app";
+            emptySub.Foreground = HaloTheme.Brush(HaloTheme.White55);
+            emptySub.FontFamily = new FontFamily("Segoe UI");
+            emptySub.FontSize = 10.5;
+            emptySub.HorizontalAlignment = HorizontalAlignment.Center;
+            shelfEmpty.Children.Add(emptySub);
             shelfInner.Children.Add(shelfEmpty);
 
             shelfWrap = new WrapPanel();
             shelfWrap.Orientation = Orientation.Horizontal;
             shelfInner.Children.Add(shelfWrap);
 
-            shelfZone.Child = shelfInner;
-            Grid.SetRow(shelfZone, 1);
-            shelfTab.Children.Add(shelfZone);
+            shelfDeck.Child = shelfInner;
+            Grid.SetRow(shelfDeck, 1);
+            shelfTab.Children.Add(shelfDeck);
 
-            // --- TAB 2: QUICK HUB (4 crisp metric chips + 5 matte tiles) ---
+            // =================================================================
+            // SECTION 2: REDESIGNED QUICK HUB (Unified Frosted Telemetry Bar + 5 Airy Glass Tiles)
+            // =================================================================
             hubTab = new Grid();
             hubTab.Visibility = Visibility.Collapsed;
             hubTab.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             hubTab.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            var metricsRow = new UniformGridLikeRow();
-            metricsRow.Margin = new Thickness(0, 0, 0, 10);
-            metricsRow.AddTile(MakeMetricChip("CPU", "0%", out hubCpu));
-            metricsRow.AddTile(MakeMetricChip("RAM", "0%", out hubRam));
-            metricsRow.AddTile(MakeMetricChip("Power", "100%", out hubBat));
-            metricsRow.AddTile(MakeMetricChip("Camera", "Ready", out hubCam));
-            Grid.SetRow(metricsRow, 0);
-            hubTab.Children.Add(metricsRow);
+            hubTelemetryStrip = new Border();
+            hubTelemetryStrip.CornerRadius = new CornerRadius(14);
+            hubTelemetryStrip.Padding = new Thickness(6, 7, 6, 7);
+            hubTelemetryStrip.Margin = new Thickness(0, 0, 0, 10);
+            _glassSurfaces.Add(hubTelemetryStrip);
+
+            var statCols = new Grid();
+            for (int c = 0; c < 7; c++)
+            {
+                statCols.ColumnDefinitions.Add(new ColumnDefinition
+                {
+                    Width = (c % 2 == 0) ? new GridLength(1, GridUnitType.Star) : new GridLength(1)
+                });
+            }
+            var cpuCell = MakeInlineStat("CPU", "0%", out hubCpu); Grid.SetColumn(cpuCell, 0); statCols.Children.Add(cpuCell);
+            statCols.Children.Add(MakeVerticalHairline(1));
+            var ramCell = MakeInlineStat("RAM", "0%", out hubRam); Grid.SetColumn(ramCell, 2); statCols.Children.Add(ramCell);
+            statCols.Children.Add(MakeVerticalHairline(3));
+            var batCell = MakeInlineStat("POWER", "100%", out hubBat); Grid.SetColumn(batCell, 4); statCols.Children.Add(batCell);
+            statCols.Children.Add(MakeVerticalHairline(5));
+            var camCell = MakeInlineStat("CAMERA", "Ready", out hubCam); Grid.SetColumn(camCell, 6); statCols.Children.Add(camCell);
+            hubTelemetryStrip.Child = statCols;
+
+            Grid.SetRow(hubTelemetryStrip, 0);
+            hubTab.Children.Add(hubTelemetryStrip);
 
             var tiles = new UniformGridLikeRow();
             tiles.AddTile(MakeHubTile(HaloTheme.IcScreenshot, "Snip", delegate
@@ -1768,13 +1923,13 @@ namespace HaloPC
             }));
 
             TextBlock tLbl;
-            hubTimerTile = MakeHubTileWithLabel(HaloTheme.IcTimer, "5m Timer", out tLbl, delegate
+            hubTimerTile = MakeHubTileWithLabel(HaloTheme.IcTimer, "Timer", out tLbl, delegate
             {
                 if (_timerEndMs > 0)
                 {
                     _timerEndMs = 0;
-                    _hubTimerLabel.Text = "5m Timer";
-                    _hubTimerTile.Background = HaloTheme.Brush(HaloTheme.TileIdle);
+                    _hubTimerLabel.Text = "Timer";
+                    _hubTimerTile.Background = SurfaceFillBrush();
                 }
                 else
                 {
@@ -1800,11 +1955,43 @@ namespace HaloPC
             Grid.SetRow(tiles, 1);
             hubTab.Children.Add(tiles);
 
-            // --- TAB 3: CLIPBOARD ---
+            // =================================================================
+            // SECTION 3: REDESIGNED CLIPBOARD
+            // =================================================================
             clipTab = new Grid();
             clipTab.Visibility = Visibility.Collapsed;
+            clipTab.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            clipTab.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            var clipHead = new Grid();
+            clipHead.Margin = new Thickness(2, 0, 2, 8);
+            var clipTitle = new TextBlock();
+            clipTitle.Text = "Recent Clipboard";
+            clipTitle.Foreground = HaloTheme.Brush(HaloTheme.White70);
+            clipTitle.FontFamily = new FontFamily("Segoe UI Semibold");
+            clipTitle.FontSize = 11.5;
+            clipHead.Children.Add(clipTitle);
+
+            var clipClear = new TextBlock();
+            clipClear.Text = "Clear";
+            clipClear.Foreground = HaloTheme.Brush(HaloTheme.White55);
+            clipClear.FontFamily = new FontFamily("Segoe UI Semibold");
+            clipClear.FontSize = 11;
+            clipClear.HorizontalAlignment = HorizontalAlignment.Right;
+            clipClear.Cursor = Cursors.Hand;
+            clipClear.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                _clipHistory.Clear();
+                RefreshClipUI();
+                e.Handled = true;
+            };
+            clipHead.Children.Add(clipClear);
+            Grid.SetRow(clipHead, 0);
+            clipTab.Children.Add(clipHead);
+
             clipList = new StackPanel();
             clipList.Orientation = Orientation.Vertical;
+            Grid.SetRow(clipList, 1);
             clipTab.Children.Add(clipList);
 
             tabBodyHost.Children.Add(mediaTab);
@@ -1817,19 +2004,16 @@ namespace HaloPC
             return root;
         }
 
-        private Border MakeMetricChip(string label, string initial, out TextBlock valOut)
+        private StackPanel MakeInlineStat(string label, string initial, out TextBlock valOut)
         {
-            var b = new Border();
-            b.CornerRadius = new CornerRadius(11);
-            b.Background = HaloTheme.Brush(HaloTheme.CardBg);
-            b.Padding = new Thickness(8, 5, 8, 5);
             var sp = new StackPanel();
             sp.HorizontalAlignment = HorizontalAlignment.Center;
+            sp.VerticalAlignment = VerticalAlignment.Center;
             var l = new TextBlock();
             l.Text = label;
-            l.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
-            l.FontFamily = new FontFamily("Segoe UI");
-            l.FontSize = 9.5;
+            l.Foreground = HaloTheme.Brush(HaloTheme.White55);
+            l.FontFamily = new FontFamily("Segoe UI Semibold");
+            l.FontSize = 9;
             l.HorizontalAlignment = HorizontalAlignment.Center;
             sp.Children.Add(l);
 
@@ -1837,19 +2021,28 @@ namespace HaloPC
             valOut.Text = initial;
             valOut.Foreground = HaloTheme.Brush(HaloTheme.Ink);
             valOut.FontFamily = new FontFamily("Segoe UI Semibold");
-            valOut.FontSize = 11.5;
+            valOut.FontSize = 12;
             valOut.HorizontalAlignment = HorizontalAlignment.Center;
             sp.Children.Add(valOut);
-            b.Child = sp;
+            return sp;
+        }
+
+        private Border MakeVerticalHairline(int col)
+        {
+            var b = new Border();
+            b.Width = 1;
+            b.Height = 20;
+            b.Background = HaloTheme.Brush(Color.FromArgb(32, 255, 255, 255));
+            b.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(b, col);
             return b;
         }
 
         private Border MakeTabPill(ActiveTab tab, string iconPath, string title)
         {
             var b = new Border();
-            b.CornerRadius = new CornerRadius(12);
+            b.CornerRadius = new CornerRadius(11);
             b.Padding = new Thickness(9, 4, 10, 4);
-            b.Margin = new Thickness(0, 0, 5, 0);
             b.Cursor = Cursors.Hand;
             AttachPressSquish(b);
 
@@ -1893,7 +2086,7 @@ namespace HaloPC
 
             if (animate && changed && _mode == IslandMode.Expanded)
             {
-                AnimateContentReveal(target, 6.0, 0.98, 175);
+                AnimateContentReveal(target, 6.0, 0.98, 185);
             }
             else
             {
@@ -1906,7 +2099,7 @@ namespace HaloPC
                 bool active = (int)tab == i;
                 var b = _tabButtons[i];
                 if (b == null) continue;
-                b.Background = HaloTheme.Brush(active ? HaloTheme.Ink : HaloTheme.TileIdle);
+                b.Background = active ? HaloTheme.Brush(HaloTheme.Ink) : Brushes.Transparent;
                 var sp = b.Child as StackPanel;
                 if (sp != null && sp.Children.Count == 2)
                 {
@@ -1920,19 +2113,25 @@ namespace HaloPC
             if (_mode == IslandMode.Expanded) UpdateSpringTargets(true);
         }
 
-        private Border MakeCircleIconBtn(string iconPath, double iconSize, string tip, Action onClick)
+        private Border MakeGhostIconBtn(string iconPath, double iconSize, string tip, Action onClick)
         {
             var b = new Border();
-            b.Width = 24;
-            b.Height = 24;
-            b.CornerRadius = new CornerRadius(12);
-            b.Background = HaloTheme.Brush(HaloTheme.TileIdle);
+            b.Width = 26;
+            b.Height = 26;
+            b.CornerRadius = new CornerRadius(13);
+            b.Background = Brushes.Transparent;
             b.Cursor = Cursors.Hand;
             b.ToolTip = tip;
             b.Child = HaloTheme.Icon(iconPath, iconSize, HaloTheme.White70);
             AttachPressSquish(b);
-            b.MouseEnter += delegate { b.Background = HaloTheme.Brush(HaloTheme.TileHover); };
-            b.MouseLeave += delegate { b.Background = HaloTheme.Brush(HaloTheme.TileIdle); };
+            b.MouseEnter += delegate
+            {
+                if (b != _pinBtn || !_pinned) b.Background = SurfaceHoverBrush();
+            };
+            b.MouseLeave += delegate
+            {
+                if (b != _pinBtn || !_pinned) b.Background = Brushes.Transparent;
+            };
             b.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (onClick != null) onClick();
@@ -1944,8 +2143,8 @@ namespace HaloPC
         private void UpdatePinVisual()
         {
             if (_pinBtn == null) return;
-            _pinBtn.Background = HaloTheme.Brush(_pinned ? HaloTheme.Ink : HaloTheme.TileIdle);
-            _pinBtn.Child = HaloTheme.Icon(HaloTheme.IcPin, 11.5, _pinned ? HaloTheme.Black : HaloTheme.White70);
+            _pinBtn.Background = _pinned ? HaloTheme.Brush(HaloTheme.Ink) : Brushes.Transparent;
+            _pinBtn.Child = HaloTheme.Icon(HaloTheme.IcPin, 12, _pinned ? HaloTheme.Black : HaloTheme.White70);
         }
 
         private Border MakeHubTile(string iconPath, string label, Action onClick)
@@ -1957,27 +2156,37 @@ namespace HaloPC
         private Border MakeHubTileWithLabel(string iconPath, string label, out TextBlock lblOut, Action onClick)
         {
             var b = new Border();
-            b.CornerRadius = new CornerRadius(14);
-            b.Background = HaloTheme.Brush(HaloTheme.TileIdle);
-            b.Padding = new Thickness(6, 10, 6, 9);
+            b.CornerRadius = new CornerRadius(15);
+            b.Padding = new Thickness(6, 11, 6, 10);
             b.Cursor = Cursors.Hand;
+            _glassSurfaces.Add(b);
             AttachPressSquish(b);
 
             var sp = new StackPanel();
             sp.HorizontalAlignment = HorizontalAlignment.Center;
-            sp.Children.Add(HaloTheme.Icon(iconPath, 15.5, HaloTheme.Ink));
+            sp.Children.Add(HaloTheme.Icon(iconPath, 16, HaloTheme.Ink));
             var tb = new TextBlock();
             tb.Text = label;
-            tb.Foreground = HaloTheme.Brush(HaloTheme.White70);
+            tb.Foreground = HaloTheme.Brush(HaloTheme.Ink);
             tb.FontFamily = new FontFamily("Segoe UI Semibold");
             tb.FontSize = 10.5;
             tb.HorizontalAlignment = HorizontalAlignment.Center;
-            tb.Margin = new Thickness(0, 5, 0, 0);
+            tb.Margin = new Thickness(0, 6, 0, 0);
             sp.Children.Add(tb);
             b.Child = sp;
 
-            b.MouseEnter += delegate { if (b.Background == HaloTheme.Brush(HaloTheme.TileIdle)) b.Background = HaloTheme.Brush(HaloTheme.TileHover); };
-            b.MouseLeave += delegate { if (b.Background == HaloTheme.Brush(HaloTheme.TileHover)) b.Background = HaloTheme.Brush(HaloTheme.TileIdle); };
+            b.MouseEnter += delegate
+            {
+                if (b == _hubTimerTile && _timerEndMs > 0) return;
+                if (b == _hubMuteTile && _lastMuted) return;
+                b.Background = SurfaceHoverBrush();
+            };
+            b.MouseLeave += delegate
+            {
+                if (b == _hubTimerTile && _timerEndMs > 0) return;
+                if (b == _hubMuteTile && _lastMuted) return;
+                b.Background = SurfaceFillBrush();
+            };
             b.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (onClick != null) onClick();
@@ -2024,8 +2233,7 @@ namespace HaloPC
 
         private void OnIslandDragOver(object sender, DragEventArgs e)
         {
-            if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effects = DragDropEffects.Copy;
-            else e.Effects = DragDropEffects.None;
+            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
             e.Handled = true;
         }
 
@@ -2058,31 +2266,48 @@ namespace HaloPC
 
         private void RefreshShelfUI()
         {
+            if (_shelfWrap == null) return;
             _shelfWrap.Children.Clear();
             _shelfEmptyHint.Visibility = _shelfFiles.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             _shelfCountText.Text = _shelfFiles.Count == 0
-                ? "Drop files here to stash and drag anywhere"
-                : (_shelfFiles.Count + (_shelfFiles.Count == 1 ? " file stashed (click to open, drag out)" : " files stashed (click to open, drag out)"));
+                ? "File Shelf"
+                : (_shelfFiles.Count + (_shelfFiles.Count == 1 ? " file stashed" : " files stashed"));
 
             for (int i = 0; i < _shelfFiles.Count && i < 6; i++)
             {
                 string filePath = _shelfFiles[i];
                 string name = System.IO.Path.GetFileName(filePath);
                 if (string.IsNullOrWhiteSpace(name)) name = filePath;
+                string ext = (System.IO.Path.GetExtension(filePath) ?? "").TrimStart('.').ToUpperInvariant();
+                if (ext.Length > 4) ext = ext.Substring(0, 4);
+                if (string.IsNullOrEmpty(ext)) ext = "DIR";
 
                 var chip = new Border();
                 chip.CornerRadius = new CornerRadius(11);
-                chip.Background = HaloTheme.Brush(HaloTheme.TileIdle);
-                chip.Padding = new Thickness(9, 5, 7, 5);
+                chip.Background = SurfaceFillBrush();
+                chip.BorderBrush = SurfaceBorderBrush();
+                chip.BorderThickness = new Thickness(_cfg.LiquidGlass ? 0.8 : 0.0);
+                chip.Padding = new Thickness(7, 5, 8, 5);
                 chip.Margin = new Thickness(0, 0, 6, 6);
-                chip.MaxWidth = 162;
+                chip.MaxWidth = 166;
                 chip.Cursor = Cursors.Hand;
                 chip.ToolTip = filePath;
 
                 var sp = new StackPanel();
                 sp.Orientation = Orientation.Horizontal;
                 sp.VerticalAlignment = VerticalAlignment.Center;
-                sp.Children.Add(HaloTheme.Icon(HaloTheme.IcFolder, 12, HaloTheme.Ink));
+
+                var badge = new Border();
+                badge.CornerRadius = new CornerRadius(6);
+                badge.Background = HaloTheme.Brush(Color.FromArgb(46, 255, 255, 255));
+                badge.Padding = new Thickness(5, 1.5, 5, 1.5);
+                var extTb = new TextBlock();
+                extTb.Text = ext;
+                extTb.Foreground = HaloTheme.Brush(HaloTheme.Ink);
+                extTb.FontFamily = new FontFamily("Segoe UI Semibold");
+                extTb.FontSize = 9;
+                badge.Child = extTb;
+                sp.Children.Add(badge);
 
                 var tb = new TextBlock();
                 tb.Text = name;
@@ -2090,13 +2315,13 @@ namespace HaloPC
                 tb.FontFamily = new FontFamily("Segoe UI Semibold");
                 tb.FontSize = 11;
                 tb.Margin = new Thickness(6, 0, 6, 0);
-                tb.MaxWidth = 108;
+                tb.MaxWidth = 96;
                 tb.TextTrimming = TextTrimming.CharacterEllipsis;
                 sp.Children.Add(tb);
 
                 var rm = new TextBlock();
                 rm.Text = "×";
-                rm.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
+                rm.Foreground = HaloTheme.Brush(HaloTheme.White55);
                 rm.FontSize = 12;
                 rm.FontWeight = FontWeights.Bold;
                 rm.Cursor = Cursors.Hand;
@@ -2161,41 +2386,60 @@ namespace HaloPC
 
         private void RefreshClipUI()
         {
+            if (_clipList == null) return;
             _clipList.Children.Clear();
             if (_clipHistory.Count == 0)
             {
                 var empty = new TextBlock();
                 empty.Text = "Copied text appears here for instant reuse";
-                empty.Foreground = HaloTheme.Brush(HaloTheme.TextSecondary);
+                empty.Foreground = HaloTheme.Brush(HaloTheme.White55);
                 empty.FontFamily = new FontFamily("Segoe UI");
                 empty.FontSize = 12;
                 empty.HorizontalAlignment = HorizontalAlignment.Center;
-                empty.Margin = new Thickness(0, 36, 0, 0);
+                empty.Margin = new Thickness(0, 28, 0, 0);
                 _clipList.Children.Add(empty);
                 return;
             }
-            for (int i = 0; i < _clipHistory.Count && i < 4; i++)
+            for (int i = 0; i < _clipHistory.Count && i < 3; i++)
             {
                 string snippet = _clipHistory[i];
                 string single = snippet.Replace("\r", " ").Replace("\n", " ");
                 var row = new Border();
-                row.CornerRadius = new CornerRadius(10);
-                row.Background = HaloTheme.Brush(HaloTheme.TileIdle);
-                row.Padding = new Thickness(10, 6.5, 10, 6.5);
+                row.CornerRadius = new CornerRadius(11);
+                row.Background = SurfaceFillBrush();
+                row.BorderBrush = SurfaceBorderBrush();
+                row.BorderThickness = new Thickness(_cfg.LiquidGlass ? 0.8 : 0.0);
+                row.Padding = new Thickness(10, 7, 10, 7);
                 row.Margin = new Thickness(0, 0, 0, 5);
                 row.Cursor = Cursors.Hand;
                 AttachPressSquish(row);
 
+                var rg = new Grid();
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
                 var tb = new TextBlock();
                 tb.Text = single;
-                tb.Foreground = HaloTheme.Brush(HaloTheme.TextPrimary);
+                tb.Foreground = HaloTheme.Brush(HaloTheme.Ink);
                 tb.FontFamily = new FontFamily("Segoe UI");
                 tb.FontSize = 11.5;
                 tb.TextTrimming = TextTrimming.CharacterEllipsis;
-                row.Child = tb;
+                Grid.SetColumn(tb, 0);
+                rg.Children.Add(tb);
 
-                row.MouseEnter += delegate { row.Background = HaloTheme.Brush(HaloTheme.TileHover); };
-                row.MouseLeave += delegate { row.Background = HaloTheme.Brush(HaloTheme.TileIdle); };
+                var copyTag = new TextBlock();
+                copyTag.Text = "Copy";
+                copyTag.Foreground = HaloTheme.Brush(HaloTheme.White55);
+                copyTag.FontFamily = new FontFamily("Segoe UI Semibold");
+                copyTag.FontSize = 10;
+                copyTag.Margin = new Thickness(8, 0, 0, 0);
+                copyTag.VerticalAlignment = VerticalAlignment.Center;
+                Grid.SetColumn(copyTag, 1);
+                rg.Children.Add(copyTag);
+
+                row.Child = rg;
+                row.MouseEnter += delegate { row.Background = SurfaceHoverBrush(); };
+                row.MouseLeave += delegate { row.Background = SurfaceFillBrush(); };
                 row.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
                 {
                     try
@@ -2218,7 +2462,7 @@ namespace HaloPC
                 int idx = ColumnDefinitions.Count;
                 if (idx > 0)
                 {
-                    ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+                    ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
                     idx++;
                 }
                 ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });

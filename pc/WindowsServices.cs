@@ -849,6 +849,10 @@ namespace HaloPC
         {
             try
             {
+                // Native Windows check for exclusive D3D fullscreen games
+                int qstate;
+                if (SHQueryUserNotificationState(out qstate) == 0 && qstate == 3) return true;
+
                 IntPtr fg = GetForegroundWindow();
                 if (fg == IntPtr.Zero || fg == ignoreHwnd) return false;
                 if (fg == GetDesktopWindow() || fg == GetShellWindow()) return false;
@@ -859,17 +863,35 @@ namespace HaloPC
                 if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "NotifyIconOverflowWindow")
                     return false;
 
+                // A normal maximized window (like Chrome, Edge, Explorer, VS Code) is NOT fullscreen!
+                if (IsZoomed(fg)) return false;
+                int style = GetWindowLong(fg, -16); // GWL_STYLE
+                const int WS_CAPTION = 0x00C00000;
+                const int WS_THICKFRAME = 0x00040000;
+                if ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) != 0)
+                    return false;
+
                 RECT r;
                 if (!GetWindowRect(fg, out r)) return false;
                 var b = mon.Bounds;
-                int w = r.Right - r.Left;
-                int h = r.Bottom - r.Top;
-                return r.Left <= b.Left + 2 && r.Top <= b.Top + 2 && w >= b.Width - 4 && h >= b.Height - 4;
+                // Must truly cover the full monitor edge-to-edge (including taskbar area)
+                return r.Left <= b.Left && r.Top <= b.Top && r.Right >= b.Right && r.Bottom >= b.Bottom;
             }
             catch
             {
                 return false;
             }
+        }
+
+        public static void EnsureTopmost(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                // HWND_TOPMOST (-1), SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040);
+            }
+            catch { }
         }
 
         public static void LockWorkstation() { try { LockWorkStation(); } catch { } }
@@ -912,6 +934,10 @@ namespace HaloPC
         [DllImport("user32.dll")] private static extern IntPtr GetDesktopWindow();
         [DllImport("user32.dll")] private static extern IntPtr GetShellWindow();
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out int pquns);
         [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern bool LockWorkStation();
         [DllImport("kernel32.dll")] private static extern bool GetSystemTimes(out FILETIME lpIdleTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);

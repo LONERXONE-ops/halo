@@ -20,9 +20,11 @@ namespace HaloPC
         public int MonitorIndex = 0;
         public int AutoHideSeconds = 5;
 
-        // Look & Feel (pure matte black + custom wallpaper & spring physics, no glass haze)
+        // Look & Feel (pure matte black or translucent Liquid Glass + custom wallpaper & spring physics)
         public string IslandPicPath = "";
         public int PicDim = 45;                    // 0..90
+        public bool LiquidGlass = true;            // Toggle translucent frosted tiles, glass sheen & rim
+        public int GlassStrength = 38;             // 0..100 when LiquidGlass is enabled
         public bool AlbumArtBackdrop = true;
         public int MotionSpeed = 1;                // 0 Relaxed, 1 Normal, 2 Quick
         public int MotionBounce = 1;               // 0 Subtle, 1 Normal, 2 Bouncy
@@ -73,6 +75,8 @@ namespace HaloPC
 
                 cfg.IslandPicPath = ReadStr(raw, "IslandPicPath", cfg.IslandPicPath);
                 cfg.PicDim = ReadInt(raw, "PicDim", cfg.PicDim, 0, 90);
+                cfg.LiquidGlass = ReadBool(raw, "LiquidGlass", cfg.LiquidGlass);
+                cfg.GlassStrength = ReadInt(raw, "GlassStrength", cfg.GlassStrength, 0, 100);
                 cfg.AlbumArtBackdrop = ReadBool(raw, "AlbumArtBackdrop", cfg.AlbumArtBackdrop);
                 cfg.MotionSpeed = ReadInt(raw, "MotionSpeed", cfg.MotionSpeed, 0, 2);
                 cfg.MotionBounce = ReadInt(raw, "MotionBounce", cfg.MotionBounce, 0, 2);
@@ -115,6 +119,8 @@ namespace HaloPC
 
                 AppendStr(sb, "IslandPicPath", IslandPicPath, true);
                 AppendInt(sb, "PicDim", PicDim, true);
+                AppendBool(sb, "LiquidGlass", LiquidGlass, true);
+                AppendInt(sb, "GlassStrength", GlassStrength, true);
                 AppendBool(sb, "AlbumArtBackdrop", AlbumArtBackdrop, true);
                 AppendInt(sb, "MotionSpeed", MotionSpeed, true);
                 AppendInt(sb, "MotionBounce", MotionBounce, true);
@@ -150,12 +156,14 @@ namespace HaloPC
             IslandStyle = "Floating";
             IslandPicPath = "";
             PicDim = 45;
+            LiquidGlass = true;
+            GlassStrength = 38;
             AlbumArtBackdrop = true;
             MotionSpeed = 1;
             MotionBounce = 1;
             CompactWidth = 176;
             CompactHeight = 30;
-            ExpandedWidth = 384;
+            ExpandedWidth = 388;
             OffsetX = 0;
             OffsetY = 8;
             CameraPosition = "Center";
