@@ -866,10 +866,16 @@ namespace HaloPC
         {
             AddPageHeader("Updates", "Check GitHub Releases for the latest Halo PC build");
 
+            bool upToDate = _latestRelease != null && _latestRelease.IsAlreadyInstalled;
+            bool hasNewUpdate = _latestRelease != null && !upToDate && !string.IsNullOrWhiteSpace(_latestRelease.ExeUrl);
+
             var card = MakeCard();
             var st = new StackPanel();
-            st.Children.Add(MakeLabel("Installed version: v" + HaloTheme.AppVersion, 14, true, HaloTheme.Ink));
-            st.Children.Add(MakeLabel(_updateStatus, 12.5, false, HaloTheme.TextSecondary, 4));
+            string verLine = "Installed version: v" + HaloTheme.AppVersion;
+            if (!string.IsNullOrWhiteSpace(_cfg.InstalledReleaseTag))
+                verLine += " (" + _cfg.InstalledReleaseTag + ")";
+            st.Children.Add(MakeLabel(verLine, 14, true, HaloTheme.Ink));
+            st.Children.Add(MakeLabel(_updateStatus, 12.5, false, upToDate ? HaloTheme.Green : HaloTheme.TextSecondary, 4));
 
             if (_latestRelease != null && !string.IsNullOrWhiteSpace(_latestRelease.Tag))
             {
@@ -879,7 +885,9 @@ namespace HaloPC
                 relBox.Padding = new Thickness(12);
                 relBox.Margin = new Thickness(0, 12, 0, 0);
                 var rs = new StackPanel();
-                rs.Children.Add(MakeLabel("Latest release: " + _latestRelease.Tag, 13, true, HaloTheme.Ink));
+                rs.Children.Add(MakeLabel(
+                    upToDate ? ("Current build: " + _latestRelease.Tag + " (Up to date)") : ("Latest release: " + _latestRelease.Tag),
+                    13, true, upToDate ? HaloTheme.Green : HaloTheme.Ink));
                 if (!string.IsNullOrWhiteSpace(_latestRelease.Notes))
                 {
                     var notes = MakeLabel(_latestRelease.Notes.Trim(), 12, false, HaloTheme.White70, 6);
@@ -911,17 +919,17 @@ namespace HaloPC
             btnRow.Orientation = Orientation.Horizontal;
             btnRow.Margin = new Thickness(0, 16, 0, 0);
 
-            btnRow.Children.Add(MakePillButton(_checkingUpdate ? "Checking..." : "Check for updates", true, delegate
+            if (hasNewUpdate && !_downloadingUpdate)
+            {
+                var dlBtn = MakePillButton("Download & Install Update", true, delegate { RunUpdateDownload(); });
+                dlBtn.Margin = new Thickness(0, 0, 8, 0);
+                btnRow.Children.Add(dlBtn);
+            }
+
+            btnRow.Children.Add(MakePillButton(_checkingUpdate ? "Checking..." : "Check for updates", !hasNewUpdate, delegate
             {
                 if (!_checkingUpdate && !_downloadingUpdate) RunUpdateCheck();
             }));
-
-            if (_latestRelease != null && !string.IsNullOrWhiteSpace(_latestRelease.ExeUrl) && !_downloadingUpdate)
-            {
-                var dlBtn = MakePillButton("Download & Install HaloPC.exe", false, delegate { RunUpdateDownload(); });
-                dlBtn.Margin = new Thickness(8, 0, 0, 0);
-                btnRow.Children.Add(dlBtn);
-            }
 
             var openRel = MakePillButton("Open GitHub Releases", false, delegate { OpenUrl(HaloTheme.RepoUrl + "/releases/latest"); });
             openRel.Margin = new Thickness(8, 0, 0, 0);
@@ -937,7 +945,7 @@ namespace HaloPC
             _checkingUpdate = true;
             _updateStatus = "Contacting GitHub Releases...";
             RenderCurrentPage();
-            var rel = await HaloUpdater.CheckLatestAsync();
+            var rel = await HaloUpdater.CheckLatestAsync(_cfg.InstalledReleaseTag);
             _checkingUpdate = false;
             if (rel == null || string.IsNullOrWhiteSpace(rel.Tag))
             {
@@ -946,9 +954,23 @@ namespace HaloPC
             else
             {
                 _latestRelease = rel;
-                _updateStatus = !string.IsNullOrWhiteSpace(rel.ExeUrl)
-                    ? ("Found " + rel.Tag + " with HaloPC.exe ready to install.")
-                    : ("Found " + rel.Tag + " on GitHub Releases.");
+                if (rel.IsAlreadyInstalled)
+                {
+                    if (_cfg.InstalledReleaseTag != rel.Tag)
+                    {
+                        _cfg.InstalledReleaseTag = rel.Tag;
+                        _cfg.Save();
+                    }
+                    _updateStatus = "You're already on the latest Halo PC build (" + rel.Tag + ").";
+                }
+                else if (!string.IsNullOrWhiteSpace(rel.ExeUrl))
+                {
+                    _updateStatus = "New update " + rel.Tag + " is ready to install.";
+                }
+                else
+                {
+                    _updateStatus = "Found " + rel.Tag + " on GitHub Releases.";
+                }
             }
             RenderCurrentPage();
         }
@@ -973,6 +995,8 @@ namespace HaloPC
 
             if (ok)
             {
+                _cfg.InstalledReleaseTag = _latestRelease.Tag;
+                _cfg.Save();
                 _updateStatus = "Installing update and restarting Halo PC...";
                 RenderCurrentPage();
                 if (_quitApp != null) _quitApp();

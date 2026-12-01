@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -47,6 +48,7 @@ namespace HaloPC
         public bool ShowClipboard = true;
         public bool ShowSystemStats = true;
         public bool StartWithWindows = false;
+        public string InstalledReleaseTag = "";
 
         public static string DirPath
         {
@@ -97,6 +99,7 @@ namespace HaloPC
                 cfg.ShowClipboard = ReadBool(raw, "ShowClipboard", cfg.ShowClipboard);
                 cfg.ShowSystemStats = ReadBool(raw, "ShowSystemStats", cfg.ShowSystemStats);
                 cfg.StartWithWindows = ReadBool(raw, "StartWithWindows", cfg.StartWithWindows);
+                cfg.InstalledReleaseTag = ReadStr(raw, "InstalledReleaseTag", cfg.InstalledReleaseTag);
             }
             catch { }
             return cfg;
@@ -140,7 +143,8 @@ namespace HaloPC
                 AppendBool(sb, "ShowFileShelf", ShowFileShelf, true);
                 AppendBool(sb, "ShowClipboard", ShowClipboard, true);
                 AppendBool(sb, "ShowSystemStats", ShowSystemStats, true);
-                AppendBool(sb, "StartWithWindows", StartWithWindows, false);
+                AppendBool(sb, "StartWithWindows", StartWithWindows, true);
+                AppendStr(sb, "InstalledReleaseTag", InstalledReleaseTag, false);
                 sb.AppendLine("}");
                 File.WriteAllText(FilePath, sb.ToString(), Encoding.UTF8);
                 ApplyStartupRegistry(StartWithWindows);
@@ -234,12 +238,31 @@ namespace HaloPC
         public string Notes;
         public string ExeUrl;
         public string PageUrl;
+        public string Sha256;
         public long SizeBytes;
+        public bool IsAlreadyInstalled;
     }
 
     public static class HaloUpdater
     {
-        public static Task<UpdateRelease> CheckLatestAsync()
+        public static string ComputeCurrentExeSha256()
+        {
+            try
+            {
+                string path = Process.GetCurrentProcess().MainModule.FileName;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var sha = SHA256.Create())
+                {
+                    byte[] hash = sha.ComputeHash(fs);
+                    var sb = new StringBuilder(64);
+                    for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch { return ""; }
+        }
+
+        public static Task<UpdateRelease> CheckLatestAsync(string installedTag)
         {
             return Task.Run(delegate
             {
@@ -261,11 +284,27 @@ namespace HaloPC
                         var exeMatch = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]*HaloPC[^\"]*\\.exe)\"", RegexOptions.IgnoreCase);
                         if (exeMatch.Success) rel.ExeUrl = exeMatch.Groups[1].Value;
 
-                        var sizeMatch = Regex.Match(json, "\"name\"\\s*:\\s*\"HaloPC[^\"]*\\.exe\"[\\s\\S]{0,400}?\"size\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase);
+                        var assetMatch = Regex.Match(json, "\"name\"\\s*:\\s*\"HaloPC[^\"]*\\.exe\"[\\s\\S]{0,1600}?\"browser_download_url\"", RegexOptions.IgnoreCase);
+                        string assetChunk = assetMatch.Success ? assetMatch.Value : json;
+
+                        var sizeMatch = Regex.Match(assetChunk, "\"size\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase);
                         if (sizeMatch.Success)
                         {
                             long sz;
                             if (long.TryParse(sizeMatch.Groups[1].Value, out sz)) rel.SizeBytes = sz;
+                        }
+
+                        var shaMatch = Regex.Match(assetChunk, "\"digest\"\\s*:\\s*\"sha256:([0-9a-fA-F]{64})\"", RegexOptions.IgnoreCase);
+                        if (shaMatch.Success) rel.Sha256 = shaMatch.Groups[1].Value.ToLowerInvariant();
+
+                        string localSha = ComputeCurrentExeSha256();
+                        if (!string.IsNullOrEmpty(rel.Sha256) && !string.IsNullOrEmpty(localSha))
+                        {
+                            rel.IsAlreadyInstalled = string.Equals(rel.Sha256, localSha, StringComparison.OrdinalIgnoreCase);
+                        }
+                        else if (!string.IsNullOrEmpty(installedTag) && !string.IsNullOrEmpty(rel.Tag))
+                        {
+                            rel.IsAlreadyInstalled = string.Equals(rel.Tag, installedTag, StringComparison.OrdinalIgnoreCase);
                         }
                         return rel;
                     }
@@ -314,8 +353,14 @@ namespace HaloPC
                     string batPath = Path.Combine(Path.GetTempPath(), "halo_pc_swap.bat");
                     string bat =
                         "@echo off\r\n" +
+                        "set RETRIES=0\r\n" +
+                        ":retry\r\n" +
                         "timeout /t 1 /nobreak >nul\r\n" +
-                        "copy /y \"" + tempNew + "\" \"" + currentExe + "\" >nul\r\n" +
+                        "copy /y \"" + tempNew + "\" \"" + currentExe + "\" >nul 2>&1\r\n" +
+                        "if errorlevel 1 (\r\n" +
+                        "  set /a RETRIES+=1\r\n" +
+                        "  if %RETRIES% LSS 10 goto retry\r\n" +
+                        ")\r\n" +
                         "start \"\" \"" + currentExe + "\" --settings\r\n" +
                         "del /f /q \"" + tempNew + "\" >nul 2>&1\r\n" +
                         "del /f /q \"%~f0\" >nul 2>&1\r\n";
