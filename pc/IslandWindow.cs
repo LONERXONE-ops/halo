@@ -116,15 +116,15 @@ namespace HaloPC
         private readonly ClipboardVault _clipVault = new ClipboardVault();
 
         // Exact closed-form springs (width, height, cornerRadius, topY, alpha, coverFadeMix)
-        private readonly Spring _spW = new Spring(176.0, 0.25);
+        private readonly Spring _spW = new Spring(124.0, 0.25);
         private readonly Spring _spH = new Spring(0.0, 0.25);
-        private readonly Spring _spR = new Spring(15.0, 0.2);
+        private readonly Spring _spR = new Spring(14.0, 0.2);
         private readonly Spring _spY = new Spring(-40.0, 0.25);
         private readonly Spring _spAlpha = new Spring(0.0, 0.006);
         private readonly Spring _spCoverMix = new Spring(0.0, 0.005); // exact mobile Halo springs[11] cover fade-in!
 
-        private double _startW = 176.0;
-        private double _startH = 30.0;
+        private double _startW = 124.0;
+        private double _startH = 28.0;
         private UIElement _pendingRevealView = null;
         private UIElement _activeVisibleView = null;
 
@@ -330,6 +330,16 @@ namespace HaloPC
                 int ex = GetWindowLong(_hwnd, -20);
                 SetWindowLong(_hwnd, -20, ex | 0x00000080 | 0x08000000 | 0x00000008);
                 SystemTelemetry.EnsureTopmost(_hwnd);
+
+                // Register global Alt + H hotkey so you can summon or expand Halo from any app!
+                try
+                {
+                    var src = HwndSource.FromHwnd(_hwnd);
+                    if (src != null) src.AddHook(WndProcHook);
+                    RegisterHotKey(_hwnd, HOTKEY_ID, MOD_ALT, VK_H);
+                }
+                catch { }
+
                 PositionWindowOnMonitor();
                 ApplyVisualConfig();
                 if (_cfg.TriggerMode == "Always")
@@ -340,6 +350,11 @@ namespace HaloPC
                 {
                     SnapHidden();
                 }
+            };
+
+            Closed += delegate
+            {
+                try { if (_hwnd != IntPtr.Zero) UnregisterHotKey(_hwnd, HOTKEY_ID); } catch { }
             };
 
             CompositionTarget.Rendering += OnRenderFrame;
@@ -835,9 +850,9 @@ namespace HaloPC
         {
             double speed = HaloTheme.SpeedMultiplier(_cfg.MotionSpeed);
             double bounce = HaloTheme.BounceDelta(_cfg.MotionBounce);
-            // Smooth, fluid, non-twitchy desktop spring curve
-            double k = (_mode == IslandMode.HudPop ? 680.0 : 540.0) * speed;
-            double z = ((growing ? 0.68 : 0.84) + bounce);
+            // Balanced crisp desktop spring curve (snappy response without twitchiness)
+            double k = (_mode == IslandMode.HudPop ? 720.0 : 640.0) * speed;
+            double z = ((growing ? 0.60 : 0.76) + bounce);
             if (z < 0.42) z = 0.42;
             if (z > 0.96) z = 0.96;
 
@@ -846,33 +861,29 @@ namespace HaloPC
 
             if (_mode == IslandMode.Hidden)
             {
-                _spW.To(Math.Max(98.0, _cfg.CompactWidth * 0.72), k, Math.Max(z, 0.86));
-                _spH.To(notch ? 0.0 : 5.0, k * 1.15, Math.Max(z, 0.88));
-                _spR.To(notch ? 6.0 : 2.5, k, 0.90);
-                _spY.To(notch ? -2.0 : -36.0, k * 1.12, Math.Max(z, 0.88));
+                _spW.To(Math.Max(92.0, _cfg.CompactWidth * 0.76), k, Math.Max(z, 0.84));
+                _spH.To(notch ? 0.0 : 5.0, k * 1.15, Math.Max(z, 0.86));
+                _spR.To(notch ? 6.0 : 2.5, k, 0.88);
+                _spY.To(notch ? -2.0 : -36.0, k * 1.12, Math.Max(z, 0.86));
                 _spAlpha.To(0.0, k * 1.9, 0.96);
             }
             else if (_mode == IslandMode.Compact)
             {
-                bool musicPlaying = _cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying;
-                double w = musicPlaying
-                    ? Math.Max(104.0, Math.Min(122.0, _cfg.CompactWidth * 0.72))
-                    : _cfg.CompactWidth;
-                double h = musicPlaying
-                    ? Math.Max(26.0, Math.Min(30.0, _cfg.CompactHeight - 2.0))
-                    : _cfg.CompactHeight;
-                _spW.To(w, growing ? k * 1.12 : k, z);
-                _spH.To(h, growing ? k : k * 1.14, growing ? z : Math.Max(z, 0.82));
-                _spR.To(notch ? 15.0 : h / 2.0, k, z);
-                _spY.To(topY, k, growing ? z : Math.Max(z, 0.82));
+                // ONE predominant sleek compact island size across music playing & idle!
+                double w = _cfg.CompactWidth;
+                double h = _cfg.CompactHeight;
+                _spW.To(w, growing ? k * 1.14 : k, z);
+                _spH.To(h, growing ? k : k * 1.14, growing ? z : Math.Max(z, 0.78));
+                _spR.To(notch ? 14.0 : h / 2.0, k, z);
+                _spY.To(topY, k, growing ? z : Math.Max(z, 0.78));
                 _spAlpha.To(1.0, k * 1.9, 0.94);
             }
             else if (_mode == IslandMode.HudPop)
             {
-                double h = Math.Max(30.0, _cfg.CompactHeight + 2.0);
-                _spW.To(Math.Max(190.0, _cfg.CompactWidth + 14.0), k * 1.14, z);
+                double h = Math.Max(28.0, _cfg.CompactHeight + 2.0);
+                _spW.To(Math.Max(176.0, _cfg.CompactWidth + 46.0), k * 1.14, z);
                 _spH.To(h, k, z);
-                _spR.To(notch ? 16.0 : h / 2.0, k, z);
+                _spR.To(notch ? 15.0 : h / 2.0, k, z);
                 _spY.To(topY, k, z);
                 _spAlpha.To(1.0, k * 2.0, 0.94);
             }
@@ -1059,15 +1070,15 @@ namespace HaloPC
 
             if ((_cfg.TriggerMode == "Hover" || _cfg.TriggerMode == "Smart") && _mode == IslandMode.Hidden && !SystemTelemetry.IsLeftMouseDown())
             {
-                int band = _cfg.TriggerMode == "Hover" ? 8 : 3;
-                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 105, band))
+                int band = _cfg.TriggerMode == "Hover" ? 10 : 5;
+                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 120, band))
                 {
                     long now = Environment.TickCount;
                     if (_edgeDwellStartMs == 0) _edgeDwellStartMs = now;
-                    else if ((now - _edgeDwellStartMs) >= 240)
+                    else if ((now - _edgeDwellStartMs) >= 110)
                     {
                         _edgeDwellStartMs = 0;
-                        RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
+                        RevealFor(Math.Max(4200, _cfg.AutoHideSeconds * 1000));
                         SetMode(IslandMode.Compact);
                     }
                 }
@@ -1127,24 +1138,24 @@ namespace HaloPC
                 }
             }
 
-            // Intentional hover-to-expand (380ms calm dwell while cursor stays settled — fast sweeps never disturb Halo!)
+            // Balanced hover-to-expand (235ms responsive dwell; only resets on fast >28px cursor sweep!)
             if (_mode == IslandMode.Compact && _isPointerInside && !_cameraGuideActive && _hoverStartMs > 0)
             {
                 Point curPt = SystemTelemetry.GetCursorScreenPixels();
-                if (Math.Abs(curPt.X - _hoverStartCursor.X) > 16 || Math.Abs(curPt.Y - _hoverStartCursor.Y) > 16)
+                if (Math.Abs(curPt.X - _hoverStartCursor.X) > 28 || Math.Abs(curPt.Y - _hoverStartCursor.Y) > 28)
                 {
                     _hoverStartMs = now;
                     _hoverStartCursor = curPt;
                 }
-                else if ((now - _hoverStartMs) >= 380)
+                else if ((now - _hoverStartMs) >= 235)
                 {
                     _hoverStartMs = 0;
-                    _ignoreClicksUntilMs = now + 220;
+                    _ignoreClicksUntilMs = now + 180;
                     SetMode(IslandMode.Expanded);
                 }
             }
 
-            // Forgiving grace zone (24px around Expanded + 720ms calm delay so grazing edges never slams Halo shut)
+            // Balanced grace zone (18px around Expanded + 560ms calm delay)
             if (_mode == IslandMode.Expanded && !_pinned && !_draggingFileOver)
             {
                 if (_isPointerInside || IsCursorNearExpanded())
@@ -1154,7 +1165,7 @@ namespace HaloPC
                 else
                 {
                     if (_leaveStartMs == 0) _leaveStartMs = now;
-                    else if ((now - _leaveStartMs) > 720)
+                    else if ((now - _leaveStartMs) > 560)
                     {
                         _leaveStartMs = 0;
                         if (ShouldStayCompact()) SetMode(IslandMode.Compact);
@@ -1212,9 +1223,9 @@ namespace HaloPC
                 double dpiX = GetDpiX();
                 double dpiY = GetDpiY();
                 double cx = (Left + Width / 2.0) * dpiX;
-                double halfW = (_spW.Value / 2.0 + 24.0) * dpiX;
-                double top = (Top + _spY.Value - 14.0) * dpiY;
-                double bottom = (Top + _spY.Value + _spH.Value + 24.0) * dpiY;
+                double halfW = (_spW.Value / 2.0 + 18.0) * dpiX;
+                double top = (Top + _spY.Value - 12.0) * dpiY;
+                double bottom = (Top + _spY.Value + _spH.Value + 18.0) * dpiY;
                 return pt.X >= (cx - halfW) && pt.X <= (cx + halfW) && pt.Y >= top && pt.Y <= bottom;
             }
             catch
@@ -1520,7 +1531,7 @@ namespace HaloPC
             out Ellipse privacyDot, out StackPanel wave, out TextBlock rightTxt, out ContentControl rightIcon)
         {
             var g = new Grid();
-            g.Margin = new Thickness(8, 0, 9, 0);
+            g.Margin = new Thickness(7, 0, 8, 0);
 
             var left = new StackPanel();
             left.Orientation = Orientation.Horizontal;
@@ -1540,10 +1551,10 @@ namespace HaloPC
             left.Children.Add(artWrap);
 
             dot = new Ellipse();
-            dot.Width = 5.5;
-            dot.Height = 5.5;
+            dot.Width = 5;
+            dot.Height = 5;
             dot.Fill = HaloTheme.Brush(HaloTheme.Green);
-            dot.Margin = new Thickness(0, 0, 6, 0);
+            dot.Margin = new Thickness(0, 0, 5, 0);
             dot.VerticalAlignment = VerticalAlignment.Center;
             left.Children.Add(dot);
 
@@ -1551,15 +1562,15 @@ namespace HaloPC
             clock.Text = DateTime.Now.ToString("HH:mm");
             clock.Foreground = HaloTheme.Brush(HaloTheme.Ink);
             clock.FontFamily = new FontFamily("Segoe UI Semibold");
-            clock.FontSize = 12;
+            clock.FontSize = 11.5;
             clock.VerticalAlignment = VerticalAlignment.Center;
             left.Children.Add(clock);
 
             privacyDot = new Ellipse();
-            privacyDot.Width = 6;
-            privacyDot.Height = 6;
+            privacyDot.Width = 5.5;
+            privacyDot.Height = 5.5;
             privacyDot.Fill = HaloTheme.Brush(HaloTheme.Green);
-            privacyDot.Margin = new Thickness(6, 0, 0, 0);
+            privacyDot.Margin = new Thickness(5, 0, 0, 0);
             privacyDot.VerticalAlignment = VerticalAlignment.Center;
             privacyDot.Visibility = Visibility.Collapsed;
             left.Children.Add(privacyDot);
@@ -1572,7 +1583,7 @@ namespace HaloPC
             wave = new StackPanel();
             wave.Orientation = Orientation.Horizontal;
             wave.VerticalAlignment = VerticalAlignment.Center;
-            wave.Height = 13;
+            wave.Height = 12;
             wave.Visibility = Visibility.Collapsed;
             for (int i = 0; i < _compactBars.Length; i++)
             {
@@ -1583,7 +1594,7 @@ namespace HaloPC
                 r.RadiusY = 1.2;
                 r.Fill = HaloTheme.Brush(HaloTheme.Ink);
                 r.VerticalAlignment = VerticalAlignment.Center;
-                r.Margin = new Thickness(i == 0 ? 0 : 2.2, 0, 0, 0);
+                r.Margin = new Thickness(i == 0 ? 0 : 2.0, 0, 0, 0);
                 _compactBars[i] = r;
                 wave.Children.Add(r);
             }
@@ -1591,7 +1602,7 @@ namespace HaloPC
 
             rightIcon = new ContentControl();
             rightIcon.VerticalAlignment = VerticalAlignment.Center;
-            rightIcon.Margin = new Thickness(0, 0, 4, 0);
+            rightIcon.Margin = new Thickness(0, 0, 2.5, 0);
             rightIcon.Visibility = Visibility.Collapsed;
             right.Children.Add(rightIcon);
 
@@ -1599,7 +1610,7 @@ namespace HaloPC
             rightTxt.Text = "100%";
             rightTxt.Foreground = HaloTheme.Brush(HaloTheme.White70);
             rightTxt.FontFamily = new FontFamily("Segoe UI Semibold");
-            rightTxt.FontSize = 11.5;
+            rightTxt.FontSize = 11;
             rightTxt.VerticalAlignment = VerticalAlignment.Center;
             right.Children.Add(rightTxt);
 
@@ -2416,8 +2427,8 @@ namespace HaloPC
 
         private void OnIslandMouseWheel(object sender, MouseWheelEventArgs e)
         {
-            // Calm guard: ignore accidental scroll wheel until pointer has rested on Halo for >= 220ms
-            if ((Environment.TickCount - _pointerEnterMs) < 220) return;
+            // Balanced guard: ignore accidental scroll flick until pointer rests >= 110ms
+            if ((Environment.TickCount - _pointerEnterMs) < 110) return;
 
             if (_mode == IslandMode.Compact || _mode == IslandMode.HudPop)
             {
@@ -2738,7 +2749,42 @@ namespace HaloPC
             }
         }
 
+        private const int HOTKEY_ID = 9001;
+        private const uint MOD_ALT = 0x0001;
+        private const uint VK_H = 0x48;
+        private const int WM_HOTKEY = 0x0312;
+
+        private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_ID)
+            {
+                handled = true;
+                RevealFor(Math.Max(5000, _cfg.AutoHideSeconds * 1000));
+                if (_mode == IslandMode.Hidden)
+                {
+                    SetMode(IslandMode.Compact);
+                    _spW.Kick(95);
+                }
+                else if (_mode == IslandMode.Compact || _mode == IslandMode.HudPop)
+                {
+                    SetMode(IslandMode.Expanded);
+                }
+                else
+                {
+                    _pinned = false;
+                    UpdatePinVisual();
+                    if (ShouldStayCompact() && _cfg.TriggerMode == "Always")
+                        SetMode(IslandMode.Compact);
+                    else
+                        SetMode(IslandMode.Hidden);
+                }
+            }
+            return IntPtr.Zero;
+        }
+
         [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+        [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     }
 }

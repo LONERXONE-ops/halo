@@ -29,9 +29,9 @@ namespace HaloPC
         public int MotionSpeed = 1;                // 0 Relaxed, 1 Normal, 2 Quick
         public int MotionBounce = 1;               // 0 Subtle, 1 Normal, 2 Bouncy
 
-        // Fine Sizing & Position (compact & well-proportioned defaults)
-        public int CompactWidth = 156;             // 104..220
-        public int CompactHeight = 30;             // 24..40
+        // Fine Sizing & Position (ONE unified ultra-compact pill style across music and idle!)
+        public int CompactWidth = 124;             // 104..190
+        public int CompactHeight = 28;             // 24..38
         public int ExpandedWidth = 372;            // 340..450
         public int OffsetX = 0;                    // -320..320
         public int OffsetY = 8;                    // 0..34
@@ -81,8 +81,8 @@ namespace HaloPC
                 cfg.MotionSpeed = ReadInt(raw, "MotionSpeed", cfg.MotionSpeed, 0, 2);
                 cfg.MotionBounce = ReadInt(raw, "MotionBounce", cfg.MotionBounce, 0, 2);
 
-                cfg.CompactWidth = ReadInt(raw, "CompactWidth", cfg.CompactWidth, 104, 220);
-                cfg.CompactHeight = ReadInt(raw, "CompactHeight", cfg.CompactHeight, 24, 40);
+                cfg.CompactWidth = ReadInt(raw, "CompactWidth", cfg.CompactWidth, 104, 190);
+                cfg.CompactHeight = ReadInt(raw, "CompactHeight", cfg.CompactHeight, 24, 38);
                 cfg.ExpandedWidth = ReadInt(raw, "ExpandedWidth", cfg.ExpandedWidth, 340, 450);
                 cfg.OffsetX = ReadInt(raw, "OffsetX", cfg.OffsetX, -320, 320);
                 cfg.OffsetY = ReadInt(raw, "OffsetY", cfg.OffsetY, 0, 34);
@@ -161,8 +161,8 @@ namespace HaloPC
             AlbumArtBackdrop = true;
             MotionSpeed = 1;
             MotionBounce = 1;
-            CompactWidth = 156;
-            CompactHeight = 30;
+            CompactWidth = 124;
+            CompactHeight = 28;
             ExpandedWidth = 372;
             OffsetX = 0;
             OffsetY = 8;
@@ -173,19 +173,10 @@ namespace HaloPC
         {
             try
             {
-                using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
-                {
-                    if (key == null) return;
-                    if (enable)
-                    {
-                        string exe = Process.GetCurrentProcess().MainModule.FileName;
-                        key.SetValue("HaloPC", "\"" + exe + "\"");
-                    }
-                    else
-                    {
-                        key.DeleteValue("HaloPC", false);
-                    }
-                }
+                string exe = AppInstaller.IsInstalled()
+                    ? AppInstaller.InstalledExePath
+                    : Process.GetCurrentProcess().MainModule.FileName;
+                AppInstaller.ApplyStartupForPath(exe, enable);
             }
             catch { }
         }

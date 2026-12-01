@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Threading;
@@ -18,6 +19,30 @@ namespace HaloPC
         [STAThread]
         public static void Main(string[] args)
         {
+            if (HasArg(args, "--uninstall"))
+            {
+                StopOtherInstances();
+                AppInstaller.UninstallApp();
+                return;
+            }
+
+            if (HasArg(args, "--install"))
+            {
+                StopOtherInstances();
+                if (AppInstaller.InstallApp(true, true))
+                {
+                    HaloConfig icfg = HaloConfig.Load();
+                    icfg.StartWithWindows = true;
+                    icfg.Save();
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(AppInstaller.InstalledExePath, "--settings") { UseShellExecute = true });
+                    }
+                    catch { }
+                }
+                return;
+            }
+
             const string wakeName = "Local\\LONERXONE_HaloPC_WakeEvent";
             bool createdNew;
             _singleInstance = new Mutex(true, "Local\\LONERXONE_HaloPC_SingleInstance", out createdNew);
@@ -61,16 +86,7 @@ namespace HaloPC
 
             Action quit = delegate
             {
-                try
-                {
-                    if (_wakeEvent != null) _wakeEvent.Close();
-                    if (_tray != null)
-                    {
-                        _tray.Visible = false;
-                        _tray.Dispose();
-                    }
-                }
-                catch { }
+                CleanupHandles();
                 app.Shutdown();
             };
 
@@ -160,6 +176,84 @@ namespace HaloPC
             }
 
             app.Run();
+        }
+
+        public static void LaunchInstalledAndExit()
+        {
+            CleanupHandles();
+            try
+            {
+                Process.Start(new ProcessStartInfo(AppInstaller.InstalledExePath, "--settings") { UseShellExecute = true });
+            }
+            catch { }
+            try
+            {
+                if (Application.Current != null) Application.Current.Shutdown();
+            }
+            catch { }
+        }
+
+        private static void CleanupHandles()
+        {
+            try
+            {
+                if (_wakeEvent != null) { _wakeEvent.Close(); _wakeEvent = null; }
+            }
+            catch { }
+            try
+            {
+                if (_singleInstance != null)
+                {
+                    try { _singleInstance.ReleaseMutex(); } catch { }
+                    _singleInstance.Close();
+                    _singleInstance = null;
+                }
+            }
+            catch { }
+            try
+            {
+                if (_tray != null)
+                {
+                    _tray.Visible = false;
+                    _tray.Dispose();
+                    _tray = null;
+                }
+            }
+            catch { }
+        }
+
+        private static bool HasArg(string[] args, string flag)
+        {
+            if (args == null) return false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], flag, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static void StopOtherInstances()
+        {
+            int me = Process.GetCurrentProcess().Id;
+            string[] names = new string[] { "Halo", "HaloPC" };
+            for (int n = 0; n < names.Length; n++)
+            {
+                try
+                {
+                    var procs = Process.GetProcessesByName(names[n]);
+                    for (int i = 0; i < procs.Length; i++)
+                    {
+                        if (procs[i].Id == me) continue;
+                        try
+                        {
+                            procs[i].Kill();
+                            procs[i].WaitForExit(1500);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
         }
 
         private static void SetupTray(IslandWindow island, SettingsWindow settings, Action quit)

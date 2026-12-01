@@ -14,6 +14,7 @@ if (-not (Test-Path $csc)) {
 $sources = @(
     (Join-Path $dir "HaloTheme.cs"),
     (Join-Path $dir "HaloConfig.cs"),
+    (Join-Path $dir "AppInstaller.cs"),
     (Join-Path $dir "HaloWidgets.cs"),
     (Join-Path $dir "ClipboardVault.cs"),
     (Join-Path $dir "WindowsServices.cs"),
@@ -22,11 +23,19 @@ $sources = @(
     (Join-Path $dir "Program.cs")
 )
 
-# Stop running HaloPC if currently open so the executable can be overwritten cleanly
+$icoPath = Join-Path $dir "halo.ico"
+$iconArg = @()
+if (Test-Path $icoPath) {
+    $iconArg = @("/win32icon:$icoPath")
+}
+
+# Stop running HaloPC / installed Halo if currently open
 Get-Process -Name "HaloPC" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "Halo" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 250
 
 & $csc /nologo /target:winexe /platform:x64 /optimize+ `
+    @iconArg `
     /out:$outExe `
     /r:"$wpf\PresentationCore.dll" `
     /r:"$wpf\PresentationFramework.dll" `

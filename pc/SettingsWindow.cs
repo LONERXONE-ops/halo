@@ -308,11 +308,73 @@ namespace HaloPC
             var tips = MakeCard();
             var tipStack = new StackPanel();
             tipStack.Children.Add(MakeSectionTitle("Quick gestures"));
+            tipStack.Children.Add(MakeBullet("Press Alt + H anywhere", "Summon, expand, or tuck Halo away immediately from any full app or desktop."));
             tipStack.Children.Add(MakeBullet("Wiggle at the top edge", "Give your mouse a quick left right flick near the top of your monitor to bring Halo out instantly."));
             tipStack.Children.Add(MakeBullet("Drag files to the top", "Pull any file up to the top bezel to spring open the File Shelf and stash it for later."));
             tipStack.Children.Add(MakeBullet("Scroll wheel control", "Scroll over the compact pill to adjust volume, or scroll over the open card to flip between tabs."));
             tips.Child = tipStack;
             _pageHost.Children.Add(tips);
+
+            var appCard = MakeCard();
+            var appStack = new StackPanel();
+            appStack.Children.Add(MakeSectionTitle("Windows Desktop App"));
+            if (AppInstaller.IsRunningFromInstallLocation())
+            {
+                var instRow = new StackPanel();
+                instRow.Orientation = Orientation.Horizontal;
+                instRow.VerticalAlignment = VerticalAlignment.Center;
+                var dot = new System.Windows.Shapes.Ellipse();
+                dot.Width = 8;
+                dot.Height = 8;
+                dot.Fill = HaloTheme.Brush(HaloTheme.Green);
+                dot.Margin = new Thickness(0, 0, 8, 0);
+                instRow.Children.Add(dot);
+                instRow.Children.Add(MakeLabel("Installed in Windows Apps & Start Menu", 13, true, HaloTheme.Ink));
+                appStack.Children.Add(instRow);
+                appStack.Children.Add(MakeLabel("Halo runs as a native installed app from your Start Menu and stays alive quietly in the background.", 11.5, false, HaloTheme.TextSecondary, 4));
+
+                var unRow = new StackPanel();
+                unRow.Orientation = Orientation.Horizontal;
+                unRow.Margin = new Thickness(0, 12, 0, 0);
+                unRow.Children.Add(MakePillButton("Uninstall Halo", false, delegate
+                {
+                    var res = MessageBox.Show(
+                        "Remove Halo from Windows Start Menu, Installed Apps, and startup?",
+                        "Uninstall Halo",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question);
+                    if (res == MessageBoxResult.Yes)
+                    {
+                        AppInstaller.UninstallApp();
+                        if (_quitApp != null) _quitApp();
+                    }
+                }));
+                appStack.Children.Add(unRow);
+            }
+            else
+            {
+                appStack.Children.Add(MakeLabel("Running as a portable file", 13, true, HaloTheme.Ink));
+                appStack.Children.Add(MakeLabel("Install Halo as a real Windows app with a Start Menu icon, Desktop shortcut, Windows Installed Apps entry, and automatic background startup.", 11.5, false, HaloTheme.TextSecondary, 4));
+                var installRow = new StackPanel();
+                installRow.Orientation = Orientation.Horizontal;
+                installRow.Margin = new Thickness(0, 12, 0, 0);
+                installRow.Children.Add(MakePillButton("Install Halo as Windows App", true, delegate
+                {
+                    if (AppInstaller.InstallApp(true, true))
+                    {
+                        _cfg.StartWithWindows = true;
+                        _cfg.Save();
+                        Program.LaunchInstalledAndExit();
+                    }
+                    else
+                    {
+                        MessageBox.Show("Could not finish installing Halo right now.", "Halo", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+                }));
+                appStack.Children.Add(installRow);
+            }
+            appCard.Child = appStack;
+            _pageHost.Children.Add(appCard);
 
             var boot = MakeCard();
             var bootStack = new StackPanel();
@@ -596,13 +658,13 @@ namespace HaloPC
             var sizeStack = new StackPanel();
             sizeStack.Children.Add(MakeSectionTitle("Fine sizing & position"));
 
-            sizeStack.Children.Add(MakeHaloSlider("Compact pill width", _cfg.CompactWidth, 104, 220, "px", delegate(int v)
+            sizeStack.Children.Add(MakeHaloSlider("Compact pill width", _cfg.CompactWidth, 104, 190, "px", delegate(int v)
             {
                 _cfg.CompactWidth = v;
                 SaveAndApply(false);
                 _island.ShowPreviewCompact();
             }));
-            sizeStack.Children.Add(MakeHaloSlider("Compact pill height", _cfg.CompactHeight, 24, 40, "px", delegate(int v)
+            sizeStack.Children.Add(MakeHaloSlider("Compact pill height", _cfg.CompactHeight, 24, 38, "px", delegate(int v)
             {
                 _cfg.CompactHeight = v;
                 SaveAndApply(false);

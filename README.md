@@ -30,9 +30,10 @@
 **[⬇ Download HaloPC.exe from Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest)** &nbsp;|&nbsp; **[⬇ Direct Download (`pc/HaloPC.exe`)](https://github.com/LONERXONE-ops/halo/raw/main/pc/HaloPC.exe)**
 
 1. Download **`HaloPC.exe`** from **Assets** on the [Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest) page (or directly from [`pc/HaloPC.exe`](pc/HaloPC.exe)).
-2. Double-click `HaloPC.exe` (or run [`pc/Launch-Halo-PC.bat`](pc/Launch-Halo-PC.bat)). No extra runtime or installer is required on Windows 10/11.
-3. On first launch, the **Halo PC Settings App** opens alongside a system tray icon. By default Halo stays tucked out of sight until you **wiggle your cursor at the top of your screen**, drag a file up to the top edge, or trigger a live moment (volume, charging, or music).
-4. Want to compile it yourself from source? Run PowerShell script [`pc/build-pc.ps1`](pc/build-pc.ps1) inside [`pc/`](pc/).
+2. Double-click `HaloPC.exe` (or run `HaloPC.exe --install` to install directly as a Windows app). No extra runtime or admin prompt is required on Windows 10/11.
+3. Inside **Home → Windows Desktop App**, click **Install Halo as Windows App** to install Halo to `%LOCALAPPDATA%\Programs\Halo\Halo.exe` with its own app icon, Start Menu & Desktop shortcuts, Windows Installed Apps entry, and automatic background startup.
+4. Summon or expand Halo anytime from any app by pressing **`Alt + H`**, wiggling your cursor at the top edge, or dragging a file to the top bezel.
+5. Want to compile it yourself from source? Run PowerShell script [`pc/build-pc.ps1`](pc/build-pc.ps1) inside [`pc/`](pc/).
 
 ---
 
@@ -105,14 +106,14 @@ A padlock that springs open when you unlock. A wrong PIN, pattern or fingerprint
 
 Halo is ported natively to Windows (`pc/HaloPC.exe`) with mobile Halo's pure matte black aesthetic, exact closed-form spring physics, monochrome vector icons, and a full desktop Settings & Customization app:
 
+- **Native Windows Desktop App & Global `Alt + H` Hotkey**: One-click install to `%LOCALAPPDATA%\Programs\Halo\Halo.exe` with Halo's multi-resolution app icon, Start Menu & Desktop shortcuts, Windows Installed Apps registration, automatic background startup, sleep/display/unlock auto-recovery, and a global **`Alt + H`** shortcut to summon or expand Halo from any window.
 - **120 Hz Snappy Wiggle & Smart Triggers**: Stays completely hidden and out of your way by default. Give your cursor a quick flick near the top bezel to drop Halo down immediately (with **Snappy**, **Balanced**, and **Gentle** sensitivity), or switch to **Top hover**, **Smart auto** (appears while music plays), or **Always on**. Automatically hides in fullscreen games and movies.
 - **Detect Where the Camera Is & Privacy Dots**: Automatically detects your Windows webcam, provides a live top-bezel camera alignment reticle (**Top Left**, **Top Center**, **Top Right**, or **Custom** horizontal alignment), and displays glowing green (webcam) or orange (microphone) privacy indicators whenever any app activates your camera or mic.
-- **Liquid Glass Toggle & Full-Bleed Notch/Floating Customization**: Compact pill (`176 × 30 px` default) in **Floating pill** or **Docked top notch** style (your custom **Island Wallpaper** fills 100% edge-to-edge in both modes with zero black corners), toggle **Liquid Glass** on or off (translucent frosted tiles, specular rim, and top sheen so your wallpaper shines cleanly through, or pure stealth matte black), adjust **Wallpaper Dim** and **Glass Strength**, tune **Motion speed** and **Motion bounce**, and restore clean defaults anytime with **Return to default settings**.
+- **Unified Sleek Compact Pill, Liquid Glass & Full-Bleed Notch/Floating Customization**: One cohesive ultra-compact pill size (`124 × 28 px` default) across both music and idle states in **Floating pill** or **Docked top notch** style (your custom **Island Wallpaper** fills 100% edge-to-edge in both modes with zero black corners), toggle **Liquid Glass** on or off, adjust **Wallpaper Dim** and **Glass Strength**, tune **Motion speed** and **Motion bounce**, and restore clean defaults anytime with **Return to default settings**.
 - **Always On Top Over Apps**: Stays reliably layered above Chrome, Edge, VS Code, Explorer, Discord, and maximized apps while automatically tucking away during genuine exclusive fullscreen games and videos.
-- **Live Now Playing, Interactive Scrubber & Audio Visualizer**: Connects natively to Windows System Media Transport Controls (Spotify, YouTube in Chrome/Edge, Apple Music, VLC) for real-time album art, song info, clickable progress scrubber with timestamps, playback controls, and animated beat bars driven by Windows CoreAudio peaks.
-- **Drag & Drop File Shelf**: Drag any file to the top of your monitor (even while Halo is hidden) to open the File Shelf, stash files cleanly, click to open, or drag them straight back out into any app.
-- **Volume HUD, Charging Moments, Quick Hub & Clipboard**: Compact volume/mute bar pill, charging/battery pops, live CPU/RAM/Power/Camera metric chips, one-click Snip / 5m Timer / Mute / Lock / Settings tiles, scroll-wheel volume & tab switching, and clipboard history.
-- **Full Halo PC App & Self-Updater**: System tray icon + redesigned pure-black Halo Settings app with custom Halo sliders, **Start with Windows**, and one-click updates straight from GitHub Releases.
+- **Mobile-Halo Music Player, Wavy Scrubber & Ambient Waves**: Connects natively to Windows System Media Transport Controls (Spotify, YouTube in Chrome/Edge, Apple Music, VLC) with circular album art, smooth blurred album cover fade-in, rolling ambient waves, Samsung-style wavy scrubber, playback controls, and animated beat bars driven by Windows CoreAudio peaks.
+- **Drag & Drop File Shelf & Rich Clipboard Vault**: Drag any file to the top of your monitor (even while Halo is hidden) to open the File Shelf, stash files cleanly, click to open, or drag them straight back out into any app. Clipboard Vault automatically captures images/screenshots (with thumbnails), copied files, links, and text — seeded directly from Windows Clipboard History.
+- **Volume HUD, Charging Moments & One UI Quick Hub**: Compact volume/mute bar pill, charging/battery pops, clean non-scrollable One UI Hub (big clock, live CPU/RAM/Power/Camera status, round Snip / Timer / Mute / Lock / Settings circles), compact expandable section selector, and one-click self-updates straight from GitHub Releases.
 
 Download it directly from the [Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest) (`HaloPC.exe`) or [`pc/HaloPC.exe`](https://github.com/LONERXONE-ops/halo/raw/main/pc/HaloPC.exe).
 
@@ -135,7 +136,7 @@ Download it directly from the [Latest Release](https://github.com/LONERXONE-ops/
 
 ## Building
 
-Every push to `main` builds a signed Android APK with GitHub Actions and publishes a release containing both `Halo-x.y.z.apk` and `HaloPC.exe`, with the commit message as its notes. Android app is pure Kotlin and plain Android views (`minSdk 30`, `targetSdk 35`); Halo PC is pure C# WPF (`pc/HaloPC.cs`).
+Every push to `main` builds a signed Android APK with GitHub Actions and publishes a release containing both `Halo-x.y.z.apk` and `HaloPC.exe`, with the commit message as its notes. Android app is pure Kotlin and plain Android views (`minSdk 30`, `targetSdk 35`); Halo PC is pure C# WPF (`pc/`).
 
 ## Made by
 
