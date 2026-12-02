@@ -33,6 +33,7 @@ namespace HaloPC
         private readonly Grid _canvasHost;
         private readonly Border _shell;
         private readonly ScaleTransform _liquidScale;
+        private readonly TranslateTransform _shellTranslate;
         private readonly Grid _shellGrid;
         private readonly Image _wallpaperImg;
         private readonly Border _wallpaperDim;
@@ -118,12 +119,13 @@ namespace HaloPC
         private readonly StackPanel _clipList;
         private readonly ClipboardVault _clipVault = new ClipboardVault();
 
-        // Exact closed-form springs (width, height, cornerRadius, topY, alpha, coverFadeMix)
+        // Exact closed-form springs (width, height, cornerRadius, slideY, scale, alpha, coverFadeMix)
         private readonly Spring _spW = new Spring(124.0, 0.25);
-        private readonly Spring _spH = new Spring(0.0, 0.25);
+        private readonly Spring _spH = new Spring(28.0, 0.25);
         private readonly Spring _spR = new Spring(14.0, 0.2);
-        private readonly Spring _spY = new Spring(-40.0, 0.25);
-        private readonly Spring _spAlpha = new Spring(0.0, 0.006);
+        private readonly Spring _spY = new Spring(-10.0, 0.15);
+        private readonly Spring _spScale = new Spring(0.78, 0.002);
+        private readonly Spring _spAlpha = new Spring(0.0, 0.004);
         private readonly Spring _spCoverMix = new Spring(0.0, 0.005); // exact mobile Halo springs[11] cover fade-in!
 
         private double _startW = 124.0;
@@ -196,11 +198,15 @@ namespace HaloPC
             _canvasHost.Background = Brushes.Transparent;
 
             _liquidScale = new ScaleTransform(1.0, 1.0);
+            _shellTranslate = new TranslateTransform(0.0, 0.0);
+            var shellTg = new TransformGroup();
+            shellTg.Children.Add(_liquidScale);
+            shellTg.Children.Add(_shellTranslate);
             _shell = new Border();
             _shell.HorizontalAlignment = HorizontalAlignment.Center;
             _shell.VerticalAlignment = VerticalAlignment.Top;
             _shell.RenderTransformOrigin = new Point(0.5, 0.0);
-            _shell.RenderTransform = _liquidScale;
+            _shell.RenderTransform = shellTg;
             _shell.Background = HaloTheme.Brush(HaloTheme.Black);
             _shell.CornerRadius = new CornerRadius(15);
             _shell.SnapsToDevicePixels = true;
@@ -444,7 +450,6 @@ namespace HaloPC
                 RevealFor(12000);
                 SetMode(IslandMode.Compact);
                 PositionWindowOnMonitor();
-                _spW.Kick(100);
             }
         }
 
@@ -497,31 +502,23 @@ namespace HaloPC
         {
             try
             {
+                // Keep ONE stable, fixed window size (transparent SoftwareOnly pixels cost nothing and never turn black)
+                // so changing modes NEVER triggers a Win32 resize/reposition flash!
                 double topOff = _cfg.IslandStyle == "Notch" ? 0.0 : _cfg.OffsetY;
-                double nextW;
-                double nextH;
-                if (targetMode == IslandMode.Expanded)
-                {
-                    nextW = Math.Max(430.0, _cfg.ExpandedWidth + 76.0);
-                    nextH = Math.Ceiling(TargetExpandedHeight() + topOff + 64.0);
-                }
-                else
-                {
-                    nextW = Math.Max(270.0, _cfg.CompactWidth + 104.0);
-                    nextH = Math.Ceiling(topOff + Math.Max(36.0, _cfg.CompactHeight) + 56.0);
-                }
+                double nextW = Math.Max(460.0, _cfg.ExpandedWidth + 76.0);
+                double nextH = Math.Ceiling(280.0 + topOff + 56.0);
                 bool changed = false;
-                if (nextW > Width + 1.0 || (allowShrink && Math.Abs(Width - nextW) > 1.0))
+                if (Math.Abs(Width - nextW) > 1.0)
                 {
                     Width = nextW;
                     changed = true;
                 }
-                if (nextH > Height + 1.0 || (allowShrink && Math.Abs(Height - nextH) > 1.0))
+                if (Math.Abs(Height - nextH) > 1.0)
                 {
                     Height = nextH;
                     changed = true;
                 }
-                if (changed) PositionWindowOnMonitor();
+                if (changed || allowShrink) PositionWindowOnMonitor();
             }
             catch { }
         }
@@ -530,7 +527,6 @@ namespace HaloPC
         {
             RevealFor(4500);
             SetMode(IslandMode.Compact);
-            _spW.Kick(110);
         }
 
         public void ShowPreviewExpanded()
@@ -861,11 +857,11 @@ namespace HaloPC
         {
             _mode = IslandMode.Hidden;
             bool notch = _cfg.IslandStyle == "Notch";
-            double topY = notch ? 0.0 : _cfg.OffsetY;
-            _spW.Snap(Math.Max(68.0, _cfg.CompactWidth * 0.56));
-            _spH.Snap(notch ? 2.0 : Math.Max(12.0, _cfg.CompactHeight * 0.44));
-            _spR.Snap(notch ? 4.0 : Math.Max(6.0, _cfg.CompactHeight * 0.22));
-            _spY.Snap(notch ? 0.0 : (topY - 14.0));
+            _spW.Snap(_cfg.CompactWidth);
+            _spH.Snap(_cfg.CompactHeight);
+            _spR.Snap(notch ? 14.0 : _cfg.CompactHeight / 2.0);
+            _spY.Snap(notch ? -6.0 : -10.0);
+            _spScale.Snap(0.78);
             _spAlpha.Snap(0.0);
             _spCoverMix.Snap(0.0);
             ApplyShellFrame();
@@ -1051,11 +1047,38 @@ namespace HaloPC
             };
         }
 
+        private void ShowViewImmediate(UIElement nextView)
+        {
+            if (_compactView != null && _compactView != nextView)
+            {
+                _compactView.BeginAnimation(OpacityProperty, null);
+                _compactView.Visibility = Visibility.Collapsed;
+            }
+            if (_hudView != null && _hudView != nextView)
+            {
+                _hudView.BeginAnimation(OpacityProperty, null);
+                _hudView.Visibility = Visibility.Collapsed;
+            }
+            if (_expandedView != null && _expandedView != nextView)
+            {
+                _expandedView.BeginAnimation(OpacityProperty, null);
+                _expandedView.Visibility = Visibility.Collapsed;
+            }
+            _pendingRevealView = null;
+            _activeVisibleView = nextView;
+            if (nextView != null)
+            {
+                nextView.BeginAnimation(OpacityProperty, null);
+                nextView.RenderTransform = Transform.Identity;
+                nextView.Opacity = 1.0;
+                nextView.Visibility = Visibility.Visible;
+            }
+        }
+
         private void SetMode(IslandMode next)
         {
             if (_mode == next)
             {
-                SyncWindowBoundsForMode(next, false);
                 UpdateSpringTargets(false);
                 if (next != IslandMode.Hidden)
                 {
@@ -1068,38 +1091,69 @@ namespace HaloPC
             _mode = next;
             if (next != IslandMode.Expanded) SetSelectorExpanded(false);
 
-            if (next != IslandMode.Hidden)
-            {
-                EnsureSoftwareTransparencyGuardrail();
-                // Only grow window bounds immediately; shrinking waits until the spring fully settles so nothing ever clips!
-                SyncWindowBoundsForMode(next, prev == IslandMode.Hidden);
-                if (Visibility != Visibility.Visible) Visibility = Visibility.Visible;
-                SystemTelemetry.EnsureTopmost(_hwnd);
-                _lastTopmostMs = Environment.TickCount;
-            }
-
-            _startW = _spW.Value;
-            _startH = _spH.Value;
-
+            bool notch = _cfg.IslandStyle == "Notch";
             UIElement nextView = next == IslandMode.Compact ? (UIElement)_compactView
                 : (next == IslandMode.HudPop ? (UIElement)_hudView
                 : (next == IslandMode.Expanded ? (UIElement)_expandedView : null));
-            SwapActiveView(nextView);
 
-            SetClickThrough(next == IslandMode.Hidden);
+            if (prev == IslandMode.Hidden && next != IslandMode.Hidden)
+            {
+                // UNIFIED ZERO-GLITCH APPEAR: snap to exact target pill/card dimensions FIRST, show view cleanly at 1.0,
+                // apply frame BEFORE making window visible, reset dt clock, then bloom smoothly via Scale + SlideY + Alpha!
+                EnsureSoftwareTransparencyGuardrail();
+                double tw = next == IslandMode.Expanded ? _cfg.ExpandedWidth
+                    : (next == IslandMode.HudPop ? Math.Max(176.0, _cfg.CompactWidth + 46.0) : _cfg.CompactWidth);
+                double th = next == IslandMode.Expanded ? TargetExpandedHeight()
+                    : (next == IslandMode.HudPop ? Math.Max(28.0, _cfg.CompactHeight + 2.0) : _cfg.CompactHeight);
+                double tr = next == IslandMode.Expanded ? 26.0
+                    : (notch ? (next == IslandMode.HudPop ? 15.0 : 14.0) : th / 2.0);
+
+                _spW.Snap(tw);
+                _spH.Snap(th);
+                _spR.Snap(tr);
+                _spScale.Snap(0.78);
+                _spY.Snap(notch ? -6.0 : -10.0);
+                _spAlpha.Snap(0.0);
+
+                ShowViewImmediate(nextView);
+                if (next == IslandMode.Expanded) CascadeExpandedSection();
+                UpdateCoverFadeTarget();
+                SetClickThrough(false);
+                ApplyShellFrame();
+
+                _lastRenderTicks = Stopwatch.GetTimestamp();
+                if (Visibility != Visibility.Visible) Visibility = Visibility.Visible;
+                SystemTelemetry.EnsureTopmost(_hwnd);
+                _lastTopmostMs = Environment.TickCount;
+
+                UpdateSpringTargets(true);
+                return;
+            }
+
+            if (next == IslandMode.Hidden && prev != IslandMode.Hidden)
+            {
+                // UNIFIED ZERO-GLITCH DISAPPEAR: keep shape & content intact while smoothly shrinking, lifting & dissolving as ONE piece!
+                SetClickThrough(true);
+                UpdateCoverFadeTarget();
+                _lastRenderTicks = Stopwatch.GetTimestamp();
+                UpdateSpringTargets(false);
+                return;
+            }
+
+            // Visible-to-visible morph (Compact <-> Expanded <-> HudPop)
+            _startW = _spW.Value;
+            _startH = _spH.Value;
+            SwapActiveView(nextView);
+            SetClickThrough(false);
             UpdateCoverFadeTarget();
+            SystemTelemetry.EnsureTopmost(_hwnd);
+            _lastTopmostMs = Environment.TickCount;
 
             bool growing = (int)next > (int)prev;
             UpdateSpringTargets(growing);
-
-            // Clean, subtle directional impulse only (zero wild oscillations or opposing-direction glitches!)
-            if (prev == IslandMode.Hidden && next != IslandMode.Hidden)
+            if (next == IslandMode.Expanded && prev == IslandMode.Compact)
             {
-                _spW.Kick(55.0);
-            }
-            else if (next == IslandMode.Expanded && prev == IslandMode.Compact)
-            {
-                _spW.Kick(85.0);
+                _spW.Kick(75.0);
             }
         }
 
@@ -1131,16 +1185,13 @@ namespace HaloPC
             if (z > 0.96) z = 0.96;
 
             bool notch = _cfg.IslandStyle == "Notch";
-            double topY = notch ? 0.0 : _cfg.OffsetY;
 
             if (_mode == IslandMode.Hidden)
             {
-                // Smooth, monotonic glide & shrink up into the top bezel (zero jitter or flat-crushing!)
-                _spW.To(Math.Max(68.0, _cfg.CompactWidth * 0.56), k * 0.95, Math.Max(z, 0.90));
-                _spH.To(notch ? 2.0 : Math.Max(12.0, _cfg.CompactHeight * 0.44), k * 1.05, Math.Max(z, 0.92));
-                _spR.To(notch ? 4.0 : Math.Max(6.0, _cfg.CompactHeight * 0.22), k, 0.92);
-                _spY.To(notch ? 0.0 : (topY - 14.0), k * 0.95, Math.Max(z, 0.90));
-                _spAlpha.To(0.0, k * 1.6, 0.96);
+                // Unified silky shrink + gentle upward lift + clean dissolve (keeps width/height intact so content never glitches!)
+                _spScale.To(0.80, k * 0.85, Math.Max(z, 0.88));
+                _spY.To(notch ? -6.0 : -10.0, k * 0.85, Math.Max(z, 0.90));
+                _spAlpha.To(0.0, k * 1.45, 0.96);
             }
             else if (_mode == IslandMode.Compact)
             {
@@ -1150,8 +1201,9 @@ namespace HaloPC
                 _spW.To(w, growing ? k * 1.10 : k * 0.96, z);
                 _spH.To(h, growing ? k : k * 1.12, growing ? z : Math.Max(z, 0.84));
                 _spR.To(notch ? 14.0 : h / 2.0, k, Math.Max(z, 0.82));
-                _spY.To(topY, k * 1.05, Math.Max(z, 0.80));
-                _spAlpha.To(1.0, k * 2.2, 0.96);
+                _spScale.To(1.0, k * 0.92, Math.Max(0.68, z - 0.04));
+                _spY.To(0.0, k * 0.88, Math.Max(z, 0.80));
+                _spAlpha.To(1.0, k * 1.9, 0.96);
             }
             else if (_mode == IslandMode.HudPop)
             {
@@ -1159,8 +1211,9 @@ namespace HaloPC
                 _spW.To(Math.Max(176.0, _cfg.CompactWidth + 46.0), k * 1.12, z);
                 _spH.To(h, k, z);
                 _spR.To(notch ? 15.0 : h / 2.0, k, Math.Max(z, 0.82));
-                _spY.To(topY, k * 1.05, Math.Max(z, 0.80));
-                _spAlpha.To(1.0, k * 2.2, 0.96);
+                _spScale.To(1.0, k * 0.95, Math.Max(0.68, z - 0.04));
+                _spY.To(0.0, k * 0.90, Math.Max(z, 0.80));
+                _spAlpha.To(1.0, k * 1.9, 0.96);
             }
             else
             {
@@ -1169,8 +1222,9 @@ namespace HaloPC
                 _spW.To(w, k * 1.12, z);
                 _spH.To(h, k * 0.95, z);
                 _spR.To(26.0, k, Math.Max(z, 0.82));
-                _spY.To(topY, k, Math.Max(z, 0.82));
-                _spAlpha.To(1.0, k * 2.2, 0.96);
+                _spScale.To(1.0, k * 0.95, Math.Max(z, 0.78));
+                _spY.To(0.0, k * 0.92, Math.Max(z, 0.82));
+                _spAlpha.To(1.0, k * 1.9, 0.96);
             }
         }
 
@@ -1198,6 +1252,7 @@ namespace HaloPC
                 if (_spH.Step(dt)) moving = true;
                 if (_spR.Step(dt)) moving = true;
                 if (_spY.Step(dt)) moving = true;
+                if (_spScale.Step(dt)) moving = true;
                 if (_spAlpha.Step(dt)) moving = true;
                 bool coverMoving = _spCoverMix.Step(dt);
 
@@ -1214,19 +1269,10 @@ namespace HaloPC
                 }
                 else
                 {
-                    if (Math.Abs(_liquidScale.ScaleX - 1.0) > 0.001 || Math.Abs(_liquidScale.ScaleY - 1.0) > 0.001)
-                    {
-                        _liquidScale.ScaleX = 1.0;
-                        _liquidScale.ScaleY = 1.0;
-                    }
-                    // Hide window cleanly once fully settled, or tighten bounds ONLY after settling in Compact
-                    if (_mode == IslandMode.Hidden && _spAlpha.Value <= 0.02)
+                    // Hide window cleanly once fully dissolved
+                    if (_mode == IslandMode.Hidden && _spAlpha.Value <= 0.015)
                     {
                         if (Visibility == Visibility.Visible) Visibility = Visibility.Hidden;
-                    }
-                    else if (_mode == IslandMode.Compact || _mode == IslandMode.HudPop)
-                    {
-                        SyncWindowBoundsForMode(_mode, true);
                     }
                 }
 
@@ -1314,20 +1360,23 @@ namespace HaloPC
             double w = Math.Max(40.0, SafeVal(_spW.Value, _cfg.CompactWidth));
             double h = Math.Max(4.0, SafeVal(_spH.Value, _cfg.CompactHeight));
             double r = Math.Max(2.0, Math.Min(SafeVal(_spR.Value, h / 2.0), h / 2.0));
+            double sc = Math.Max(0.5, Math.Min(1.12, SafeVal(_spScale.Value, 1.0)));
+            double slideY = SafeVal(_spY.Value, 0.0);
             double a = Math.Max(0.0, Math.Min(1.0, SafeVal(_spAlpha.Value, 1.0)));
-            double y = SafeVal(_spY.Value, _cfg.OffsetY);
             bool notch = _cfg.IslandStyle == "Notch";
+            double baseTop = notch ? 0.0 : _cfg.OffsetY;
 
-            // Pure, glitch-free shell transform (zero velocity jitter!)
-            _liquidScale.ScaleX = 1.0;
-            _liquidScale.ScaleY = 1.0;
+            // Pure composition transform (zero frame-by-frame Margin layout re-passes or clipping!)
+            _liquidScale.ScaleX = sc;
+            _liquidScale.ScaleY = sc;
+            _shellTranslate.Y = slideY;
 
             var cr = notch ? new CornerRadius(0, 0, r, r) : new CornerRadius(r);
 
-            _shell.Width = w;
-            _shell.Height = h;
+            if (Math.Abs(_shell.Width - w) > 0.05) _shell.Width = w;
+            if (Math.Abs(_shell.Height - h) > 0.05) _shell.Height = h;
             _shell.CornerRadius = cr;
-            _shell.Margin = new Thickness(0, y, 0, 0);
+            if (Math.Abs(_shell.Margin.Top - baseTop) > 0.05) _shell.Margin = new Thickness(0, baseTop, 0, 0);
             _shell.Opacity = a;
 
             _glassSheen.CornerRadius = cr;
@@ -1539,10 +1588,11 @@ namespace HaloPC
                 Point pt = SystemTelemetry.GetCursorScreenPixels();
                 double dpiX = GetDpiX();
                 double dpiY = GetDpiY();
+                double baseTop = _cfg.IslandStyle == "Notch" ? 0.0 : _cfg.OffsetY;
                 double cx = (Left + Width / 2.0) * dpiX;
                 double halfW = (_spW.Value / 2.0 + 14.0) * dpiX;
-                double top = (Top + _spY.Value - 10.0) * dpiY;
-                double bottom = (Top + _spY.Value + _spH.Value + 14.0) * dpiY;
+                double top = (Top + baseTop - 10.0) * dpiY;
+                double bottom = (Top + baseTop + _spH.Value + 14.0) * dpiY;
                 return pt.X >= (cx - halfW) && pt.X <= (cx + halfW) && pt.Y >= top && pt.Y <= bottom;
             }
             catch
@@ -1829,7 +1879,6 @@ namespace HaloPC
             }
             _hudUntilMs = Environment.TickCount + durationMs;
             SetMode(IslandMode.HudPop);
-            _spW.Kick(80);
         }
 
         private void UpdateMuteVisual(bool muted)
@@ -3124,7 +3173,6 @@ namespace HaloPC
                 if (_mode == IslandMode.Hidden)
                 {
                     SetMode(IslandMode.Compact);
-                    _spW.Kick(95);
                 }
                 else if (_mode == IslandMode.Compact || _mode == IslandMode.HudPop)
                 {
