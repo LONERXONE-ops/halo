@@ -309,6 +309,21 @@ namespace HaloPC
                         {
                             rel.IsAlreadyInstalled = string.Equals(rel.Tag, installedTag, StringComparison.OrdinalIgnoreCase);
                         }
+                        // Never offer to downgrade if the running build is newer than the latest published release!
+                        if (!rel.IsAlreadyInstalled && !string.IsNullOrEmpty(rel.Notes))
+                        {
+                            var vm = Regex.Match(rel.Notes, @"v(\d+\.\d+\.\d+)");
+                            if (vm.Success)
+                            {
+                                try
+                                {
+                                    var remoteVer = new Version(vm.Groups[1].Value);
+                                    var localVer = new Version(HaloTheme.AppVersion);
+                                    if (localVer > remoteVer) rel.IsAlreadyInstalled = true;
+                                }
+                                catch { }
+                            }
+                        }
                         return rel;
                     }
                 }

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -21,6 +22,10 @@ namespace HaloPC
         [STAThread]
         public static void Main(string[] args)
         {
+            // Enable native Windows DPI awareness so high-DPI (125%/150%/200%) screens render razor-sharp
+            // and WinForms/Win32 screen bounds match WPF DIPs with zero off-center double-scaling!
+            try { SetProcessDPIAware(); } catch { }
+
             if (HasArg(args, "--uninstall"))
             {
                 StopOtherInstances();
@@ -338,5 +343,8 @@ namespace HaloPC
             path.CloseFigure();
             return path;
         }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
     }
 }

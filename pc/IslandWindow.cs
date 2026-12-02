@@ -10,7 +10,6 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
@@ -209,18 +208,12 @@ namespace HaloPC
             _shell.VerticalAlignment = VerticalAlignment.Top;
             _shell.RenderTransformOrigin = new Point(0.5, 0.0);
             _shell.RenderTransform = shellTg;
-            // Outer shell is ALWAYS Transparent; actual fill lives INSIDE _shellGrid.Clip so no stale black box can ever appear!
+            // Outer shell is ALWAYS Transparent; actual fill lives INSIDE _shellGrid.Clip.
+            // NEVER attach WPF DropShadowEffect / ShaderEffect under SoftwareOnly on high-DPI (125%/150%):
+            // .NET 4.8 WARP renders DropShadowEffect as an oversized 1.5x solid black box and crops the child to 66%!
             _shell.Background = Brushes.Transparent;
             _shell.CornerRadius = new CornerRadius(15);
             _shell.SnapsToDevicePixels = true;
-            _shell.Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                BlurRadius = 12,
-                ShadowDepth = 2,
-                Opacity = 0.36,
-                Direction = 270
-            };
 
             _shellGrid = new Grid();
             _shellGrid.ClipToBounds = true;
@@ -585,15 +578,25 @@ namespace HaloPC
 
         private double GetDpiX()
         {
-            var src = PresentationSource.FromVisual(this);
-            if (src != null && src.CompositionTarget != null) return src.CompositionTarget.TransformToDevice.M11;
+            try
+            {
+                double sw = SystemParameters.PrimaryScreenWidth;
+                double bw = Forms.Screen.PrimaryScreen.Bounds.Width;
+                if (sw > 100.0 && bw > 100.0) return bw / sw;
+            }
+            catch { }
             return 1.0;
         }
 
         private double GetDpiY()
         {
-            var src = PresentationSource.FromVisual(this);
-            if (src != null && src.CompositionTarget != null) return src.CompositionTarget.TransformToDevice.M22;
+            try
+            {
+                double sh = SystemParameters.PrimaryScreenHeight;
+                double bh = Forms.Screen.PrimaryScreen.Bounds.Height;
+                if (sh > 100.0 && bh > 100.0) return bh / sh;
+            }
+            catch { }
             return 1.0;
         }
 
