@@ -2,9 +2,11 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Interop;
 using Microsoft.Win32;
 using Forms = System.Windows.Forms;
 
@@ -60,9 +62,17 @@ namespace HaloPC
                 return;
             }
 
-            // Global crash shields so Halo stays alive 24/7 in the background
+            // Prevent WPF D3D9 GPU surface loss from ever turning transparent layered windows into a solid black box!
+            try { System.Windows.Media.RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly; } catch { }
+
+            // Global crash guardrails so Halo stays alive 24/7 in the background
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+            {
+                LogGuardrail("DomainUnhandled", e.ExceptionObject as Exception);
+            };
             TaskScheduler.UnobservedTaskException += delegate(object s, UnobservedTaskExceptionEventArgs e)
             {
+                LogGuardrail("TaskUnobserved", e.Exception);
                 e.SetObserved();
             };
 
@@ -70,6 +80,7 @@ namespace HaloPC
             app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             app.DispatcherUnhandledException += delegate(object s, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
             {
+                LogGuardrail("DispatcherUnhandled", e.Exception);
                 e.Handled = true;
             };
 
@@ -169,6 +180,18 @@ namespace HaloPC
             }
 
             app.Run();
+        }
+
+        public static void LogGuardrail(string source, Exception ex)
+        {
+            try
+            {
+                Directory.CreateDirectory(HaloConfig.DirPath);
+                string logPath = Path.Combine(HaloConfig.DirPath, "halo.log");
+                string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [" + source + "] " + (ex != null ? (ex.GetType().Name + ": " + ex.Message) : "unknown") + Environment.NewLine;
+                File.AppendAllText(logPath, line);
+            }
+            catch { }
         }
 
         public static void LaunchInstalledAndExit()

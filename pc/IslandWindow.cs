@@ -160,6 +160,8 @@ namespace HaloPC
         private int _lastBatteryPct = 100;
         private CameraStatus _camStatus = new CameraStatus();
         private bool _prevCamInUse = false;
+        private bool _prevMusicPlaying = false;
+        private string _prevMusicTrackKey = "";
         private double _wavePhase = 0.0;
         private string _loadedWallpaperPath = "";
         private BitmapSource _boundBlurCover = null;
@@ -331,14 +333,19 @@ namespace HaloPC
             {
                 _hwnd = new WindowInteropHelper(this).Handle;
                 int ex = GetWindowLong(_hwnd, -20);
-                SetWindowLong(_hwnd, -20, ex | 0x00000080 | 0x08000000 | 0x00000008);
+                // Preserve WS_EX_LAYERED (0x00080000) + TOOLWINDOW | NOACTIVATE | TOPMOST
+                SetWindowLong(_hwnd, -20, ex | 0x00080000 | 0x00000080 | 0x08000000 | 0x00000008);
                 SystemTelemetry.EnsureTopmost(_hwnd);
 
-                // Register global Alt + H hotkey so you can summon or expand Halo from any app!
+                // Force SoftwareOnly layered rendering on this window so D3D9 GPU resets can NEVER turn transparent pixels black!
                 try
                 {
                     var src = HwndSource.FromHwnd(_hwnd);
-                    if (src != null) src.AddHook(WndProcHook);
+                    if (src != null)
+                    {
+                        if (src.CompositionTarget != null) src.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
+                        src.AddHook(WndProcHook);
+                    }
                     RegisterHotKey(_hwnd, HOTKEY_ID, MOD_ALT, VK_H);
                 }
                 catch { }
@@ -395,7 +402,8 @@ namespace HaloPC
         public void ApplyConfig(HaloConfig cfg, bool replayMotion)
         {
             _cfg = cfg;
-            PositionWindowOnMonitor();
+            EnsureSoftwareTransparencyGuardrail();
+            SyncWindowBoundsForMode(_mode);
             ApplyVisualConfig();
             ApplyShellFrame();
 
@@ -442,16 +450,71 @@ namespace HaloPC
 
         public void RecoverAfterSystemChange()
         {
-            PositionWindowOnMonitor();
-            ApplyVisualConfig();
-            ApplyShellFrame();
-            if (_mode != IslandMode.Hidden)
+            try
             {
-                SystemTelemetry.EnsureTopmost(_hwnd);
+                EnsureSoftwareTransparencyGuardrail();
+                SyncWindowBoundsForMode(_mode);
+                ApplyVisualConfig();
+                ApplyShellFrame();
+                if (_mode != IslandMode.Hidden)
+                {
+                    if (Visibility != Visibility.Visible) Visibility = Visibility.Visible;
+                    SystemTelemetry.EnsureTopmost(_hwnd);
+                }
+                else
+                {
+                    if (Visibility != Visibility.Hidden) Visibility = Visibility.Hidden;
+                }
+                if (!_wiggleTimer.IsEnabled) _wiggleTimer.Start();
+                if (!_fastTimer.IsEnabled) _fastTimer.Start();
+                if (!_slowTimer.IsEnabled) _slowTimer.Start();
             }
-            if (!_wiggleTimer.IsEnabled) _wiggleTimer.Start();
-            if (!_fastTimer.IsEnabled) _fastTimer.Start();
-            if (!_slowTimer.IsEnabled) _slowTimer.Start();
+            catch (Exception ex)
+            {
+                Program.LogGuardrail("RecoverAfterSystemChange", ex);
+            }
+        }
+
+        private void EnsureSoftwareTransparencyGuardrail()
+        {
+            try
+            {
+                if (Background != Brushes.Transparent) Background = Brushes.Transparent;
+                if (_canvasHost != null && _canvasHost.Background != Brushes.Transparent) _canvasHost.Background = Brushes.Transparent;
+                if (_hwnd != IntPtr.Zero)
+                {
+                    var src = HwndSource.FromHwnd(_hwnd);
+                    if (src != null && src.CompositionTarget != null && src.CompositionTarget.RenderMode != RenderMode.SoftwareOnly)
+                    {
+                        src.CompositionTarget.RenderMode = RenderMode.SoftwareOnly;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void SyncWindowBoundsForMode(IslandMode targetMode)
+        {
+            try
+            {
+                double topOff = _cfg.IslandStyle == "Notch" ? 0.0 : _cfg.OffsetY;
+                double nextW;
+                double nextH;
+                if (targetMode == IslandMode.Expanded)
+                {
+                    nextW = Math.Max(420.0, _cfg.ExpandedWidth + 68.0);
+                    nextH = Math.Ceiling(TargetExpandedHeight() + topOff + 56.0);
+                }
+                else
+                {
+                    nextW = Math.Max(260.0, _cfg.CompactWidth + 96.0);
+                    nextH = Math.Ceiling(topOff + Math.Max(34.0, _cfg.CompactHeight) + 46.0);
+                }
+                if (Math.Abs(Width - nextW) > 1.0) Width = nextW;
+                if (Math.Abs(Height - nextH) > 1.0) Height = nextH;
+                PositionWindowOnMonitor();
+            }
+            catch { }
         }
 
         public void ShowPreviewCompact()
@@ -796,6 +859,7 @@ namespace HaloPC
             _spCoverMix.Snap(0.0);
             ApplyShellFrame();
             SetClickThrough(true);
+            Visibility = Visibility.Hidden;
         }
 
         private void SetClickThrough(bool transparent)
@@ -904,8 +968,13 @@ namespace HaloPC
         {
             if (_mode == next)
             {
+                SyncWindowBoundsForMode(next);
                 UpdateSpringTargets(false);
-                if (next != IslandMode.Hidden) SystemTelemetry.EnsureTopmost(_hwnd);
+                if (next != IslandMode.Hidden)
+                {
+                    if (Visibility != Visibility.Visible) Visibility = Visibility.Visible;
+                    SystemTelemetry.EnsureTopmost(_hwnd);
+                }
                 return;
             }
             IslandMode prev = _mode;
@@ -914,6 +983,9 @@ namespace HaloPC
 
             if (next != IslandMode.Hidden)
             {
+                EnsureSoftwareTransparencyGuardrail();
+                SyncWindowBoundsForMode(next);
+                if (Visibility != Visibility.Visible) Visibility = Visibility.Visible;
                 SystemTelemetry.EnsureTopmost(_hwnd);
                 _lastTopmostMs = Environment.TickCount;
             }
@@ -1028,73 +1100,94 @@ namespace HaloPC
 
         private void OnRenderFrame(object sender, EventArgs e)
         {
-            long now = Stopwatch.GetTimestamp();
-            double dt = _lastRenderTicks == 0 ? (1.0 / 60.0) : (double)(now - _lastRenderTicks) / Stopwatch.Frequency;
-            _lastRenderTicks = now;
-
-            bool moving = false;
-            if (_spW.Step(dt)) moving = true;
-            if (_spH.Step(dt)) moving = true;
-            if (_spR.Step(dt)) moving = true;
-            if (_spY.Step(dt)) moving = true;
-            if (_spAlpha.Step(dt)) moving = true;
-            bool coverMoving = _spCoverMix.Step(dt);
-
-            if (_pendingRevealView != null && (ShapeProgress() >= 0.18 || !moving))
+            try
             {
-                UIElement v = _pendingRevealView;
-                _pendingRevealView = null;
-                RevealIncomingView(v);
-            }
+                long now = Stopwatch.GetTimestamp();
+                double dt = _lastRenderTicks == 0 ? (1.0 / 60.0) : (double)(now - _lastRenderTicks) / Stopwatch.Frequency;
+                _lastRenderTicks = now;
+                if (double.IsNaN(dt) || double.IsInfinity(dt) || dt < 0.0) dt = 1.0 / 60.0;
+                if (dt > 0.05) dt = 0.05;
 
-            if (moving)
-            {
-                ApplyShellFrame();
-            }
-            else if (Math.Abs(_liquidScale.ScaleX - 1.0) > 0.001 || Math.Abs(_liquidScale.ScaleY - 1.0) > 0.001)
-            {
-                _liquidScale.ScaleX = 1.0;
-                _liquidScale.ScaleY = 1.0;
-            }
+                bool moving = false;
+                if (_spW.Step(dt)) moving = true;
+                if (_spH.Step(dt)) moving = true;
+                if (_spR.Step(dt)) moving = true;
+                if (_spY.Step(dt)) moving = true;
+                if (_spAlpha.Step(dt)) moving = true;
+                bool coverMoving = _spCoverMix.Step(dt);
 
-            if (coverMoving || moving)
-            {
-                double mix = Math.Max(0.0, Math.Min(1.0, _spCoverMix.Value));
-                _coverBlurImg.Opacity = mix;
-                _coverWash.Opacity = mix;
-                _ambientWaves.Opacity = mix;
-                // Mobile Halo: dim wallpaper less as the blurred album cover washes over it!
-                if (_wallpaperDim.Visibility == Visibility.Visible)
+                if (_pendingRevealView != null && (ShapeProgress() >= 0.18 || !moving))
                 {
-                    byte dimA = (byte)(255 * Math.Max(0, Math.Min(90, _cfg.PicDim)) / 100.0 * (1.0 - mix * 0.8));
-                    _wallpaperDim.Background = HaloTheme.Brush(Color.FromArgb(dimA, 0, 0, 0));
-                }
-            }
-
-            // Live beat bars + Samsung wavy hills scrubber + rolling ambient waves
-            if (_mode != IslandMode.Hidden && _cfg.ShowMedia && _media.Current != null)
-            {
-                bool playing = _media.Current.IsPlaying;
-                float peak = playing ? _audio.GetAudioPeak() : 0f;
-                double energy = playing ? (0.24 + Math.Min(1.0, peak * 1.9) * 0.76) : 0.15;
-
-                if (playing)
-                {
-                    _wavePhase += dt * 7.8;
-                    AnimateBars(_compactBars, 12.0, energy);
-                    AnimateBars(_mediaBars, 15.0, energy);
+                    UIElement v = _pendingRevealView;
+                    _pendingRevealView = null;
+                    RevealIncomingView(v);
                 }
 
-                if (_mode == IslandMode.Expanded && _tab == ActiveTab.Media)
+                if (moving)
                 {
-                    _wavyScrubber.Playing = playing;
-                    _wavyScrubber.BeatEnergy = energy;
-                    _wavyScrubber.Tick(dt);
-
-                    _ambientWaves.Playing = playing;
-                    _ambientWaves.Energy = energy;
-                    _ambientWaves.Tick(dt);
+                    ApplyShellFrame();
                 }
+                else
+                {
+                    if (Math.Abs(_liquidScale.ScaleX - 1.0) > 0.001 || Math.Abs(_liquidScale.ScaleY - 1.0) > 0.001)
+                    {
+                        _liquidScale.ScaleX = 1.0;
+                        _liquidScale.ScaleY = 1.0;
+                    }
+                    // Tightly resize window down after shrinking from Expanded -> Compact, or hide completely when tucked away!
+                    if (_mode == IslandMode.Hidden && _spAlpha.Value <= 0.015)
+                    {
+                        if (Visibility == Visibility.Visible) Visibility = Visibility.Hidden;
+                    }
+                    else if (_mode == IslandMode.Compact || _mode == IslandMode.HudPop)
+                    {
+                        SyncWindowBoundsForMode(_mode);
+                    }
+                }
+
+                if (coverMoving || moving)
+                {
+                    double mix = Math.Max(0.0, Math.Min(1.0, _spCoverMix.Value));
+                    _coverBlurImg.Opacity = mix;
+                    _coverWash.Opacity = mix;
+                    _ambientWaves.Opacity = mix;
+                    // Mobile Halo: dim wallpaper less as the blurred album cover washes over it!
+                    if (_wallpaperDim.Visibility == Visibility.Visible)
+                    {
+                        byte dimA = (byte)(255 * Math.Max(0, Math.Min(90, _cfg.PicDim)) / 100.0 * (1.0 - mix * 0.8));
+                        _wallpaperDim.Background = HaloTheme.Brush(Color.FromArgb(dimA, 0, 0, 0));
+                    }
+                }
+
+                // Live beat bars + Samsung wavy hills scrubber + rolling ambient waves
+                if (_mode != IslandMode.Hidden && _cfg.ShowMedia && _media.Current != null)
+                {
+                    bool playing = _media.Current.IsPlaying;
+                    float peak = playing ? _audio.GetAudioPeak() : 0f;
+                    double energy = playing ? (0.24 + Math.Min(1.0, peak * 1.9) * 0.76) : 0.15;
+
+                    if (playing)
+                    {
+                        _wavePhase += dt * 7.8;
+                        AnimateBars(_compactBars, 12.0, energy);
+                        AnimateBars(_mediaBars, 15.0, energy);
+                    }
+
+                    if (_mode == IslandMode.Expanded && _tab == ActiveTab.Media)
+                    {
+                        _wavyScrubber.Playing = playing;
+                        _wavyScrubber.BeatEnergy = energy;
+                        _wavyScrubber.Tick(dt);
+
+                        _ambientWaves.Playing = playing;
+                        _ambientWaves.Energy = energy;
+                        _ambientWaves.Tick(dt);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Program.LogGuardrail("OnRenderFrame", ex);
             }
         }
 
@@ -1126,17 +1219,23 @@ namespace HaloPC
             return geo;
         }
 
+        private static double SafeVal(double v, double fallback)
+        {
+            return (double.IsNaN(v) || double.IsInfinity(v)) ? fallback : v;
+        }
+
         private void ApplyShellFrame()
         {
-            double w = Math.Max(40.0, _spW.Value);
-            double h = Math.Max(2.0, _spH.Value);
-            double r = Math.Max(2.0, Math.Min(_spR.Value, h / 2.0));
-            double a = Math.Max(0.0, Math.Min(1.0, _spAlpha.Value));
+            double w = Math.Max(40.0, SafeVal(_spW.Value, _cfg.CompactWidth));
+            double h = Math.Max(2.0, SafeVal(_spH.Value, _cfg.CompactHeight));
+            double r = Math.Max(2.0, Math.Min(SafeVal(_spR.Value, h / 2.0), h / 2.0));
+            double a = Math.Max(0.0, Math.Min(1.0, SafeVal(_spAlpha.Value, 1.0)));
+            double y = SafeVal(_spY.Value, _cfg.OffsetY);
             bool notch = _cfg.IslandStyle == "Notch";
 
             double cap = _mode == IslandMode.Expanded ? 0.012 : 0.022;
-            double sx = 1.0 + Math.Max(-cap, Math.Min(cap, (_spW.Velocity / 5800.0) - (_spH.Velocity / 8200.0)));
-            double sy = 1.0 + Math.Max(-cap, Math.Min(cap, (_spH.Velocity / 5800.0) - (_spW.Velocity / 8200.0)));
+            double sx = 1.0 + Math.Max(-cap, Math.Min(cap, (SafeVal(_spW.Velocity, 0.0) / 5800.0) - (SafeVal(_spH.Velocity, 0.0) / 8200.0)));
+            double sy = 1.0 + Math.Max(-cap, Math.Min(cap, (SafeVal(_spH.Velocity, 0.0) / 5800.0) - (SafeVal(_spW.Velocity, 0.0) / 8200.0)));
             _liquidScale.ScaleX = sx;
             _liquidScale.ScaleY = sy;
 
@@ -1145,7 +1244,7 @@ namespace HaloPC
             _shell.Width = w;
             _shell.Height = h;
             _shell.CornerRadius = cr;
-            _shell.Margin = new Thickness(0, _spY.Value, 0, 0);
+            _shell.Margin = new Thickness(0, y, 0, 0);
             _shell.Opacity = a;
 
             _glassSheen.CornerRadius = cr;
@@ -1159,55 +1258,62 @@ namespace HaloPC
 
         private void OnWiggleTick(object sender, EventArgs e)
         {
-            var mon = SystemTelemetry.GetMonitor(_cfg.MonitorIndex);
-            bool fs = _cfg.HideInFullscreen && SystemTelemetry.IsFullscreenActive(mon, _hwnd);
-            if (fs && !_pinned && !_cameraGuideActive && !_draggingFileOver) return;
-
-            double dpiX = GetDpiX();
-            double dpiY = GetDpiY();
-            var b = mon.Bounds;
-            int islandCenterXPx = b.Left + b.Width / 2 + (int)Math.Round(EffectiveOffsetX() * dpiX);
-            int islandHalfWPx = (int)Math.Round((_cfg.CompactWidth / 2.0 + 4.0) * dpiX);
-            int topOffsetDip = _cfg.IslandStyle == "Notch" ? 0 : _cfg.OffsetY;
-            int islandBandPx = (int)Math.Round((topOffsetDip + _cfg.CompactHeight + 8.0) * dpiY);
-
-            if (_cfg.ShowFileShelf && _mode == IslandMode.Hidden && SystemTelemetry.IsLeftMouseDown())
+            try
             {
-                int shelfHalfW = (int)Math.Round((_cfg.CompactWidth / 2.0 + 16.0) * dpiX);
-                if (SystemTelemetry.IsTopCenterHover(mon, islandCenterXPx, shelfHalfW, islandBandPx))
+                var mon = SystemTelemetry.GetMonitor(_cfg.MonitorIndex);
+                bool fs = _cfg.HideInFullscreen && SystemTelemetry.IsFullscreenActive(mon, _hwnd);
+                if (fs && !_pinned && !_cameraGuideActive && !_draggingFileOver) return;
+
+                double dpiX = GetDpiX();
+                double dpiY = GetDpiY();
+                var b = mon.Bounds;
+                int islandCenterXPx = b.Left + b.Width / 2 + (int)Math.Round(EffectiveOffsetX() * dpiX);
+                int islandHalfWPx = (int)Math.Round((_cfg.CompactWidth / 2.0 + 4.0) * dpiX);
+                int topOffsetDip = _cfg.IslandStyle == "Notch" ? 0 : _cfg.OffsetY;
+                int islandBandPx = (int)Math.Round((topOffsetDip + _cfg.CompactHeight + 8.0) * dpiY);
+
+                if (_cfg.ShowFileShelf && _mode == IslandMode.Hidden && SystemTelemetry.IsLeftMouseDown())
                 {
-                    SelectTab(ActiveTab.Shelf, true);
-                    RevealFor(4500);
-                    SetMode(IslandMode.Expanded);
+                    int shelfHalfW = (int)Math.Round((_cfg.CompactWidth / 2.0 + 16.0) * dpiX);
+                    if (SystemTelemetry.IsTopCenterHover(mon, islandCenterXPx, shelfHalfW, islandBandPx))
+                    {
+                        SelectTab(ActiveTab.Shelf, true);
+                        RevealFor(4500);
+                        SetMode(IslandMode.Expanded);
+                        return;
+                    }
+                }
+
+                if (_telemetry.CheckTopWiggle(mon, islandCenterXPx, islandHalfWPx, islandBandPx, _cfg.WiggleSensitivity))
+                {
+                    RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
+                    if (_mode == IslandMode.Hidden)
+                        SetMode(IslandMode.Compact);
+                    else if (_mode == IslandMode.Compact)
+                        SetMode(IslandMode.Expanded);
+                    else if (_mode == IslandMode.Expanded && !_pinned)
+                        SetMode(_cfg.TriggerMode == "Always" ? IslandMode.Compact : IslandMode.Hidden);
                     return;
                 }
-            }
 
-            if (_telemetry.CheckTopWiggle(mon, islandCenterXPx, islandHalfWPx, islandBandPx, _cfg.WiggleSensitivity))
-            {
-                RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
-                if (_mode == IslandMode.Hidden)
-                    SetMode(IslandMode.Compact);
-                else if (_mode == IslandMode.Compact)
-                    SetMode(IslandMode.Expanded);
-                else if (_mode == IslandMode.Expanded && !_pinned)
-                    SetMode(_cfg.TriggerMode == "Always" ? IslandMode.Compact : IslandMode.Hidden);
-                return;
-            }
-
-            if ((_cfg.TriggerMode == "Hover" || _cfg.TriggerMode == "Smart") && _mode == IslandMode.Hidden && !SystemTelemetry.IsLeftMouseDown())
-            {
-                int hoverBandPx = (int)Math.Round((_cfg.TriggerMode == "Hover" ? (topOffsetDip + _cfg.CompactHeight * 0.6) : Math.Max(8.0, topOffsetDip + 6.0)) * dpiY);
-                int exactHalfW = (int)Math.Round((_cfg.CompactWidth / 2.0) * dpiX);
-                if (SystemTelemetry.IsTopCenterHover(mon, islandCenterXPx, exactHalfW, hoverBandPx))
+                if ((_cfg.TriggerMode == "Hover" || _cfg.TriggerMode == "Smart") && _mode == IslandMode.Hidden && !SystemTelemetry.IsLeftMouseDown())
                 {
-                    long now = Environment.TickCount;
-                    if (_edgeDwellStartMs == 0) _edgeDwellStartMs = now;
-                    else if ((now - _edgeDwellStartMs) >= 35)
+                    int hoverBandPx = (int)Math.Round((_cfg.TriggerMode == "Hover" ? (topOffsetDip + _cfg.CompactHeight * 0.6) : Math.Max(8.0, topOffsetDip + 6.0)) * dpiY);
+                    int exactHalfW = (int)Math.Round((_cfg.CompactWidth / 2.0) * dpiX);
+                    if (SystemTelemetry.IsTopCenterHover(mon, islandCenterXPx, exactHalfW, hoverBandPx))
+                    {
+                        long now = Environment.TickCount;
+                        if (_edgeDwellStartMs == 0) _edgeDwellStartMs = now;
+                        else if ((now - _edgeDwellStartMs) >= 35)
+                        {
+                            _edgeDwellStartMs = 0;
+                            RevealFor(Math.Max(4200, _cfg.AutoHideSeconds * 1000));
+                            SetMode(IslandMode.Compact);
+                        }
+                    }
+                    else
                     {
                         _edgeDwellStartMs = 0;
-                        RevealFor(Math.Max(4200, _cfg.AutoHideSeconds * 1000));
-                        SetMode(IslandMode.Compact);
                     }
                 }
                 else
@@ -1215,9 +1321,9 @@ namespace HaloPC
                     _edgeDwellStartMs = 0;
                 }
             }
-            else
+            catch (Exception ex)
             {
-                _edgeDwellStartMs = 0;
+                Program.LogGuardrail("OnWiggleTick", ex);
             }
         }
 
@@ -1370,11 +1476,22 @@ namespace HaloPC
             if (now < _revealUntilMs) return true;
             if (_timerEndMs > 0) return true;
             if (_cfg.ShowPrivacyIndicator && (_camStatus.CameraInUse || _camStatus.MicInUse)) return true;
-            if (_cfg.TriggerMode == "Smart" && _cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying) return true;
+            if (_cfg.KeepMusicOnScreen && _cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying) return true;
             return false;
         }
 
-        private void OnSlowTick(object sender, EventArgs e) { PollSlowNow(); }
+        private void OnSlowTick(object sender, EventArgs e)
+        {
+            try
+            {
+                EnsureSoftwareTransparencyGuardrail();
+                PollSlowNow();
+            }
+            catch (Exception ex)
+            {
+                Program.LogGuardrail("OnSlowTick", ex);
+            }
+        }
 
         private async void PollSlowNow()
         {
@@ -1466,12 +1583,29 @@ namespace HaloPC
             var m = _media.Current;
             bool playing = m != null && m.IsPlaying;
             bool hasSession = m != null && m.HasSession;
+            string trackKey = hasSession ? ((m.Title ?? "") + "|" + (m.Artist ?? "") + "|" + (m.SourceApp ?? "")) : "";
 
-            if (_cfg.TriggerMode == "Smart" && playing && _mode == IslandMode.Hidden)
+            bool musicJustStarted = playing && !_prevMusicPlaying;
+            bool trackJustChanged = playing && !string.IsNullOrEmpty(trackKey) && !string.Equals(trackKey, _prevMusicTrackKey, StringComparison.Ordinal);
+            _prevMusicPlaying = playing;
+            _prevMusicTrackKey = trackKey;
+
+            if (playing && (musicJustStarted || trackJustChanged || (_cfg.KeepMusicOnScreen && _mode == IslandMode.Hidden)))
             {
                 var mon = SystemTelemetry.GetMonitor(_cfg.MonitorIndex);
                 if (!(_cfg.HideInFullscreen && SystemTelemetry.IsFullscreenActive(mon, _hwnd)))
-                    SetMode(IslandMode.Compact);
+                {
+                    // Peek for the configured auto-hide duration (default 5s) when music starts or track changes;
+                    // stays on screen permanently only when user enables "Keep pill visible while music plays"!
+                    if (musicJustStarted || trackJustChanged)
+                    {
+                        RevealFor(Math.Max(2000, _cfg.AutoHideSeconds * 1000));
+                    }
+                    if (_mode == IslandMode.Hidden)
+                    {
+                        SetMode(IslandMode.Compact);
+                    }
+                }
             }
 
             if (playing)

@@ -853,7 +853,21 @@ namespace HaloPC
             {
                 _cfg.ShowMedia = v;
                 SaveAndApply(false);
+                RenderCurrentPage();
             }));
+            if (_cfg.ShowMedia)
+            {
+                secStack.Children.Add(MakeDivider());
+                secStack.Children.Add(MakeToggleRow(
+                    "Keep pill visible while music plays",
+                    "Off: pops in for " + _cfg.AutoHideSeconds + "s when a song starts or changes, then tucks away. On: stays visible the entire time music plays.",
+                    _cfg.KeepMusicOnScreen,
+                    delegate(bool v)
+                    {
+                        _cfg.KeepMusicOnScreen = v;
+                        SaveAndApply(false);
+                    }));
+            }
             secStack.Children.Add(MakeDivider());
             secStack.Children.Add(MakeToggleRow("Drag & Drop File Shelf", "Drag files into the island area to stash and drag into any app later", _cfg.ShowFileShelf, delegate(bool v)
             {
@@ -1103,7 +1117,7 @@ namespace HaloPC
         {
             if (mode == "Wiggle") return "Hidden until you wiggle your cursor directly over the island spot at the top of your screen.";
             if (mode == "Hover") return "Hidden until your cursor rests directly inside the island footprint at the top edge.";
-            if (mode == "Smart") return "Hidden when idle, pops out automatically when music plays or when you touch the island spot.";
+            if (mode == "Smart") return "Hidden when idle, peeks for " + _cfg.AutoHideSeconds + "s when music starts or changes, and wakes when you touch the island spot.";
             return "Compact sleek pill stays visible at the top of your monitor.";
         }
 

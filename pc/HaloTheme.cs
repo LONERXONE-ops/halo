@@ -108,7 +108,7 @@ namespace HaloPC
     /// </summary>
     public static class HaloTheme
     {
-        public const string AppVersion = "1.6.4";
+        public const string AppVersion = "1.6.5";
         public const string RepoApiLatest = "https://api.github.com/repos/LONERXONE-ops/halo/releases/latest";
         public const string RepoUrl = "https://github.com/LONERXONE-ops/halo";
         public const string SiphonUrl = "https://github.com/LONERXONE-ops/siphon";

@@ -42,6 +42,7 @@ namespace HaloPC
         public string CameraPosition = "Center";   // Left, Center, Right, Custom
         public bool ShowPrivacyIndicator = true;
         public bool ShowMedia = true;
+        public bool KeepMusicOnScreen = false;
         public bool ShowVolumeHud = true;
         public bool ShowBatteryPops = true;
         public bool ShowFileShelf = true;
@@ -93,6 +94,7 @@ namespace HaloPC
                 cfg.CameraPosition = ReadStr(raw, "CameraPosition", cfg.CameraPosition);
                 cfg.ShowPrivacyIndicator = ReadBool(raw, "ShowPrivacyIndicator", cfg.ShowPrivacyIndicator);
                 cfg.ShowMedia = ReadBool(raw, "ShowMedia", cfg.ShowMedia);
+                cfg.KeepMusicOnScreen = ReadBool(raw, "KeepMusicOnScreen", cfg.KeepMusicOnScreen);
                 cfg.ShowVolumeHud = ReadBool(raw, "ShowVolumeHud", cfg.ShowVolumeHud);
                 cfg.ShowBatteryPops = ReadBool(raw, "ShowBatteryPops", cfg.ShowBatteryPops);
                 cfg.ShowFileShelf = ReadBool(raw, "ShowFileShelf", cfg.ShowFileShelf);
@@ -138,6 +140,7 @@ namespace HaloPC
                 AppendStr(sb, "CameraPosition", CameraPosition, true);
                 AppendBool(sb, "ShowPrivacyIndicator", ShowPrivacyIndicator, true);
                 AppendBool(sb, "ShowMedia", ShowMedia, true);
+                AppendBool(sb, "KeepMusicOnScreen", KeepMusicOnScreen, true);
                 AppendBool(sb, "ShowVolumeHud", ShowVolumeHud, true);
                 AppendBool(sb, "ShowBatteryPops", ShowBatteryPops, true);
                 AppendBool(sb, "ShowFileShelf", ShowFileShelf, true);
