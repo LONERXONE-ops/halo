@@ -742,7 +742,8 @@ namespace HaloPC
                 return false;
             }
 
-            if ((now - _lastWiggleFireMs) < 220) return false;
+            // 650ms cooldown ensures one wrist flick triggers exactly one clean action (never strobe-cycling!)
+            if ((now - _lastWiggleFireMs) < 650) return false;
 
             _samples.Enqueue(new WiggleSample { X = pt.X, TimeMs = now });
             while (_samples.Count > 0 && (now - _samples.Peek().TimeMs) > windowMs)

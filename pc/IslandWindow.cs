@@ -32,6 +32,7 @@ namespace HaloPC
         // Window chrome & exact mobile Halo backdrop layers
         private readonly Grid _canvasHost;
         private readonly Border _shell;
+        private readonly Border _shellFill;
         private readonly ScaleTransform _liquidScale;
         private readonly TranslateTransform _shellTranslate;
         private readonly Grid _shellGrid;
@@ -152,6 +153,7 @@ namespace HaloPC
         private long _leaveStartMs = 0;
         private long _timerEndMs = 0;
         private long _lastTopmostMs = 0;
+        private long _modeEnteredMs = 0;
         private long _ignoreClicksUntilMs = 0;
 
         // Hardware trackers
@@ -207,20 +209,27 @@ namespace HaloPC
             _shell.VerticalAlignment = VerticalAlignment.Top;
             _shell.RenderTransformOrigin = new Point(0.5, 0.0);
             _shell.RenderTransform = shellTg;
-            _shell.Background = HaloTheme.Brush(HaloTheme.Black);
+            // Outer shell is ALWAYS Transparent; actual fill lives INSIDE _shellGrid.Clip so no stale black box can ever appear!
+            _shell.Background = Brushes.Transparent;
             _shell.CornerRadius = new CornerRadius(15);
             _shell.SnapsToDevicePixels = true;
             _shell.Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
-                BlurRadius = 14,
-                ShadowDepth = 3,
-                Opacity = 0.42,
+                BlurRadius = 12,
+                ShadowDepth = 2,
+                Opacity = 0.36,
                 Direction = 270
             };
 
             _shellGrid = new Grid();
             _shellGrid.ClipToBounds = true;
+
+            // Layer 0: Base Island Fill (clipped cleanly inside _shellGrid.Clip!)
+            _shellFill = new Border();
+            _shellFill.Background = HaloTheme.Brush(HaloTheme.Black);
+            _shellFill.IsHitTestVisible = false;
+            _shellGrid.Children.Add(_shellFill);
 
             // Layer 1: Custom Island Wallpaper (100% edge-to-edge in BOTH Floating & Notch!)
             _wallpaperImg = new Image();
@@ -665,7 +674,7 @@ namespace HaloPC
                 double g = Math.Max(0.0, Math.Min(1.0, _cfg.GlassStrength / 100.0));
                 byte fillA = hasWallpaper ? (byte)255 : (byte)(255 - (int)(66 * g));
                 byte tint = (byte)(10 * g);
-                _shell.Background = HaloTheme.Brush(Color.FromArgb(fillA, tint, tint, (byte)(tint + 4 * g)));
+                _shellFill.Background = HaloTheme.Brush(Color.FromArgb(fillA, tint, tint, (byte)(tint + 4 * g)));
                 _glassSheen.Visibility = Visibility.Visible;
                 _glassSheen.Opacity = 0.25 + g * 0.75;
                 _glassRim.BorderBrush = new LinearGradientBrush(
@@ -680,7 +689,7 @@ namespace HaloPC
             }
             else
             {
-                _shell.Background = HaloTheme.Brush(HaloTheme.Black);
+                _shellFill.Background = HaloTheme.Brush(HaloTheme.Black);
                 _glassSheen.Visibility = Visibility.Collapsed;
                 _glassRim.BorderBrush = HaloTheme.Brush(HaloTheme.IslandEdge);
             }
@@ -1089,6 +1098,7 @@ namespace HaloPC
             }
             IslandMode prev = _mode;
             _mode = next;
+            _modeEnteredMs = Environment.TickCount;
             if (next != IslandMode.Expanded) SetSelectorExpanded(false);
 
             bool notch = _cfg.IslandStyle == "Notch";
@@ -1099,7 +1109,7 @@ namespace HaloPC
             if (prev == IslandMode.Hidden && next != IslandMode.Hidden)
             {
                 // UNIFIED ZERO-GLITCH APPEAR: snap to exact target pill/card dimensions FIRST, show view cleanly at 1.0,
-                // apply frame BEFORE making window visible, reset dt clock, then bloom smoothly via Scale + SlideY + Alpha!
+                // synchronously UpdateLayout() BEFORE making window visible so zero stale layout frame can ever paint!
                 EnsureSoftwareTransparencyGuardrail();
                 double tw = next == IslandMode.Expanded ? _cfg.ExpandedWidth
                     : (next == IslandMode.HudPop ? Math.Max(176.0, _cfg.CompactWidth + 46.0) : _cfg.CompactWidth);
@@ -1111,8 +1121,8 @@ namespace HaloPC
                 _spW.Snap(tw);
                 _spH.Snap(th);
                 _spR.Snap(tr);
-                _spScale.Snap(0.78);
-                _spY.Snap(notch ? -6.0 : -10.0);
+                _spScale.Snap(0.72);
+                _spY.Snap(notch ? -6.0 : -12.0);
                 _spAlpha.Snap(0.0);
 
                 ShowViewImmediate(nextView);
@@ -1120,7 +1130,11 @@ namespace HaloPC
                 UpdateCoverFadeTarget();
                 SetClickThrough(false);
                 ApplyShellFrame();
+                // Force synchronous Measure + Arrange to exact (tw, th) BEFORE Frame 1 paints!
+                _shell.UpdateLayout();
 
+                // Let the newly appeared compact pill settle cleanly before hover-expand triggers (click still expands instantly!)
+                _hoverStartMs = Environment.TickCount + 260;
                 _lastRenderTicks = Stopwatch.GetTimestamp();
                 if (Visibility != Visibility.Visible) Visibility = Visibility.Visible;
                 SystemTelemetry.EnsureTopmost(_hwnd);
@@ -1189,8 +1203,8 @@ namespace HaloPC
             if (_mode == IslandMode.Hidden)
             {
                 // Unified silky shrink + gentle upward lift + clean dissolve (keeps width/height intact so content never glitches!)
-                _spScale.To(0.80, k * 0.85, Math.Max(z, 0.88));
-                _spY.To(notch ? -6.0 : -10.0, k * 0.85, Math.Max(z, 0.90));
+                _spScale.To(0.76, k * 0.90, Math.Max(z, 0.86));
+                _spY.To(notch ? -6.0 : -12.0, k * 0.90, Math.Max(z, 0.88));
                 _spAlpha.To(0.0, k * 1.45, 0.96);
             }
             else if (_mode == IslandMode.Compact)
@@ -1201,8 +1215,8 @@ namespace HaloPC
                 _spW.To(w, growing ? k * 1.10 : k * 0.96, z);
                 _spH.To(h, growing ? k : k * 1.12, growing ? z : Math.Max(z, 0.84));
                 _spR.To(notch ? 14.0 : h / 2.0, k, Math.Max(z, 0.82));
-                _spScale.To(1.0, k * 0.92, Math.Max(0.68, z - 0.04));
-                _spY.To(0.0, k * 0.88, Math.Max(z, 0.80));
+                _spScale.To(1.0, k * 0.92, Math.Max(0.62, z - 0.04));
+                _spY.To(0.0, k * 0.92, Math.Max(0.72, z));
                 _spAlpha.To(1.0, k * 1.9, 0.96);
             }
             else if (_mode == IslandMode.HudPop)
@@ -1269,10 +1283,18 @@ namespace HaloPC
                 }
                 else
                 {
-                    // Hide window cleanly once fully dissolved
+                    // Hide window cleanly once fully dissolved AND pre-reset shell to compact size so it never holds a stale Expanded layout!
                     if (_mode == IslandMode.Hidden && _spAlpha.Value <= 0.015)
                     {
-                        if (Visibility == Visibility.Visible) Visibility = Visibility.Hidden;
+                        if (Visibility == Visibility.Visible)
+                        {
+                            Visibility = Visibility.Hidden;
+                            _spW.Snap(_cfg.CompactWidth);
+                            _spH.Snap(_cfg.CompactHeight);
+                            _spR.Snap(_cfg.IslandStyle == "Notch" ? 14.0 : _cfg.CompactHeight / 2.0);
+                            ApplyShellFrame();
+                            _shell.UpdateLayout();
+                        }
                     }
                 }
 
@@ -1379,6 +1401,7 @@ namespace HaloPC
             if (Math.Abs(_shell.Margin.Top - baseTop) > 0.05) _shell.Margin = new Thickness(0, baseTop, 0, 0);
             _shell.Opacity = a;
 
+            _shellFill.CornerRadius = cr;
             _glassSheen.CornerRadius = cr;
             _glassRim.CornerRadius = cr;
             _glassRim.BorderThickness = notch ? new Thickness(1.0, 0.0, 1.0, 1.0) : new Thickness(1.0);
@@ -1420,11 +1443,13 @@ namespace HaloPC
                 {
                     RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
                     if (_mode == IslandMode.Hidden)
+                    {
                         SetMode(IslandMode.Compact);
-                    else if (_mode == IslandMode.Compact)
+                    }
+                    else if (_mode == IslandMode.Compact && (Environment.TickCount - _modeEnteredMs) > 450)
+                    {
                         SetMode(IslandMode.Expanded);
-                    else if (_mode == IslandMode.Expanded && !_pinned)
-                        SetMode(_cfg.TriggerMode == "Always" ? IslandMode.Compact : IslandMode.Hidden);
+                    }
                     return;
                 }
 

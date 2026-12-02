@@ -108,7 +108,7 @@ namespace HaloPC
     /// </summary>
     public static class HaloTheme
     {
-        public const string AppVersion = "1.6.8";
+        public const string AppVersion = "1.6.9";
         public const string RepoApiLatest = "https://api.github.com/repos/LONERXONE-ops/halo/releases/latest";
         public const string RepoUrl = "https://github.com/LONERXONE-ops/halo";
         public const string SiphonUrl = "https://github.com/LONERXONE-ops/siphon";
@@ -139,11 +139,11 @@ namespace HaloPC
             return b;
         }
 
-        // Silky, glitch-free spring tokens: crisp response with gentle organic settle
-        public const double Stiff = 820.0;
-        public const double StiffMoment = 960.0;
-        public const double DampGrow = 0.74;
-        public const double DampShrink = 0.88;
+        // Silky, lively, zero-glitch spring tokens
+        public const double Stiff = 740.0;
+        public const double StiffMoment = 880.0;
+        public const double DampGrow = 0.68;
+        public const double DampShrink = 0.86;
 
         public static double SpeedMultiplier(int choice)
         {
