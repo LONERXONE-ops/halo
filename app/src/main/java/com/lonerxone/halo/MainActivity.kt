@@ -219,8 +219,8 @@ class MainActivity : Activity() {
             // A soft slide between pages.
             val dir = if (page == Page.HOME) -1 else 1
             col.alpha = 0f
-            col.translationX = dp(28) * dir.toFloat()
-            col.animate().alpha(1f).translationX(0f).setDuration(260)
+            col.translationX = dp(20) * dir.toFloat()
+            col.animate().alpha(1f).translationX(0f).setDuration(170)
                 .setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
         }
         shownPage = page
@@ -1690,21 +1690,36 @@ class MainActivity : Activity() {
      */
     private fun applyChange(key: String) {
         if (key == Prefs.LOCK_MODE || key == Prefs.NOTIFS) render()
-        HaloService.instance?.reloadPrefs() ?: return
+        val svc = HaloService.instance ?: return
         when (key) {
-            Prefs.CAP_H, Prefs.CAP_W, Prefs.OFFSET_X, Prefs.OFFSET_Y, Prefs.LOW_POWER, Prefs.IDLE ->
+            // Fast live path: zero Accessibility IPC or redundant push so sliders track at 120 FPS!
+            Prefs.CAP_H, Prefs.CAP_W, Prefs.OFFSET_X, Prefs.OFFSET_Y -> {
+                svc.reloadVisualPrefs(rebuildContent = (key == Prefs.CAP_H || key == Prefs.CAP_W))
                 IslandStore.previewPop(card = false, replay = false)
-            // Glass and open card width show best on a big surface: the sample card, live as you slide.
-            Prefs.GLASS, Prefs.CARD_W -> IslandStore.previewPop(card = true, replay = false)
-            Prefs.MOTION_SPEED, Prefs.MOTION_BOUNCE -> IslandStore.previewPop(card = false, replay = true)
-            Prefs.MP_TINT, Prefs.MP_AMBIENT, Prefs.MP_WAVY, Prefs.MP_EXTRAS, Prefs.MP_DEVICE, Prefs.ART_BACKDROP, Prefs.BEAT ->
+            }
+            Prefs.GLASS, Prefs.CARD_W -> {
+                svc.reloadVisualPrefs(rebuildContent = (key == Prefs.CARD_W))
                 IslandStore.previewPop(card = true, replay = false)
+            }
+            Prefs.MOTION_SPEED, Prefs.MOTION_BOUNCE -> {
+                svc.reloadVisualPrefs(rebuildContent = false)
+                IslandStore.previewPop(card = false, replay = true)
+            }
+            Prefs.LOW_POWER, Prefs.IDLE -> {
+                svc.reloadVisualPrefs(rebuildContent = true)
+                IslandStore.previewPop(card = false, replay = false)
+            }
+            Prefs.MP_TINT, Prefs.MP_AMBIENT, Prefs.MP_WAVY, Prefs.MP_EXTRAS, Prefs.MP_DEVICE, Prefs.ART_BACKDROP, Prefs.BEAT -> {
+                svc.reloadVisualPrefs(rebuildContent = true)
+                IslandStore.previewPop(card = true, replay = false)
+            }
             Prefs.PIC_DIM -> {
-                // The pictures on this page darken as you slide, and the island shows its own.
+                svc.reloadVisualPrefs(rebuildContent = false)
                 val a = (255 * Prefs.get(this).getInt(Prefs.PIC_DIM, 45) / 100f).toInt()
                 dimPreviews.forEach { it.setColorFilter(Color.argb(a, 0, 0, 0), android.graphics.PorterDuff.Mode.SRC_ATOP) }
                 if (Prefs.get(this).getLong(Prefs.ISLAND_PIC, 0L) != 0L) IslandStore.previewPop(card = false, replay = false)
             }
+            else -> svc.reloadPrefs()
         }
     }
 

@@ -28,12 +28,21 @@ namespace HaloPC
         private bool _checkingUpdate = false;
         private bool _downloadingUpdate = false;
         private int _downloadPct = 0;
+        private readonly System.Windows.Threading.DispatcherTimer _saveDebounce;
 
         public SettingsWindow(HaloConfig cfg, IslandWindow island, Action quitApp)
         {
             _cfg = cfg;
             _island = island;
             _quitApp = quitApp;
+
+            _saveDebounce = new System.Windows.Threading.DispatcherTimer();
+            _saveDebounce.Interval = TimeSpan.FromMilliseconds(180);
+            _saveDebounce.Tick += delegate
+            {
+                _saveDebounce.Stop();
+                _cfg.Save();
+            };
 
             Title = "Halo for PC";
             Width = 840;
@@ -261,8 +270,8 @@ namespace HaloPC
             else if (_currentPage == 4) BuildUpdatesPage();
             else BuildAboutPage();
 
-            // Smooth subtle fade-in on page switch
-            var fade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(160))
+            // Snappy fade-in on page switch
+            var fade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(95))
             {
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
@@ -1084,8 +1093,10 @@ namespace HaloPC
 
         private void SaveAndApply(bool replay)
         {
-            _cfg.Save();
+            // Apply instantaneously in memory (zero disk/registry lag during slider drag!) and persist cleanly via debounce
             _island.ApplyConfig(_cfg, replay);
+            _saveDebounce.Stop();
+            _saveDebounce.Start();
         }
 
         private string DescribeTrigger(string mode)

@@ -379,6 +379,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         updateTouchArea()
     }
 
+    /** Fast live adaptation for settings sliders and visual toggles without tearing down the service state. */
+    fun applyVisualTuning(rebuildContent: Boolean) {
+        if (rebuildContent) {
+            builtKey = null
+            refresh()
+        } else {
+            refresh()
+            invalidate()
+        }
+        updateTouchArea()
+    }
+
     /** Smoothly hands off from the open notification panel directly into the SIPHON island. */
     fun transformPanelToSiphon() {
         panelOpen = false
@@ -1171,9 +1183,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             // One kick per change (later resizes don't repeat it).
             prevMode = mode
         }
-        // The cover fades in slowly and calmly (no bounce), so your picture and the
-        // cover blend through each other instead of swapping.
-        springs[11].to(coverTarget(), k * 0.22f, 1f)
+        // Smooth, responsive cover cross-fade (no bounce), blending cleanly over your wallpaper.
+        springs[11].to(coverTarget(), k * 0.45f, 1f)
         springs[9].to(edge, k, 1f)
         val show = bubble != null && mode == Mode.COMPACT
         springs[7].to(if (show) 1f else 0f, k * 0.9f, 0.7f)
@@ -1250,11 +1261,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val d = t(8)
             touchRect.right = bubbleCenterX(t(0), d, t(10)) + d / 2f
         }
-        // Keep touch interception tightly matched to the visible island footprint so status bar & app chrome stay untouched.
+        // Comfortable fingertip touch margins on Android so tapping the camera circle or swiping music/alerts is effortless.
         val extra = when {
-            mode == Mode.IDLE -> dpf(2f)
-            mode == Mode.COMPACT -> dpf(3f)
-            else -> 0f
+            mode == Mode.IDLE -> dpf(12f)
+            content is Content.Note -> dpf(14f)
+            content is Content.Music && mode == Mode.COMPACT -> dpf(18f)
+            mode == Mode.COMPACT -> dpf(8f)
+            else -> dpf(2f)
         }
         host.setTouchArea(
             Rect(
@@ -1825,12 +1838,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun reveal() {
         revealed = true
-        slot?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)?.setInterpolator(android.view.animation.OvershootInterpolator(2.8f))?.setDuration(HaloTheme.REVEAL_MS)?.withLayer()?.start()
+        slot?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)
+            ?.setInterpolator(android.view.animation.OvershootInterpolator(1.65f))
+            ?.setDuration(HaloTheme.REVEAL_MS)?.withLayer()?.start()
         // Opened cards: their parts rise in one after another instead of all at once.
         if (mode == Mode.EXPANDED || mode == Mode.PANEL) cascade()
     }
 
-    /** The open card's rows (or parts) rise and fade in, one after another, springy. */
+    /** The open card's rows (or parts) rise and fade in, crisp and springy. */
     private fun cascade() {
         if (animScale() <= 0f) return
         val root = (slot?.getChildAt(0) as? ViewGroup) ?: return
@@ -1840,8 +1855,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val topBar = root.getChildAt(0)
             if (topBar.visibility == View.VISIBLE) {
                 topBar.alpha = 0f
-                topBar.translationY = dpf(8f)
-                topBar.animate().alpha(1f).translationY(0f).setStartDelay(12L).setDuration(300L)
+                topBar.translationY = dpf(6f)
+                topBar.animate().alpha(1f).translationY(0f).setStartDelay(6L).setDuration(190L)
                     .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)).start()
             }
         }
@@ -1855,13 +1870,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val c = parts.getChildAt(i)
             if (c.visibility != View.VISIBLE) continue
             c.alpha = 0f
-            c.translationY = dpf(14f)
+            c.translationY = dpf(10f)
             c.pivotY = 0f
-            c.scaleX = 0.95f
-            c.scaleY = 1.06f
+            c.scaleX = 0.97f
+            c.scaleY = 1.03f
             c.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                .setStartDelay(22L + i * HaloTheme.CASCADE_STEP_MS).setDuration(420L)
-                .setInterpolator(android.view.animation.OvershootInterpolator(1.75f)).start()
+                .setStartDelay(12L + i * HaloTheme.CASCADE_STEP_MS).setDuration(240L)
+                .setInterpolator(android.view.animation.OvershootInterpolator(1.35f)).start()
         }
     }
 
@@ -5273,22 +5288,38 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 return true
             }
             when {
-                mode == Mode.IDLE -> openPanel()
+                mode == Mode.IDLE -> {
+                    haptic()
+                    openPanel()
+                }
                 mode == Mode.PANEL -> {}
                 content is Content.Siphon -> {}
-                content is Content.Note -> if (mode == Mode.COMPACT) openNote() else openCurrent()
+                content is Content.Note -> {
+                    haptic()
+                    if (mode == Mode.COMPACT) openNote() else openCurrent()
+                }
                 content is Content.Popup && (content as Content.Popup).pop.kind == "charge" && mode == Mode.COMPACT -> {
+                    haptic()
                     IslandStore.holdPop(10_000L)
                     expanded = true
                     refresh()
                 }
-                content is Content.Popup -> IslandStore.dismissPop()
-                content is Content.Torch -> host.torchOff()
-                canExpand(content) -> if (mode == Mode.COMPACT) {
-                    expanded = true
-                    refresh()
-                } else {
-                    openCurrent()
+                content is Content.Popup -> {
+                    haptic()
+                    IslandStore.dismissPop()
+                }
+                content is Content.Torch -> {
+                    haptic()
+                    host.torchOff()
+                }
+                canExpand(content) -> {
+                    haptic()
+                    if (mode == Mode.COMPACT) {
+                        expanded = true
+                        refresh()
+                    } else {
+                        openCurrent()
+                    }
                 }
             }
             return true

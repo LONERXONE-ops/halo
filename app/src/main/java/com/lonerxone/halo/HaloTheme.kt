@@ -27,35 +27,35 @@ object HaloTheme {
     const val PAD = 18f
     const val GAP = 8f
 
-    // ----- Motion (spatial springs, after Material Expressive's tokens) -----
+    // ----- Motion (high-speed liquid springs, responsive and crisp) -----
     /** Stiffness for opening, closing and resizing. */
-    const val STIFF = 780f
-    /** A little stiffer for quick moments, so they flick out and tuck back in. */
-    const val STIFF_MOMENT = 900f
-    /** Damping while growing (very bouncy, about 30% overshoot) and shrinking (still springy). */
-    const val DAMP_GROW = 0.36f
-    const val DAMP_SHRINK = 0.5f
+    const val STIFF = 1120f
+    /** A little stiffer for quick moments, so they flick out and tuck back in instantly. */
+    const val STIFF_MOMENT = 1320f
+    /** Damping while growing (lively, snappy overshoot) and shrinking (clean fast settle). */
+    const val DAMP_GROW = 0.48f
+    const val DAMP_SHRINK = 0.62f
 
     /** The user's Motion speed: Relaxed, Normal, Quick (stiffness multiplier). */
     fun speed(choice: Int) = when (choice) {
-        0 -> 0.6f
-        2 -> 1.45f
+        0 -> 0.68f
+        2 -> 1.48f
         else -> 1f
     }
 
     /** The user's Bounce: Subtle, Normal, Bouncy (added to the damping; lower = bouncier). */
     fun bounce(choice: Int) = when (choice) {
-        0 -> 0.14f
-        2 -> -0.1f
+        0 -> 0.16f
+        2 -> -0.12f
         else -> 0f
     }
 
     // ----- Content timing -----
-    /** Content appears once the shape is this far open (0..1), so it feels instant. */
-    const val REVEAL_AT = 0.35f
-    const val REVEAL_MS = 320L
+    /** Content appears once the shape is this far open (0..1), so taps feel instant. */
+    const val REVEAL_AT = 0.22f
+    const val REVEAL_MS = 195L
     /** Old content fades out this fast when something new arrives. */
-    const val SWAP_OUT_MS = 90L
-    /** Rows of an opened card rise in one after another, this far apart. */
-    const val CASCADE_STEP_MS = 34L
+    const val SWAP_OUT_MS = 55L
+    /** Rows of an opened card rise in one after another, crisp and tight. */
+    const val CASCADE_STEP_MS = 20L
 }

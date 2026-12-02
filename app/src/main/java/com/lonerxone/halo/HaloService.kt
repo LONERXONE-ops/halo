@@ -728,7 +728,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
         }
     }
 
-    /** Called by the settings screen after a change. */
+    /** Called by the settings screen after a full preference change. */
     fun reloadPrefs() {
         applyShots()
         listenToLockScreen(locked)
@@ -737,6 +737,13 @@ class HaloService : AccessibilityService(), IslandView.Host {
         v.geometry = geometry()
         v.rebuild()
         push()
+    }
+
+    /** Ultra-fast live path for sliders and visual toggles (zero Accessibility IPC or redundant push). */
+    fun reloadVisualPrefs(rebuildContent: Boolean) {
+        val v = island ?: return
+        applyPrefs(v)
+        v.applyVisualTuning(rebuildContent)
     }
 
     /** One line for the test button, so problems are visible without a PC. */
@@ -1380,6 +1387,9 @@ class HaloService : AccessibilityService(), IslandView.Host {
         val p = touchLp ?: return
         if (area == null || area.isEmpty) {
             removeTouch()
+            return
+        }
+        if (touchAttached && p.x == area.left && p.y == area.top && p.width == area.width() && p.height == area.height()) {
             return
         }
         p.x = area.left
