@@ -705,36 +705,35 @@ namespace HaloPC
         public int CpuPercent { get { return _cpuPct; } }
 
         /// <summary>
-        /// High-responsiveness 120Hz top-edge wiggle detector using a sliding 520ms window.
-        /// Detects quick natural left-right cursor flicks anywhere near the top bezel immediately.
+        /// High-responsiveness 120Hz wiggle detector strictly constrained to the exact island footprint.
         /// </summary>
-        public bool CheckTopWiggle(Forms.Screen mon, string sensitivity)
+        public bool CheckTopWiggle(Forms.Screen mon, int centerXPx, int halfWidthPx, int maxBandPx, string sensitivity)
         {
             POINT pt;
             if (!GetCursorPos(out pt)) return false;
             var b = mon.Bounds;
 
-            int topBand = 54;
             int minTravel = 18;
             int reqReversals = 1;
             int windowMs = 460;
 
             if (sensitivity == "Balanced")
             {
-                topBand = 44;
-                minTravel = 28;
+                minTravel = 26;
                 reqReversals = 2;
                 windowMs = 520;
             }
             else if (sensitivity == "Gentle")
             {
-                topBand = 36;
-                minTravel = 42;
+                minTravel = 38;
                 reqReversals = 2;
                 windowMs = 580;
             }
 
-            bool inBand = pt.X >= b.Left && pt.X <= b.Right && pt.Y >= b.Top && pt.Y <= b.Top + topBand;
+            // Strictly constrained to the island's own horizontal & vertical footprint!
+            bool inBand = Math.Abs(pt.X - centerXPx) <= halfWidthPx
+                && pt.Y >= b.Top
+                && pt.Y <= b.Top + maxBandPx;
             long now = Environment.TickCount;
 
             if (!inBand)
@@ -1029,13 +1028,12 @@ namespace HaloPC
             return new Point(0, 0);
         }
 
-        public static bool IsTopCenterHover(Forms.Screen mon, int offsetX, int zoneHalfWidth, int topBandPx)
+        public static bool IsTopCenterHover(Forms.Screen mon, int centerXPx, int zoneHalfWidthPx, int topBandPx)
         {
             POINT pt;
             if (!GetCursorPos(out pt)) return false;
             var b = mon.Bounds;
-            int cx = b.Left + b.Width / 2 + offsetX;
-            return pt.Y >= b.Top && pt.Y <= b.Top + topBandPx && Math.Abs(pt.X - cx) <= zoneHalfWidth;
+            return pt.Y >= b.Top && pt.Y <= b.Top + topBandPx && Math.Abs(pt.X - centerXPx) <= zoneHalfWidthPx;
         }
 
         public static bool IsFullscreenActive(Forms.Screen mon, IntPtr ignoreHwnd)

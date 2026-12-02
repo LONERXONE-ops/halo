@@ -312,9 +312,9 @@ namespace HaloPC
             var tipStack = new StackPanel();
             tipStack.Children.Add(MakeSectionTitle("Quick gestures"));
             tipStack.Children.Add(MakeBullet("Press Alt + H anywhere", "Summon, expand, or tuck Halo away immediately from any full app or desktop."));
-            tipStack.Children.Add(MakeBullet("Wiggle at the top edge", "Give your mouse a quick left right flick near the top of your monitor to bring Halo out instantly."));
-            tipStack.Children.Add(MakeBullet("Drag files to the top", "Pull any file up to the top bezel to spring open the File Shelf and stash it for later."));
-            tipStack.Children.Add(MakeBullet("Scroll wheel control", "Scroll over the compact pill to adjust volume, or scroll over the open card to flip between tabs."));
+            tipStack.Children.Add(MakeBullet("Wiggle over the island spot", "Give your mouse a quick left right flick directly over where the island sits. Other top areas like browser tabs stay untouched."));
+            tipStack.Children.Add(MakeBullet("Drag files to the island", "Pull any file up into the island spot to spring open the File Shelf and stash it for later."));
+            tipStack.Children.Add(MakeBullet("Scroll wheel control", "Scroll over the compact pill to adjust volume, or scroll over the open card to flip between active sections."));
             tips.Child = tipStack;
             _pageHost.Children.Add(tips);
 
@@ -378,16 +378,6 @@ namespace HaloPC
             }
             appCard.Child = appStack;
             _pageHost.Children.Add(appCard);
-
-            var boot = MakeCard();
-            var bootStack = new StackPanel();
-            bootStack.Children.Add(MakeToggleRow("Start with Windows", "Launch Halo quietly in the system tray when you sign in", _cfg.StartWithWindows, delegate(bool v)
-            {
-                _cfg.StartWithWindows = v;
-                SaveAndApply(false);
-            }));
-            boot.Child = bootStack;
-            _pageHost.Children.Add(boot);
         }
 
         // =====================================================================
@@ -395,14 +385,14 @@ namespace HaloPC
         // =====================================================================
         private void BuildBehaviorPage()
         {
-            AddPageHeader("Behavior & Triggers", "Tune how quickly Halo responds to top edge wiggles, hover, and fullscreen apps");
+            AddPageHeader("Behavior & Triggers", "Control how Halo activates inside the island touch area, fullscreen apps, and startup");
 
             var trigCard = MakeCard();
             var trigStack = new StackPanel();
-            trigStack.Children.Add(MakeSectionTitle("How Halo appears"));
+            trigStack.Children.Add(MakeSectionTitle("Activation & island touch zone"));
             trigStack.Children.Add(MakeChoiceRow(
                 new string[] { "Wiggle", "Hover", "Smart", "Always" },
-                new string[] { "Wiggle at top", "Top hover", "Smart auto", "Always on" },
+                new string[] { "Wiggle over island", "Hover island", "Smart auto", "Always on" },
                 _cfg.TriggerMode,
                 delegate(string val)
                 {
@@ -412,62 +402,65 @@ namespace HaloPC
                 }));
             trigStack.Children.Add(MakeLabel(DescribeTrigger(_cfg.TriggerMode), 11.5, false, HaloTheme.TextSecondary, 10));
 
-            trigStack.Children.Add(MakeDivider());
-            trigStack.Children.Add(MakeLabel("Wiggle responsiveness", 12.5, true, HaloTheme.TextPrimary));
-            trigStack.Children.Add(MakeChoiceRow(
-                new string[] { "Snappy", "Balanced", "Gentle" },
-                new string[] { "Snappy", "Balanced", "Gentle" },
-                _cfg.WiggleSensitivity,
-                delegate(string val)
-                {
-                    _cfg.WiggleSensitivity = val;
-                    SaveAndApply(false);
-                    RenderCurrentPage();
-                }));
-            trigStack.Children.Add(MakeLabel("Snappy catches even a quick small flick near the top bezel at 120 Hz.", 11.5, false, HaloTheme.TextSecondary, 8));
+            if (_cfg.TriggerMode != "Always")
+            {
+                trigStack.Children.Add(MakeDivider());
+                trigStack.Children.Add(MakeLabel("Wiggle responsiveness", 12.5, true, HaloTheme.TextPrimary));
+                trigStack.Children.Add(MakeChoiceRow(
+                    new string[] { "Snappy", "Balanced", "Gentle" },
+                    new string[] { "Snappy", "Balanced", "Gentle" },
+                    _cfg.WiggleSensitivity,
+                    delegate(string val)
+                    {
+                        _cfg.WiggleSensitivity = val;
+                        SaveAndApply(false);
+                        RenderCurrentPage();
+                    }));
+                trigStack.Children.Add(MakeLabel("Activation stays tightly matched to the island's exact width and position so browser tabs and window buttons stay untouched.", 11.5, false, HaloTheme.TextSecondary, 8));
+            }
             trigCard.Child = trigStack;
             _pageHost.Children.Add(trigCard);
 
-            var styleCard = MakeCard();
-            var styleStack = new StackPanel();
-            styleStack.Children.Add(MakeSectionTitle("Window behavior"));
-            styleStack.Children.Add(MakeChoiceRow(
-                new string[] { "Floating", "Notch" },
-                new string[] { "Floating pill", "Docked top notch" },
-                _cfg.IslandStyle,
-                delegate(string val)
-                {
-                    _cfg.IslandStyle = val;
-                    SaveAndApply(true);
-                    RenderCurrentPage();
-                }));
-            styleStack.Children.Add(MakeDivider());
-            styleStack.Children.Add(MakeToggleRow("Hide in fullscreen apps", "Tuck Halo away automatically during fullscreen games and movies", _cfg.HideInFullscreen, delegate(bool v)
+            var winCard = MakeCard();
+            var winStack = new StackPanel();
+            winStack.Children.Add(MakeSectionTitle("Window & interaction"));
+            winStack.Children.Add(MakeToggleRow("Hide in fullscreen apps", "Tuck Halo away automatically during fullscreen games and movies", _cfg.HideInFullscreen, delegate(bool v)
             {
                 _cfg.HideInFullscreen = v;
                 SaveAndApply(false);
             }));
-            styleStack.Children.Add(MakeDivider());
-            styleStack.Children.Add(MakeToggleRow("Scroll wheel switches tabs", "Scroll over the expanded card to cycle through Media, Shelf, Hub and Clip", _cfg.ScrollToSwitchTabs, delegate(bool v)
+            winStack.Children.Add(MakeDivider());
+            winStack.Children.Add(MakeToggleRow("Scroll wheel switches tabs", "Scroll over the expanded card to cycle through enabled sections", _cfg.ScrollToSwitchTabs, delegate(bool v)
             {
                 _cfg.ScrollToSwitchTabs = v;
                 SaveAndApply(false);
             }));
-            styleStack.Children.Add(MakeDivider());
-            styleStack.Children.Add(MakeHaloSlider("Auto hide delay", _cfg.AutoHideSeconds, 2, 15, "s", delegate(int v)
+            if (_cfg.TriggerMode != "Always")
             {
-                _cfg.AutoHideSeconds = v;
+                winStack.Children.Add(MakeDivider());
+                winStack.Children.Add(MakeHaloSlider("Auto hide delay", _cfg.AutoHideSeconds, 2, 15, "s", delegate(int v)
+                {
+                    _cfg.AutoHideSeconds = v;
+                    SaveAndApply(false);
+                }));
+            }
+            winCard.Child = winStack;
+            _pageHost.Children.Add(winCard);
+
+            var sysCard = MakeCard();
+            var sysStack = new StackPanel();
+            sysStack.Children.Add(MakeSectionTitle("System & startup"));
+            sysStack.Children.Add(MakeToggleRow("Start with Windows", "Launch Halo quietly in the background when you sign in", _cfg.StartWithWindows, delegate(bool v)
+            {
+                _cfg.StartWithWindows = v;
                 SaveAndApply(false);
             }));
-            styleCard.Child = styleStack;
-            _pageHost.Children.Add(styleCard);
 
             int monCount = SystemTelemetry.MonitorCount();
             if (monCount > 1)
             {
-                var monCard = MakeCard();
-                var monStack = new StackPanel();
-                monStack.Children.Add(MakeSectionTitle("Display monitor"));
+                sysStack.Children.Add(MakeDivider());
+                sysStack.Children.Add(MakeLabel("Display monitor", 12.5, true, HaloTheme.TextPrimary, 2));
                 string[] vals = new string[monCount];
                 string[] labels = new string[monCount];
                 for (int i = 0; i < monCount; i++)
@@ -475,7 +468,7 @@ namespace HaloPC
                     vals[i] = i.ToString();
                     labels[i] = "Display " + (i + 1);
                 }
-                monStack.Children.Add(MakeChoiceRow(vals, labels, _cfg.MonitorIndex.ToString(), delegate(string val)
+                sysStack.Children.Add(MakeChoiceRow(vals, labels, _cfg.MonitorIndex.ToString(), delegate(string val)
                 {
                     int idx;
                     if (int.TryParse(val, out idx))
@@ -485,9 +478,9 @@ namespace HaloPC
                         RenderCurrentPage();
                     }
                 }));
-                monCard.Child = monStack;
-                _pageHost.Children.Add(monCard);
             }
+            sysCard.Child = sysStack;
+            _pageHost.Children.Add(sysCard);
         }
 
         // =====================================================================
@@ -602,64 +595,58 @@ namespace HaloPC
             {
                 _cfg.PicDim = v;
                 SaveAndApply(false);
+                _island.ShowPreviewExpanded();
             }));
-            picCard.Child = picStack;
-            _pageHost.Children.Add(picCard);
-
-            // Liquid Glass & Motion card
-            var motionCard = MakeCard();
-            var motionStack = new StackPanel();
-            motionStack.Children.Add(MakeSectionTitle("Liquid Glass & Motion"));
-            motionStack.Children.Add(MakeToggleRow("Liquid Glass", "Use see through frosted glass tiles, specular rim, and top sheen so your wallpaper shines through", _cfg.LiquidGlass, delegate(bool v)
-            {
-                _cfg.LiquidGlass = v;
-                SaveAndApply(false);
-                RenderCurrentPage();
-            }));
-            if (_cfg.LiquidGlass)
-            {
-                motionStack.Children.Add(MakeHaloSlider("Glass strength", _cfg.GlassStrength, 0, 100, "%", delegate(int v)
-                {
-                    _cfg.GlassStrength = v;
-                    SaveAndApply(false);
-                }));
-            }
-            motionStack.Children.Add(MakeDivider());
-            motionStack.Children.Add(MakeToggleRow("Album art colour wash", "Add a subtle ambient tint from the active song's cover art", _cfg.AlbumArtBackdrop, delegate(bool v)
+            picStack.Children.Add(MakeDivider());
+            picStack.Children.Add(MakeToggleRow("Album art colour wash", "Add a subtle blurred cover wash behind the music player", _cfg.AlbumArtBackdrop, delegate(bool v)
             {
                 _cfg.AlbumArtBackdrop = v;
                 SaveAndApply(false);
             }));
-            motionStack.Children.Add(MakeDivider());
-            motionStack.Children.Add(MakeLabel("Motion speed", 12.5, true, HaloTheme.TextPrimary, 2));
-            motionStack.Children.Add(MakeChoiceRow(
-                new string[] { "0", "1", "2" },
-                new string[] { "Relaxed", "Normal", "Quick" },
-                _cfg.MotionSpeed.ToString(),
-                delegate(string val)
-                {
-                    _cfg.MotionSpeed = int.Parse(val);
-                    SaveAndApply(true);
-                    RenderCurrentPage();
-                }));
-            motionStack.Children.Add(MakeLabel("Motion bounce", 12.5, true, HaloTheme.TextPrimary, 12));
-            motionStack.Children.Add(MakeChoiceRow(
-                new string[] { "0", "1", "2" },
-                new string[] { "Subtle", "Normal", "Bouncy" },
-                _cfg.MotionBounce.ToString(),
-                delegate(string val)
-                {
-                    _cfg.MotionBounce = int.Parse(val);
-                    SaveAndApply(true);
-                    RenderCurrentPage();
-                }));
-            motionCard.Child = motionStack;
-            _pageHost.Children.Add(motionCard);
+            picCard.Child = picStack;
+            _pageHost.Children.Add(picCard);
 
-            // Fine Sizing & Position card (custom Halo sliders!)
+            // Shape & Surface card
+            var surfaceCard = MakeCard();
+            var surfaceStack = new StackPanel();
+            surfaceStack.Children.Add(MakeSectionTitle("Shape & surface"));
+            surfaceStack.Children.Add(MakeLabel("Island style", 12.5, true, HaloTheme.TextPrimary, 2));
+            surfaceStack.Children.Add(MakeChoiceRow(
+                new string[] { "Floating", "Notch" },
+                new string[] { "Floating pill", "Docked top notch" },
+                _cfg.IslandStyle,
+                delegate(string val)
+                {
+                    _cfg.IslandStyle = val;
+                    SaveAndApply(true);
+                    _island.ShowPreviewCompact();
+                    RenderCurrentPage();
+                }));
+            surfaceStack.Children.Add(MakeDivider());
+            surfaceStack.Children.Add(MakeToggleRow("Liquid Glass", "Use see through frosted glass tiles, specular rim, and top sheen so your wallpaper shines through", _cfg.LiquidGlass, delegate(bool v)
+            {
+                _cfg.LiquidGlass = v;
+                SaveAndApply(false);
+                _island.ShowPreviewExpanded();
+                RenderCurrentPage();
+            }));
+            if (_cfg.LiquidGlass)
+            {
+                surfaceStack.Children.Add(MakeHaloSlider("Glass strength", _cfg.GlassStrength, 0, 100, "%", delegate(int v)
+                {
+                    _cfg.GlassStrength = v;
+                    SaveAndApply(false);
+                    _island.ShowPreviewExpanded();
+                }));
+            }
+            surfaceCard.Child = surfaceStack;
+            _pageHost.Children.Add(surfaceCard);
+
+            // Fine Sizing & Position card (adapts island layout & touch footprint live!)
             var sizeCard = MakeCard();
             var sizeStack = new StackPanel();
-            sizeStack.Children.Add(MakeSectionTitle("Fine sizing & position"));
+            sizeStack.Children.Add(MakeSectionTitle("Size & position"));
+            sizeStack.Children.Add(MakeLabel("Inner layout, typography, and touch area adapt automatically as you adjust these sliders.", 11.5, false, HaloTheme.TextSecondary, 0));
 
             sizeStack.Children.Add(MakeHaloSlider("Compact pill width", _cfg.CompactWidth, 104, 190, "px", delegate(int v)
             {
@@ -686,16 +673,48 @@ namespace HaloPC
                 SaveAndApply(false);
                 _island.ShowPreviewCompact();
             }));
-            sizeStack.Children.Add(MakeHaloSlider("Top margin", _cfg.OffsetY, 0, 32, "px", delegate(int v)
+            if (_cfg.IslandStyle != "Notch")
             {
-                _cfg.OffsetY = v;
-                SaveAndApply(false);
-                _island.ShowPreviewCompact();
-            }));
+                sizeStack.Children.Add(MakeHaloSlider("Top margin", _cfg.OffsetY, 0, 32, "px", delegate(int v)
+                {
+                    _cfg.OffsetY = v;
+                    SaveAndApply(false);
+                    _island.ShowPreviewCompact();
+                }));
+            }
+            sizeCard.Child = sizeStack;
+            _pageHost.Children.Add(sizeCard);
 
-            sizeStack.Children.Add(MakeDivider());
+            // Motion Physics & Reset card
+            var motionCard = MakeCard();
+            var motionStack = new StackPanel();
+            motionStack.Children.Add(MakeSectionTitle("Motion physics"));
+            motionStack.Children.Add(MakeLabel("Motion speed", 12.5, true, HaloTheme.TextPrimary, 2));
+            motionStack.Children.Add(MakeChoiceRow(
+                new string[] { "0", "1", "2" },
+                new string[] { "Relaxed", "Normal", "Quick" },
+                _cfg.MotionSpeed.ToString(),
+                delegate(string val)
+                {
+                    _cfg.MotionSpeed = int.Parse(val);
+                    SaveAndApply(true);
+                    RenderCurrentPage();
+                }));
+            motionStack.Children.Add(MakeLabel("Motion bounce", 12.5, true, HaloTheme.TextPrimary, 12));
+            motionStack.Children.Add(MakeChoiceRow(
+                new string[] { "0", "1", "2" },
+                new string[] { "Subtle", "Normal", "Bouncy" },
+                _cfg.MotionBounce.ToString(),
+                delegate(string val)
+                {
+                    _cfg.MotionBounce = int.Parse(val);
+                    SaveAndApply(true);
+                    RenderCurrentPage();
+                }));
+
+            motionStack.Children.Add(MakeDivider());
             var resetRow = new Grid();
-            var resetHint = MakeLabel("Reset wallpaper, motion, size, and position back to Halo defaults", 11.5, false, HaloTheme.TextSecondary);
+            var resetHint = MakeLabel("Reset shape, wallpaper, motion, size, and position back to Halo defaults", 11.5, false, HaloTheme.TextSecondary);
             resetHint.VerticalAlignment = VerticalAlignment.Center;
             resetRow.Children.Add(resetHint);
             var resetBottom = MakePillButton("Return to default settings", false, delegate
@@ -707,10 +726,10 @@ namespace HaloPC
             });
             resetBottom.HorizontalAlignment = HorizontalAlignment.Right;
             resetRow.Children.Add(resetBottom);
-            sizeStack.Children.Add(resetRow);
+            motionStack.Children.Add(resetRow);
 
-            sizeCard.Child = sizeStack;
-            _pageHost.Children.Add(sizeCard);
+            motionCard.Child = motionStack;
+            _pageHost.Children.Add(motionCard);
         }
 
         // =====================================================================
@@ -817,46 +836,53 @@ namespace HaloPC
             camCard.Child = camStack;
             _pageHost.Children.Add(camCard);
 
-            // Core modules card
-            var card = MakeCard();
-            var st = new StackPanel();
-            st.Children.Add(MakeToggleRow("Now Playing & Media Scrubber", "Live Spotify, YouTube, Chrome, Edge and VLC cover art, seekable progress bar, and live beat bars", _cfg.ShowMedia, delegate(bool v)
+            // Category 2: Island Sections (live tab selector adapts immediately!)
+            var sectionsCard = MakeCard();
+            var secStack = new StackPanel();
+            secStack.Children.Add(MakeSectionTitle("Island sections"));
+            secStack.Children.Add(MakeToggleRow("Now Playing & Media Scrubber", "Live Spotify, YouTube, Chrome, Edge and VLC cover art, seekable progress bar, and live beat bars", _cfg.ShowMedia, delegate(bool v)
             {
                 _cfg.ShowMedia = v;
                 SaveAndApply(false);
             }));
-            st.Children.Add(MakeDivider());
-            st.Children.Add(MakeToggleRow("Volume & Mute HUD", "Pop out a compact volume bar whenever system volume or mute changes", _cfg.ShowVolumeHud, delegate(bool v)
-            {
-                _cfg.ShowVolumeHud = v;
-                SaveAndApply(false);
-            }));
-            st.Children.Add(MakeDivider());
-            st.Children.Add(MakeToggleRow("Charging & Battery Moments", "Pop out with a green bolt when plugged in, unplugged, or low on battery", _cfg.ShowBatteryPops, delegate(bool v)
-            {
-                _cfg.ShowBatteryPops = v;
-                SaveAndApply(false);
-            }));
-            st.Children.Add(MakeDivider());
-            st.Children.Add(MakeToggleRow("Drag & Drop File Shelf", "Drag files to the top of your monitor to stash and drag into any app later", _cfg.ShowFileShelf, delegate(bool v)
+            secStack.Children.Add(MakeDivider());
+            secStack.Children.Add(MakeToggleRow("Drag & Drop File Shelf", "Drag files into the island area to stash and drag into any app later", _cfg.ShowFileShelf, delegate(bool v)
             {
                 _cfg.ShowFileShelf = v;
                 SaveAndApply(false);
             }));
-            st.Children.Add(MakeDivider());
-            st.Children.Add(MakeToggleRow("Clipboard History", "Keep recent copied text snippets ready for one click reuse", _cfg.ShowClipboard, delegate(bool v)
+            secStack.Children.Add(MakeDivider());
+            secStack.Children.Add(MakeToggleRow("Clipboard Vault", "Keep recent copied images, files, links, and text ready for one click reuse", _cfg.ShowClipboard, delegate(bool v)
             {
                 _cfg.ShowClipboard = v;
                 SaveAndApply(false);
             }));
-            st.Children.Add(MakeDivider());
-            st.Children.Add(MakeToggleRow("System Telemetry", "Show live CPU, RAM, power, and camera metrics inside the Quick Hub", _cfg.ShowSystemStats, delegate(bool v)
+            secStack.Children.Add(MakeDivider());
+            secStack.Children.Add(MakeToggleRow("System Telemetry in Hub", "Show live CPU, RAM, power, and camera metrics inside the Quick Hub", _cfg.ShowSystemStats, delegate(bool v)
             {
                 _cfg.ShowSystemStats = v;
                 SaveAndApply(false);
             }));
-            card.Child = st;
-            _pageHost.Children.Add(card);
+            sectionsCard.Child = secStack;
+            _pageHost.Children.Add(sectionsCard);
+
+            // Category 3: Live System Moments
+            var momentsCard = MakeCard();
+            var momStack = new StackPanel();
+            momStack.Children.Add(MakeSectionTitle("Live system moments"));
+            momStack.Children.Add(MakeToggleRow("Volume & Mute HUD", "Pop out a compact volume bar whenever system volume or mute changes", _cfg.ShowVolumeHud, delegate(bool v)
+            {
+                _cfg.ShowVolumeHud = v;
+                SaveAndApply(false);
+            }));
+            momStack.Children.Add(MakeDivider());
+            momStack.Children.Add(MakeToggleRow("Charging & Battery Moments", "Pop out with a green bolt when plugged in, unplugged, or low on battery", _cfg.ShowBatteryPops, delegate(bool v)
+            {
+                _cfg.ShowBatteryPops = v;
+                SaveAndApply(false);
+            }));
+            momentsCard.Child = momStack;
+            _pageHost.Children.Add(momentsCard);
         }
 
         // =====================================================================
@@ -1064,9 +1090,9 @@ namespace HaloPC
 
         private string DescribeTrigger(string mode)
         {
-            if (mode == "Wiggle") return "Hidden until you wiggle your cursor left and right near the top of your screen.";
-            if (mode == "Hover") return "Hidden until your cursor touches the top center edge of your monitor.";
-            if (mode == "Smart") return "Hidden when idle, pops out automatically when music plays or you wiggle at the top.";
+            if (mode == "Wiggle") return "Hidden until you wiggle your cursor directly over the island spot at the top of your screen.";
+            if (mode == "Hover") return "Hidden until your cursor rests directly inside the island footprint at the top edge.";
+            if (mode == "Smart") return "Hidden when idle, pops out automatically when music plays or when you touch the island spot.";
             return "Compact sleek pill stays visible at the top of your monitor.";
         }
 

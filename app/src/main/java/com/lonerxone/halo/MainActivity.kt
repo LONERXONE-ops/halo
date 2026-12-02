@@ -478,41 +478,53 @@ class MainActivity : Activity() {
     }
 
     private fun islandPage(col: LinearLayout) {
-        pageHeader(col, "On the island", "Pick what Halo shows")
-        col.addView(sectionTitle("Live activities"))
+        pageHeader(col, "On the island", "Choose what Halo shows, grouped by type")
+
+        col.addView(sectionTitle("Media & calls"))
         col.addView(group(
             switchRow("Music", "Cover art, bars, full player", Prefs.MUSIC),
             navRow("Music player", "Album colours, ambient waves, wave scrubber, the app's buttons") { go(Page.PLAYER) },
             switchRow("Calls", "Caller photo, Accept / Decline, Mute, Speaker and End", Prefs.CALLS),
-            switchRow("Lock screen", "A padlock on the lock screen that springs open when you unlock", Prefs.LOCK_MODE),
-            switchRow("Shake on a wrong try", "The island shakes no when the PIN, pattern or fingerprint is wrong, like an iPhone", Prefs.LOCK_SHAKE),
-            switchRow("Alarms", "An alarm going off (or a timer ending) with big Snooze and Stop buttons", Prefs.ALARMS),
-            switchRow("One time codes", "A code in a message (OTP) shows big on the island, with Copy", Prefs.OTP),
+        ))
+
+        col.addView(sectionTitle("Live activities"))
+        col.addView(group(
             switchRow("Rides and deliveries", "Bolt, Uber, Chowdeck, Glovo and others as live progress: how far, and the app's buttons", Prefs.LIVE),
             switchRow("Timers & stopwatch", "Countdown from the Clock app", Prefs.TIMERS),
             switchRow("Downloads & installs", "Progress ring for files and apps", Prefs.TRANSFERS),
             switchRow("Navigation", "Next turn from Google Maps", Prefs.NAV),
+            switchRow("Alarms", "An alarm going off (or a timer ending) with big Snooze and Stop buttons", Prefs.ALARMS),
             switchRow("Flashlight", "Stays on the island while it's on", Prefs.TORCH),
         ))
+
+        col.addView(sectionTitle("Lock screen"))
+        val lockRows = ArrayList<View>()
+        lockRows += switchRow("Lock screen", "A padlock on the lock screen that springs open when you unlock", Prefs.LOCK_MODE)
+        if (Prefs.get(this).getBoolean(Prefs.LOCK_MODE, true)) {
+            lockRows += switchRow("Shake on a wrong try", "The island shakes no when the PIN, pattern or fingerprint is wrong, like an iPhone", Prefs.LOCK_SHAKE)
+        }
+        col.addView(group(*lockRows.toTypedArray()))
+
+        col.addView(sectionTitle("Messages & alerts"))
+        val msgRows = ArrayList<View>()
+        msgRows += switchRow("Messages", "WhatsApp, SMS and app alerts", Prefs.NOTIFS)
+        msgRows += switchRow("One time codes", "A code in a message (OTP) shows big on the island, with Copy", Prefs.OTP)
+        if (Prefs.get(this).getBoolean(Prefs.NOTIFS, true)) {
+            msgRows += switchRowDefault("Hide message text", "Show \"New message\" instead", Prefs.HIDE_TEXT, false)
+            msgRows += switchRowDefault("See messages in Do Not Disturb", "The island still shows new messages, silently. Sounds, vibration and popups keep following Do Not Disturb", Prefs.DND_PEEK, false)
+        }
+        msgRows += iconRow(R.drawable.ic_apps, Colors.GRAPHITE, "Choose apps", "Which apps can pop up") {
+            startActivity(Intent(this, AppsActivity::class.java))
+        }
+        msgRows += navRow("System moments", "Ring and silent, Bluetooth, WiFi, hotspot, battery, earbuds, Do Not Disturb and more") { go(Page.MOMENTS) }
+        col.addView(group(*msgRows.toTypedArray()))
+
         col.addView(sectionTitle("Screen recording"))
         col.addView(group(
             navRow("Record your screen", "Starts after a 3, 2, 1 countdown on the island. Saved to Movies/Halo") { RecordActivity.launch(this) },
             recQualityRow(),
             recSoundRow(),
             switchRow("Other recorders on the island", "Samsung's (or any) screen recorder shows a red dot and timer too", Prefs.RECORDING),
-        ))
-        col.addView(sectionTitle("Alerts"))
-        col.addView(group(
-            switchRow("Messages", "WhatsApp, SMS and app alerts", Prefs.NOTIFS),
-            switchRowDefault("Hide message text", "Show \"New message\" instead", Prefs.HIDE_TEXT, false),
-            switchRowDefault("See messages in Do Not Disturb", "The island still shows new messages, silently. Sounds, vibration and popups keep following Do Not Disturb", Prefs.DND_PEEK, false),
-            navRow("System moments", "Ring and silent, Bluetooth, WiFi, hotspot, battery, earbuds, Do Not Disturb and more") { go(Page.MOMENTS) },
-        ))
-        gap(col, 16)
-        col.addView(group(
-            iconRow(R.drawable.ic_apps, Colors.GRAPHITE, "Choose apps", "Which apps can pop up") {
-                startActivity(Intent(this, AppsActivity::class.java))
-            },
         ))
 
         col.addView(sectionTitle("Notification center buttons"))
@@ -669,34 +681,32 @@ class MainActivity : Activity() {
     }
 
     private fun lookPage(col: LinearLayout) {
-        pageHeader(col, "Look & feel", "Make it yours")
-        col.addView(sectionTitle("Island"))
+        pageHeader(col, "Look & feel", "Shape, surface, sizing, motion, and behaviour")
+
+        col.addView(sectionTitle("Appearance & surface"))
         col.addView(group(
             switchRow("Camera circle", "Rests on the camera; tap it for notifications", Prefs.IDLE),
+            sliderRow("Glass", Prefs.GLASS, 0, 0, 100, "%"),
         ))
+
+        col.addView(sectionTitle("Size & position"))
+        col.addView(group(
+            sliderRow("Pill height", Prefs.CAP_H, 100, 80, 125, "%"),
+            sliderRow("Pill width", Prefs.CAP_W, 100, 55, 125, "%"),
+            sliderRow("Open card width", Prefs.CARD_W, 100, 80, 100, "%"),
+            sliderRow("Left / right", Prefs.OFFSET_X, 0, -60, 60, "dp"),
+            sliderRow("Up / down", Prefs.OFFSET_Y, 0, -10, 60, "dp"),
+        ))
+        col.addView(footnote("Every adjustment updates the island and its touch area live. Use the minus and plus buttons for exact steps."))
+
         col.addView(sectionTitle("Motion"))
         col.addView(group(
             segRow("Speed", Prefs.MOTION_SPEED, listOf("Relaxed", "Normal", "Quick"), 1),
             segRow("Bounce", Prefs.MOTION_BOUNCE, listOf("Subtle", "Normal", "Bouncy"), 1),
         ))
-        col.addView(footnote("How fast the island moves, and how much it springs and wobbles like liquid. Every change plays on the island right away."))
-        col.addView(sectionTitle("Fine sizing"))
-        col.addView(group(
-            sliderRow("Pill height", Prefs.CAP_H, 100, 80, 125, "%"),
-            sliderRow("Pill width", Prefs.CAP_W, 100, 55, 125, "%"),
-            sliderRow("Open card width", Prefs.CARD_W, 100, 80, 100, "%"),
-        ))
-        col.addView(footnote("Optional. 100% is the standard size. The island shows a preview while you adjust, so you see each step as you make it. Use the minus and plus buttons for one step at a time."))
-        col.addView(sectionTitle("Glass"))
-        col.addView(group(
-            sliderRow("Glass", Prefs.GLASS, 0, 0, 100, "%"),
-        ))
-        col.addView(sectionTitle("Position"))
-        col.addView(group(
-            sliderRow("Left / right", Prefs.OFFSET_X, 0, -60, 60, "dp"),
-            sliderRow("Up / down", Prefs.OFFSET_Y, 0, -10, 60, "dp"),
-        ))
-        col.addView(sectionTitle("Behaviour"))
+        col.addView(footnote("How fast the island moves, and how much it springs like liquid. Every change plays on the island right away."))
+
+        col.addView(sectionTitle("Behaviour & power"))
         col.addView(group(
             switchRow("Hide in fullscreen", "Videos, games and reels", Prefs.HIDE_FULLSCREEN),
             switchRow("Haptics", "Light tick on taps", Prefs.HAPTICS),
@@ -1679,14 +1689,16 @@ class MainActivity : Activity() {
      * motion replays the arrival so you feel the new speed and bounce).
      */
     private fun applyChange(key: String) {
+        if (key == Prefs.LOCK_MODE || key == Prefs.NOTIFS) render()
         HaloService.instance?.reloadPrefs() ?: return
         when (key) {
-            Prefs.CAP_H, Prefs.CAP_W, Prefs.OFFSET_X, Prefs.OFFSET_Y, Prefs.LOW_POWER ->
+            Prefs.CAP_H, Prefs.CAP_W, Prefs.OFFSET_X, Prefs.OFFSET_Y, Prefs.LOW_POWER, Prefs.IDLE ->
                 IslandStore.previewPop(card = false, replay = false)
-            // Glass shows best on a big surface: the sample card, live as you slide.
-            Prefs.GLASS -> IslandStore.previewPop(card = true, replay = false)
+            // Glass and open card width show best on a big surface: the sample card, live as you slide.
+            Prefs.GLASS, Prefs.CARD_W -> IslandStore.previewPop(card = true, replay = false)
             Prefs.MOTION_SPEED, Prefs.MOTION_BOUNCE -> IslandStore.previewPop(card = false, replay = true)
-            Prefs.CARD_W -> IslandStore.previewPop(card = true, replay = false)
+            Prefs.MP_TINT, Prefs.MP_AMBIENT, Prefs.MP_WAVY, Prefs.MP_EXTRAS, Prefs.MP_DEVICE, Prefs.ART_BACKDROP, Prefs.BEAT ->
+                IslandStore.previewPop(card = true, replay = false)
             Prefs.PIC_DIM -> {
                 // The pictures on this page darken as you slide, and the island shows its own.
                 val a = (255 * Prefs.get(this).getInt(Prefs.PIC_DIM, 45) / 100f).toInt()

@@ -376,6 +376,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     fun rebuild() {
         builtKey = null
         refresh()
+        updateTouchArea()
     }
 
     /** Smoothly hands off from the open notification panel directly into the SIPHON island. */
@@ -1249,19 +1250,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val d = t(8)
             touchRect.right = bubbleCenterX(t(0), d, t(10)) + d / 2f
         }
-        // A bigger margin around an alert so a sideways swipe is easy to start.
+        // Keep touch interception tightly matched to the visible island footprint so status bar & app chrome stay untouched.
         val extra = when {
-            mode == Mode.IDLE -> dpf(10f)
-            content is Content.Note -> dpf(14f)
-            // Playing music: room around the pill to swipe for the next or previous song.
-            content is Content.Music && mode == Mode.COMPACT -> dpf(18f)
-            else -> dpf(2f)
+            mode == Mode.IDLE -> dpf(2f)
+            mode == Mode.COMPACT -> dpf(3f)
+            else -> 0f
         }
         host.setTouchArea(
             Rect(
-                (touchRect.left - extra).toInt(),
+                max(0f, touchRect.left - extra).toInt(),
                 max(0f, touchRect.top - extra).toInt(),
-                (touchRect.right + extra).toInt(),
+                min(geometry.screenW.toFloat(), touchRect.right + extra).toInt(),
                 (touchRect.bottom + extra).toInt(),
             ),
         )
@@ -1973,19 +1972,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun spaced(v: TextView, start: Int): TextView = v.apply { setPadding(dp(start), 0, 0, 0) }
 
-    /** Content for a compact pill: one group left of the camera, one right. */
+    /** Content for a compact pill: one group left of the camera, one right, adapting smoothly to user pill sizing. */
     private inner class Sides(val left: View?, val right: View?, val leftSize: Int = -1, val rightW: Int = -1, val rightH: Int = -1) {
         fun build(): View {
             // Not clipped here (the island's own shape clips), so pops and pings can spill a touch.
             val root = FrameLayout(context).apply { clipChildren = false }
+            val padScale = capW.coerceIn(0.55f, 1.15f)
+            val maxInnerH = (compactH() - dpf(6f)).toInt().coerceAtLeast(dp(14))
             if (left != null) {
-                val s = if (leftSize > 0) leftSize else ViewGroup.LayoutParams.WRAP_CONTENT
-                root.addView(left, LayoutParams(s, s, Gravity.START or Gravity.CENTER_VERTICAL).apply { marginStart = dp(8) })
+                val s = if (leftSize > 0) min(leftSize, maxInnerH) else ViewGroup.LayoutParams.WRAP_CONTENT
+                root.addView(left, LayoutParams(s, s, Gravity.START or Gravity.CENTER_VERTICAL).apply {
+                    marginStart = (dp(8) * padScale).toInt().coerceAtLeast(dp(4))
+                })
             }
             if (right != null) {
                 val w = if (rightW > 0) rightW else ViewGroup.LayoutParams.WRAP_CONTENT
-                val h = if (rightH > 0) rightH else ViewGroup.LayoutParams.WRAP_CONTENT
-                root.addView(right, LayoutParams(w, h, Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(12) })
+                val h = if (rightH > 0) min(rightH, maxInnerH) else ViewGroup.LayoutParams.WRAP_CONTENT
+                root.addView(right, LayoutParams(w, h, Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                    marginEnd = (dp(12) * padScale).toInt().coerceAtLeast(dp(6))
+                })
             }
             return root
         }

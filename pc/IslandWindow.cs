@@ -69,6 +69,7 @@ namespace HaloPC
         private readonly StackPanel _selectorCollapsed;
         private readonly ContentControl _selectorCurIcon;
         private readonly TextBlock _selectorCurLabel;
+        private TextBlock _selectorChev;
         private readonly StackPanel _selectorExpanded;
         private readonly Border[] _selectorItems = new Border[4];
         private readonly TextBlock _headerRightBadge;
@@ -79,6 +80,8 @@ namespace HaloPC
 
         // Section 0: Exact Mobile Halo Music Player
         private readonly Grid _mediaTab;
+        private Border _mediaArtBox;
+        private Border _playBtn;
         private readonly Image _mediaArt;
         private readonly Border _mediaArtPlaceholder;
         private readonly TextBlock _mediaTitle;
@@ -629,7 +632,122 @@ namespace HaloPC
 
             RefreshShelfUI();
             RefreshClipUI();
+            AdaptCompactLayout();
+            AdaptExpandedLayout();
+            ApplyFeatureTabs();
             UpdateCoverFadeTarget();
+        }
+
+        private void AdaptCompactLayout()
+        {
+            if (_compactView == null) return;
+            double w = _cfg.CompactWidth;
+            double h = _cfg.CompactHeight;
+
+            // Smoothly scale horizontal padding, circular art, and typography to match user's compact pill size
+            double padL = Math.Max(5.0, Math.Min(12.0, (w - 92.0) * 0.11 + 5.0));
+            double padR = padL + 1.0;
+            _compactView.Margin = new Thickness(padL, 0, padR, 0);
+
+            double artD = Math.Max(14.0, Math.Min(24.0, h - 9.0));
+            _compactArtWrap.Width = artD;
+            _compactArtWrap.Height = artD;
+            _compactArtWrap.CornerRadius = new CornerRadius(artD / 2.0);
+            _compactArtWrap.Clip = new EllipseGeometry(new Point(artD / 2.0, artD / 2.0), artD / 2.0, artD / 2.0);
+
+            double clockSz = Math.Max(10.2, Math.Min(13.2, 10.2 + (h - 24.0) * 0.20 + (w - 104.0) * 0.008));
+            double rightSz = Math.Max(9.8, Math.Min(12.2, clockSz - 0.6));
+            _compactClock.FontSize = clockSz;
+            _compactRightText.FontSize = rightSz;
+
+            double dotD = h <= 26 ? 4.2 : 5.0;
+            _compactDot.Width = dotD;
+            _compactDot.Height = dotD;
+            _compactDot.Margin = new Thickness(0, 0, w <= 116 ? 3.5 : 5.0, 0);
+            // Hide decorative idle green dot only when pill is ultra-narrow so clock & battery never collide
+            bool playing = _cfg.ShowMedia && _media.Current != null && _media.Current.IsPlaying;
+            if (!playing)
+            {
+                _compactDot.Visibility = w < 112 ? Visibility.Collapsed : Visibility.Visible;
+            }
+            _compactWave.Height = Math.Max(10.0, Math.Min(16.0, h - 14.0));
+        }
+
+        private void AdaptExpandedLayout()
+        {
+            if (_expandedView == null) return;
+            double w = _cfg.ExpandedWidth;
+            double t = Math.Max(0.0, Math.Min(1.0, (w - 340.0) / 110.0));
+
+            double padX = Math.Round(13.0 + t * 7.0);
+            _expandedView.Margin = new Thickness(padX, 11, padX, 15);
+
+            if (_mediaArtBox != null)
+            {
+                double artD = Math.Round(48.0 + t * 14.0);
+                _mediaArtBox.Width = artD;
+                _mediaArtBox.Height = artD;
+                _mediaArtBox.CornerRadius = new CornerRadius(artD / 2.0);
+                _mediaArtBox.Clip = new EllipseGeometry(new Point(artD / 2.0, artD / 2.0), artD / 2.0, artD / 2.0);
+            }
+            if (_playBtn != null)
+            {
+                double playD = Math.Round(44.0 + t * 8.0);
+                _playBtn.Width = playD;
+                _playBtn.Height = playD;
+                _playBtn.CornerRadius = new CornerRadius(playD / 2.0);
+            }
+            if (_mediaTitle != null) _mediaTitle.FontSize = 15.0 + t * 2.0;
+            if (_mediaArtist != null) _mediaArtist.FontSize = 12.0 + t * 1.0;
+
+            if (_hubBigClock != null)
+            {
+                double clk = Math.Round(30.0 + t * 6.0);
+                _hubBigClock.FontSize = clk;
+                _hubBigClock.LineHeight = clk + 2.0;
+            }
+            if (_hubSubStats != null)
+            {
+                _hubSubStats.Visibility = _cfg.ShowSystemStats ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+
+        private bool IsTabEnabled(ActiveTab tab)
+        {
+            if (tab == ActiveTab.Media) return _cfg.ShowMedia;
+            if (tab == ActiveTab.Shelf) return _cfg.ShowFileShelf;
+            if (tab == ActiveTab.Clip) return _cfg.ShowClipboard;
+            return true; // Hub is always available
+        }
+
+        private void ApplyFeatureTabs()
+        {
+            int enabledCount = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                bool on = IsTabEnabled((ActiveTab)i);
+                if (on) enabledCount++;
+                if (_selectorItems[i] != null)
+                {
+                    _selectorItems[i].Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+            if (_selectorChev != null)
+            {
+                _selectorChev.Visibility = enabledCount > 1 ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (!IsTabEnabled(_tab))
+            {
+                // Auto-switch cleanly to the first enabled tab when user turns off the active feature
+                for (int i = 0; i < 4; i++)
+                {
+                    if (IsTabEnabled((ActiveTab)i))
+                    {
+                        SelectTab((ActiveTab)i, false);
+                        break;
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -1045,9 +1163,18 @@ namespace HaloPC
             bool fs = _cfg.HideInFullscreen && SystemTelemetry.IsFullscreenActive(mon, _hwnd);
             if (fs && !_pinned && !_cameraGuideActive && !_draggingFileOver) return;
 
+            double dpiX = GetDpiX();
+            double dpiY = GetDpiY();
+            var b = mon.Bounds;
+            int islandCenterXPx = b.Left + b.Width / 2 + (int)Math.Round(EffectiveOffsetX() * dpiX);
+            int islandHalfWPx = (int)Math.Round((_cfg.CompactWidth / 2.0 + 4.0) * dpiX);
+            int topOffsetDip = _cfg.IslandStyle == "Notch" ? 0 : _cfg.OffsetY;
+            int islandBandPx = (int)Math.Round((topOffsetDip + _cfg.CompactHeight + 8.0) * dpiY);
+
             if (_cfg.ShowFileShelf && _mode == IslandMode.Hidden && SystemTelemetry.IsLeftMouseDown())
             {
-                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 180, 34))
+                int shelfHalfW = (int)Math.Round((_cfg.CompactWidth / 2.0 + 16.0) * dpiX);
+                if (SystemTelemetry.IsTopCenterHover(mon, islandCenterXPx, shelfHalfW, islandBandPx))
                 {
                     SelectTab(ActiveTab.Shelf, true);
                     RevealFor(4500);
@@ -1056,7 +1183,7 @@ namespace HaloPC
                 }
             }
 
-            if (_telemetry.CheckTopWiggle(mon, _cfg.WiggleSensitivity))
+            if (_telemetry.CheckTopWiggle(mon, islandCenterXPx, islandHalfWPx, islandBandPx, _cfg.WiggleSensitivity))
             {
                 RevealFor(Math.Max(3800, _cfg.AutoHideSeconds * 1000));
                 if (_mode == IslandMode.Hidden)
@@ -1070,8 +1197,9 @@ namespace HaloPC
 
             if ((_cfg.TriggerMode == "Hover" || _cfg.TriggerMode == "Smart") && _mode == IslandMode.Hidden && !SystemTelemetry.IsLeftMouseDown())
             {
-                int band = _cfg.TriggerMode == "Hover" ? 12 : 7;
-                if (SystemTelemetry.IsTopCenterHover(mon, EffectiveOffsetX(), 132, band))
+                int hoverBandPx = (int)Math.Round((_cfg.TriggerMode == "Hover" ? (topOffsetDip + _cfg.CompactHeight * 0.6) : Math.Max(8.0, topOffsetDip + 6.0)) * dpiY);
+                int exactHalfW = (int)Math.Round((_cfg.CompactWidth / 2.0) * dpiX);
+                if (SystemTelemetry.IsTopCenterHover(mon, islandCenterXPx, exactHalfW, hoverBandPx))
                 {
                     long now = Environment.TickCount;
                     if (_edgeDwellStartMs == 0) _edgeDwellStartMs = now;
@@ -1442,7 +1570,7 @@ namespace HaloPC
         {
             _compactArtWrap.Visibility = Visibility.Collapsed;
             _compactWave.Visibility = Visibility.Collapsed;
-            _compactDot.Visibility = Visibility.Visible;
+            _compactDot.Visibility = _cfg.CompactWidth < 112 ? Visibility.Collapsed : Visibility.Visible;
             _compactClock.Visibility = Visibility.Visible;
             _compactRightText.Visibility = Visibility.Visible;
 
@@ -1722,6 +1850,7 @@ namespace HaloPC
             chev.FontSize = 13;
             chev.Margin = new Thickness(6, -1, 0, 0);
             chev.VerticalAlignment = VerticalAlignment.Center;
+            _selectorChev = chev;
 
             selectorCollapsed.Children.Add(badgeCircle);
             selectorCollapsed.Children.Add(selectorCurLabel);
@@ -1743,6 +1872,7 @@ namespace HaloPC
             selectorShell.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
                 if (IsClickGuarded()) { e.Handled = true; return; }
+                if (_selectorChev != null && _selectorChev.Visibility != Visibility.Visible) { e.Handled = true; return; }
                 if (!_selectorOpen)
                 {
                     SetSelectorExpanded(true);
@@ -1822,6 +1952,7 @@ namespace HaloPC
             artBox.Height = 54;
             artBox.CornerRadius = new CornerRadius(27);
             artBox.Clip = new EllipseGeometry(new Point(27, 27), 27, 27);
+            _mediaArtBox = artBox;
             _glassSurfaces.Add(artBox);
             var artGrid = new Grid();
             mediaArt = new Image();
@@ -1894,6 +2025,7 @@ namespace HaloPC
             playBtn.Background = HaloTheme.Brush(HaloTheme.Ink);
             playBtn.Cursor = Cursors.Hand;
             playBtn.Child = playIconHost;
+            _playBtn = playBtn;
             AttachPressSquish(playBtn);
             playBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
@@ -2448,8 +2580,17 @@ namespace HaloPC
             {
                 // Don't hijack scrolling when hovering inside a populated Clipboard history list
                 if (_tab == ActiveTab.Clip && _clipVault.Items.Count > 3) return;
-                int next = ((int)_tab + (e.Delta < 0 ? 1 : 3)) % 4;
-                SelectTab((ActiveTab)next, true);
+                int step = e.Delta < 0 ? 1 : 3;
+                int cur = (int)_tab;
+                for (int tries = 0; tries < 4; tries++)
+                {
+                    cur = (cur + step) % 4;
+                    if (IsTabEnabled((ActiveTab)cur))
+                    {
+                        if (cur != (int)_tab) SelectTab((ActiveTab)cur, true);
+                        break;
+                    }
+                }
                 e.Handled = true;
             }
         }
