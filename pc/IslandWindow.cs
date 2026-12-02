@@ -851,10 +851,10 @@ namespace HaloPC
         private void SnapHidden()
         {
             _mode = IslandMode.Hidden;
-            _spW.Snap(Math.Max(104, _cfg.CompactWidth * 0.7));
-            _spH.Snap(4.0);
-            _spR.Snap(2.0);
-            _spY.Snap(_cfg.IslandStyle == "Notch" ? -26.0 : -34.0);
+            _spW.Snap(22.0);
+            _spH.Snap(6.0);
+            _spR.Snap(3.0);
+            _spY.Snap(_cfg.IslandStyle == "Notch" ? -6.0 : -18.0);
             _spAlpha.Snap(0.0);
             _spCoverMix.Snap(0.0);
             ApplyShellFrame();
@@ -872,7 +872,7 @@ namespace HaloPC
         }
 
         /// <summary>
-        /// Exact mobile Halo fade-out (85ms) + deferred reveal at 35% shape progress (zero snap/pop!).
+        /// Lively liquid swap: outgoing content scales & glides upward into the bezel while incoming content blooms with spring overshoot.
         /// </summary>
         private void SwapActiveView(UIElement nextView)
         {
@@ -887,15 +887,27 @@ namespace HaloPC
             if (prev != null)
             {
                 var captured = prev;
-                var fadeOut = new DoubleAnimation(0.0, TimeSpan.FromMilliseconds(32))
-                {
-                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-                };
+                bool hiding = nextView == null;
+                var durOut = TimeSpan.FromMilliseconds(hiding ? 85 : 48);
+                var easeOut = new CubicEase { EasingMode = EasingMode.EaseIn };
+
+                var tgOut = new TransformGroup();
+                var scOut = new ScaleTransform(1.0, 1.0);
+                var trOut = new TranslateTransform(0.0, 0.0);
+                tgOut.Children.Add(scOut);
+                tgOut.Children.Add(trOut);
+                captured.RenderTransformOrigin = new Point(0.5, 0.0);
+                captured.RenderTransform = tgOut;
+
+                var fadeOut = new DoubleAnimation(0.0, durOut) { EasingFunction = easeOut };
                 fadeOut.Completed += delegate
                 {
                     if (_activeVisibleView != captured) captured.Visibility = Visibility.Collapsed;
                 };
                 captured.BeginAnimation(OpacityProperty, fadeOut);
+                trOut.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, hiding ? -9.0 : -4.0, durOut) { EasingFunction = easeOut });
+                scOut.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, hiding ? 0.84 : 0.94, durOut) { EasingFunction = easeOut });
+                scOut.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, hiding ? 0.84 : 0.94, durOut) { EasingFunction = easeOut });
             }
 
             _activeVisibleView = nextView;
@@ -905,7 +917,7 @@ namespace HaloPC
                 return;
             }
 
-            // Prepare incoming view hidden until the shell morph crosses 18% progress
+            // Prepare incoming view hidden until the shell bloom crosses 20% progress
             nextView.BeginAnimation(OpacityProperty, null);
             nextView.Opacity = 0.0;
             nextView.Visibility = Visibility.Visible;
@@ -916,21 +928,88 @@ namespace HaloPC
         {
             if (el == null) return;
             el.Visibility = Visibility.Visible;
+            bool isExp = _mode == IslandMode.Expanded;
             var tg = new TransformGroup();
-            var sc = new ScaleTransform(0.98, 0.98);
-            var tr = new TranslateTransform(0, _mode == IslandMode.Expanded ? -3.0 : -1.5);
+            var sc = new ScaleTransform(isExp ? 0.94 : 0.86, isExp ? 0.94 : 0.86);
+            var tr = new TranslateTransform(0, isExp ? -6.0 : -5.0);
             tg.Children.Add(sc);
             tg.Children.Add(tr);
             el.RenderTransformOrigin = new Point(0.5, 0.0);
             el.RenderTransform = tg;
 
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            var dur = TimeSpan.FromMilliseconds(_mode == IslandMode.Expanded ? 88 : 68);
+            var fadeEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var popEase = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = isExp ? 0.28 : 0.42 };
+            var durFade = TimeSpan.FromMilliseconds(isExp ? 135 : 115);
+            var durPop = TimeSpan.FromMilliseconds(isExp ? 210 : 185);
 
-            el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, dur) { EasingFunction = ease });
-            tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(tr.Y, 0.0, dur) { EasingFunction = ease });
-            sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.98, 1.0, dur) { EasingFunction = ease });
-            sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.98, 1.0, dur) { EasingFunction = ease });
+            el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, durFade) { EasingFunction = fadeEase });
+            tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(tr.Y, 0.0, durPop) { EasingFunction = popEase });
+            sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(sc.ScaleX, 1.0, durPop) { EasingFunction = popEase });
+            sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(sc.ScaleY, 1.0, durPop) { EasingFunction = popEase });
+
+            if (isExp && el == _expandedView)
+            {
+                CascadeExpandedSection();
+            }
+        }
+
+        /// <summary>
+        /// Mobile-Halo-style staggered spring cascade for the active expanded section's rows & controls!
+        /// </summary>
+        private void CascadeExpandedSection()
+        {
+            try
+            {
+                Panel target = _tab == ActiveTab.Media ? (Panel)_mediaTab
+                    : (_tab == ActiveTab.Shelf ? (Panel)_shelfTab
+                    : (_tab == ActiveTab.Hub ? (Panel)_hubTab : (Panel)_clipTab));
+                if (target == null) return;
+
+                int idx = 0;
+                for (int i = 0; i < target.Children.Count; i++)
+                {
+                    var child = target.Children[i] as FrameworkElement;
+                    if (child == null || child.Visibility != Visibility.Visible) continue;
+
+                    // For the Hub's 5 round control circles row, ripple each circle individually!
+                    var circleRow = child as UniformGridLikeRow;
+                    if (circleRow != null)
+                    {
+                        for (int c = 0; c < circleRow.Children.Count; c++)
+                        {
+                            var tile = circleRow.Children[c] as FrameworkElement;
+                            if (tile == null) continue;
+                            AnimateCascadeItem(tile, 35 + c * 24, 12.0, 0.88);
+                        }
+                        continue;
+                    }
+
+                    AnimateCascadeItem(child, 15 + idx * 32, 10.0, 0.95);
+                    idx++;
+                }
+            }
+            catch { }
+        }
+
+        private static void AnimateCascadeItem(FrameworkElement el, int delayMs, double offsetY, double startScale)
+        {
+            var tg = new TransformGroup();
+            var sc = new ScaleTransform(startScale, startScale);
+            var tr = new TranslateTransform(0.0, offsetY);
+            tg.Children.Add(sc);
+            tg.Children.Add(tr);
+            el.RenderTransformOrigin = new Point(0.5, 0.5);
+            el.RenderTransform = tg;
+            el.Opacity = 0.0;
+
+            var delay = TimeSpan.FromMilliseconds(delayMs);
+            var fadeEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var springEase = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.34 };
+
+            el.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(140)) { BeginTime = delay, EasingFunction = fadeEase });
+            tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(offsetY, 0.0, TimeSpan.FromMilliseconds(220)) { BeginTime = delay, EasingFunction = springEase });
+            sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(startScale, 1.0, TimeSpan.FromMilliseconds(220)) { BeginTime = delay, EasingFunction = springEase });
+            sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(startScale, 1.0, TimeSpan.FromMilliseconds(220)) { BeginTime = delay, EasingFunction = springEase });
         }
 
         private static void AttachPressSquish(FrameworkElement el)
@@ -1006,16 +1085,35 @@ namespace HaloPC
 
             if (prev == IslandMode.Hidden && next != IslandMode.Hidden)
             {
-                _spY.Kick(_cfg.IslandStyle == "Notch" ? 55 : 105);
-                _spH.Kick(80);
+                // Lively liquid droplet bloom out of the top bezel!
+                _spW.Kick(260.0);
+                _spH.Kick(155.0);
+                _spY.Kick(_cfg.IslandStyle == "Notch" ? 65.0 : 190.0);
+            }
+            else if (next == IslandMode.Hidden && prev != IslandMode.Hidden)
+            {
+                // Anticipation micro-bulge before elastic suction up into the bezel!
+                _spW.Kick(185.0);
+                _spH.Kick(-115.0);
+                _spY.Kick(55.0);
             }
             else if (next == IslandMode.Expanded && prev == IslandMode.Compact)
             {
-                _spW.Kick(110);
+                // Width leads height with energetic liquid pop
+                _spW.Kick(220.0);
+                _spH.Kick(115.0);
             }
             else if (next == IslandMode.Compact && prev == IslandMode.Expanded)
             {
-                _spH.Kick(-65);
+                // Crisp vertical fold back into compact pill
+                _spH.Kick(-180.0);
+                _spW.Kick(95.0);
+            }
+            else
+            {
+                // Same-tier swap (e.g. Compact <-> HudPop): subtle jelly squish!
+                _spW.Kick(135.0);
+                _spH.Kick(-70.0);
             }
         }
 
@@ -1051,41 +1149,42 @@ namespace HaloPC
 
             if (_mode == IslandMode.Hidden)
             {
-                _spW.To(Math.Max(92.0, _cfg.CompactWidth * 0.76), k, Math.Max(z, 0.84));
-                _spH.To(notch ? 0.0 : 5.0, k * 1.15, Math.Max(z, 0.86));
-                _spR.To(notch ? 6.0 : 2.5, k, 0.88);
-                _spY.To(notch ? -2.0 : -36.0, k * 1.12, Math.Max(z, 0.86));
-                _spAlpha.To(0.0, k * 1.9, 0.96);
+                // Elastic liquid suction into a tiny 22x6 bead tucked inside the top bezel!
+                _spW.To(22.0, k * 1.12, Math.Max(z, 0.78));
+                _spH.To(notch ? 0.0 : 6.0, k * 1.24, Math.Max(z, 0.80));
+                _spR.To(notch ? 4.0 : 3.0, k * 1.15, 0.84);
+                _spY.To(notch ? -6.0 : -20.0, k * 1.18, Math.Max(z, 0.76));
+                _spAlpha.To(0.0, k * 1.25, 0.94);
             }
             else if (_mode == IslandMode.Compact)
             {
                 // ONE predominant sleek compact island size across music playing & idle!
                 double w = _cfg.CompactWidth;
                 double h = _cfg.CompactHeight;
-                _spW.To(w, growing ? k * 1.14 : k, z);
-                _spH.To(h, growing ? k : k * 1.14, growing ? z : Math.Max(z, 0.78));
+                _spW.To(w, growing ? k * 1.18 : k * 0.96, z);
+                _spH.To(h, growing ? k * 0.98 : k * 1.22, growing ? z : Math.Max(z, 0.72));
                 _spR.To(notch ? 14.0 : h / 2.0, k, z);
-                _spY.To(topY, k, growing ? z : Math.Max(z, 0.78));
-                _spAlpha.To(1.0, k * 1.9, 0.94);
+                _spY.To(topY, k * 1.06, growing ? Math.Max(0.46, z - 0.04) : Math.Max(z, 0.74));
+                _spAlpha.To(1.0, k * 2.5, 0.92);
             }
             else if (_mode == IslandMode.HudPop)
             {
                 double h = Math.Max(28.0, _cfg.CompactHeight + 2.0);
-                _spW.To(Math.Max(176.0, _cfg.CompactWidth + 46.0), k * 1.14, z);
+                _spW.To(Math.Max(176.0, _cfg.CompactWidth + 46.0), k * 1.22, z);
                 _spH.To(h, k, z);
                 _spR.To(notch ? 15.0 : h / 2.0, k, z);
-                _spY.To(topY, k, z);
-                _spAlpha.To(1.0, k * 2.0, 0.94);
+                _spY.To(topY, k * 1.08, z);
+                _spAlpha.To(1.0, k * 2.5, 0.92);
             }
             else
             {
                 double w = _cfg.ExpandedWidth;
                 double h = TargetExpandedHeight();
-                _spW.To(w, k * 1.12, z);
-                _spH.To(h, k * 0.96, z);
+                _spW.To(w, k * 1.18, z);
+                _spH.To(h, k * 0.92, z);
                 _spR.To(26.0, k, z);
                 _spY.To(topY, k, z);
-                _spAlpha.To(1.0, k * 1.9, 0.94);
+                _spAlpha.To(1.0, k * 2.4, 0.92);
             }
         }
 
@@ -1116,7 +1215,7 @@ namespace HaloPC
                 if (_spAlpha.Step(dt)) moving = true;
                 bool coverMoving = _spCoverMix.Step(dt);
 
-                if (_pendingRevealView != null && (ShapeProgress() >= 0.18 || !moving))
+                if (_pendingRevealView != null && (ShapeProgress() >= 0.20 || !moving))
                 {
                     UIElement v = _pendingRevealView;
                     _pendingRevealView = null;
@@ -1134,8 +1233,8 @@ namespace HaloPC
                         _liquidScale.ScaleX = 1.0;
                         _liquidScale.ScaleY = 1.0;
                     }
-                    // Tightly resize window down after shrinking from Expanded -> Compact, or hide completely when tucked away!
-                    if (_mode == IslandMode.Hidden && _spAlpha.Value <= 0.015)
+                    // Hide window cleanly once liquid suction finishes, or tighten bounds when settled in compact
+                    if (_mode == IslandMode.Hidden && _spAlpha.Value <= 0.02 && Math.Abs(_spW.Value - _spW.Target) < 8.0)
                     {
                         if (Visibility == Visibility.Visible) Visibility = Visibility.Hidden;
                     }
@@ -1226,16 +1325,20 @@ namespace HaloPC
 
         private void ApplyShellFrame()
         {
-            double w = Math.Max(40.0, SafeVal(_spW.Value, _cfg.CompactWidth));
+            double w = Math.Max(18.0, SafeVal(_spW.Value, _cfg.CompactWidth));
             double h = Math.Max(2.0, SafeVal(_spH.Value, _cfg.CompactHeight));
-            double r = Math.Max(2.0, Math.Min(SafeVal(_spR.Value, h / 2.0), h / 2.0));
+            double r = Math.Max(1.5, Math.Min(SafeVal(_spR.Value, h / 2.0), h / 2.0));
             double a = Math.Max(0.0, Math.Min(1.0, SafeVal(_spAlpha.Value, 1.0)));
             double y = SafeVal(_spY.Value, _cfg.OffsetY);
             bool notch = _cfg.IslandStyle == "Notch";
 
-            double cap = _mode == IslandMode.Expanded ? 0.012 : 0.022;
-            double sx = 1.0 + Math.Max(-cap, Math.Min(cap, (SafeVal(_spW.Velocity, 0.0) / 5800.0) - (SafeVal(_spH.Velocity, 0.0) / 8200.0)));
-            double sy = 1.0 + Math.Max(-cap, Math.Min(cap, (SafeVal(_spH.Velocity, 0.0) / 5800.0) - (SafeVal(_spW.Velocity, 0.0) / 8200.0)));
+            // Organic velocity-coupled liquid squash & stretch (lively droplet feel on appear/disappear!)
+            double cap = _mode == IslandMode.Expanded ? 0.030 : 0.068;
+            double vw = SafeVal(_spW.Velocity, 0.0);
+            double vh = SafeVal(_spH.Velocity, 0.0);
+            double vy = SafeVal(_spY.Velocity, 0.0);
+            double sx = 1.0 + Math.Max(-cap, Math.Min(cap, (vw / 3400.0) - (vh / 4800.0) - (Math.Abs(vy) / 8500.0)));
+            double sy = 1.0 + Math.Max(-cap, Math.Min(cap, (vh / 3400.0) - (vw / 4800.0) + (Math.Abs(vy) / 7000.0)));
             _liquidScale.ScaleX = sx;
             _liquidScale.ScaleY = sy;
 
@@ -2619,7 +2722,10 @@ namespace HaloPC
 
             if (animate && changed && _mode == IslandMode.Expanded)
             {
+                _spW.Kick(115.0);
+                _spH.Kick(-55.0);
                 RevealIncomingView(target);
+                CascadeExpandedSection();
             }
             else
             {

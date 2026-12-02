@@ -18,10 +18,14 @@ namespace HaloPC
         private readonly Action _quitApp;
 
         private readonly Border[] _navBtns = new Border[6];
+        private readonly Border _windowOuter;
+        private readonly ScaleTransform _winScale;
+        private readonly TranslateTransform _winSlide;
         private readonly ScrollViewer _contentScroll;
         private readonly StackPanel _pageHost;
         private int _currentPage = 0;
         private bool _cameraCalibrating = false;
+        private bool _hidingAnim = false;
 
         private UpdateRelease _latestRelease;
         private string _updateStatus = "Ready to check GitHub Releases";
@@ -61,6 +65,14 @@ namespace HaloPC
             outer.BorderBrush = HaloTheme.Brush(HaloTheme.IslandEdge);
             outer.BorderThickness = new Thickness(1);
             outer.ClipToBounds = true;
+            _winScale = new ScaleTransform(1.0, 1.0);
+            _winSlide = new TranslateTransform(0.0, 0.0);
+            var winTg = new TransformGroup();
+            winTg.Children.Add(_winScale);
+            winTg.Children.Add(_winSlide);
+            outer.RenderTransformOrigin = new Point(0.5, 0.5);
+            outer.RenderTransform = winTg;
+            _windowOuter = outer;
 
             var rootGrid = new Grid();
             rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(210) });
@@ -154,7 +166,7 @@ namespace HaloPC
             winBtns.Children.Add(MakeTitleBtn("Hide to Tray", delegate
             {
                 StopCameraCalibration();
-                Hide();
+                HideAnimated();
             }));
             titleBar.Children.Add(winBtns);
             Grid.SetRow(titleBar, 0);
@@ -181,7 +193,7 @@ namespace HaloPC
             {
                 e.Cancel = true;
                 StopCameraCalibration();
-                Hide();
+                HideAnimated();
             };
 
             SelectPage(0);
@@ -189,13 +201,57 @@ namespace HaloPC
 
         public void OpenToPage(int idx)
         {
+            _hidingAnim = false;
             SelectPage(idx);
+            bool wasHidden = !IsVisible;
             Show();
             WindowState = WindowState.Normal;
             Topmost = true;
             Topmost = false;
             Activate();
             Focus();
+            if (wasHidden)
+            {
+                PlayWindowOpenAnim();
+            }
+        }
+
+        private void PlayWindowOpenAnim()
+        {
+            var fadeEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var popEase = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.22 };
+            var dur = TimeSpan.FromMilliseconds(220);
+
+            _windowOuter.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(150)) { EasingFunction = fadeEase });
+            _winScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.94, 1.0, dur) { EasingFunction = popEase });
+            _winScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.94, 1.0, dur) { EasingFunction = popEase });
+            _winSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(14.0, 0.0, dur) { EasingFunction = fadeEase });
+        }
+
+        private void HideAnimated()
+        {
+            if (_hidingAnim || !IsVisible) { Hide(); return; }
+            _hidingAnim = true;
+            var ease = new CubicEase { EasingMode = EasingMode.EaseIn };
+            var dur = TimeSpan.FromMilliseconds(135);
+            var fade = new DoubleAnimation(1.0, 0.0, dur) { EasingFunction = ease };
+            fade.Completed += delegate
+            {
+                _hidingAnim = false;
+                Hide();
+                _windowOuter.BeginAnimation(OpacityProperty, null);
+                _windowOuter.Opacity = 1.0;
+                _winScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                _winScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                _winScale.ScaleX = 1.0;
+                _winScale.ScaleY = 1.0;
+                _winSlide.BeginAnimation(TranslateTransform.YProperty, null);
+                _winSlide.Y = 0.0;
+            };
+            _windowOuter.BeginAnimation(OpacityProperty, fade);
+            _winScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.0, 0.95, dur) { EasingFunction = ease });
+            _winScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.0, 0.95, dur) { EasingFunction = ease });
+            _winSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0.0, 10.0, dur) { EasingFunction = ease });
         }
 
         private void StopCameraCalibration()
@@ -235,12 +291,14 @@ namespace HaloPC
                 SelectPage(idx);
                 e.Handled = true;
             };
+            AttachTactileHoverPress(b, 1.02, 0.95);
             return b;
         }
 
         private void SelectPage(int idx)
         {
             if (idx != 3) StopCameraCalibration();
+            bool switched = _currentPage != idx || _pageHost.Children.Count == 0;
             _currentPage = idx;
             for (int i = 0; i < _navBtns.Length; i++)
             {
@@ -256,11 +314,13 @@ namespace HaloPC
                     if (tb != null) tb.Foreground = HaloTheme.Brush(active ? HaloTheme.Black : HaloTheme.TextPrimary);
                 }
             }
-            RenderCurrentPage();
+            RenderCurrentPage(switched);
             _contentScroll.ScrollToTop();
         }
 
-        private void RenderCurrentPage()
+        private void RenderCurrentPage() { RenderCurrentPage(false); }
+
+        private void RenderCurrentPage(bool cascadeCards)
         {
             _pageHost.Children.Clear();
             if (_currentPage == 0) BuildHomePage();
@@ -270,12 +330,77 @@ namespace HaloPC
             else if (_currentPage == 4) BuildUpdatesPage();
             else BuildAboutPage();
 
-            // Snappy fade-in on page switch
-            var fade = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(95))
+            if (cascadeCards)
             {
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                var fadeEase = new CubicEase { EasingMode = EasingMode.EaseOut };
+                var slideEase = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.22 };
+                for (int i = 0; i < _pageHost.Children.Count; i++)
+                {
+                    var child = _pageHost.Children[i] as FrameworkElement;
+                    if (child == null) continue;
+                    var tg = new TransformGroup();
+                    var sc = new ScaleTransform(0.985, 0.985);
+                    var tr = new TranslateTransform(0.0, 13.0);
+                    tg.Children.Add(sc);
+                    tg.Children.Add(tr);
+                    child.RenderTransformOrigin = new Point(0.5, 0.0);
+                    child.RenderTransform = tg;
+                    child.Opacity = 0.0;
+
+                    var delay = TimeSpan.FromMilliseconds(i * 26);
+                    var dur = TimeSpan.FromMilliseconds(220);
+                    child.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(160)) { BeginTime = delay, EasingFunction = fadeEase });
+                    tr.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(13.0, 0.0, dur) { BeginTime = delay, EasingFunction = slideEase });
+                    sc.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(0.985, 1.0, dur) { BeginTime = delay, EasingFunction = fadeEase });
+                    sc.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0.985, 1.0, dur) { BeginTime = delay, EasingFunction = fadeEase });
+                }
+            }
+        }
+
+        private static void AttachTactileHoverPress(FrameworkElement el, double hoverScale, double pressScale)
+        {
+            var sc = new ScaleTransform(1.0, 1.0);
+            el.RenderTransformOrigin = new Point(0.5, 0.5);
+            el.RenderTransform = sc;
+            bool inside = false;
+            el.MouseEnter += delegate
+            {
+                inside = true;
+                var up = new DoubleAnimation(hoverScale, TimeSpan.FromMilliseconds(120))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                };
+                sc.BeginAnimation(ScaleTransform.ScaleXProperty, up);
+                sc.BeginAnimation(ScaleTransform.ScaleYProperty, up);
             };
-            _pageHost.BeginAnimation(OpacityProperty, fade);
+            el.MouseLeave += delegate
+            {
+                inside = false;
+                var back = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(150))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                };
+                sc.BeginAnimation(ScaleTransform.ScaleXProperty, back);
+                sc.BeginAnimation(ScaleTransform.ScaleYProperty, back);
+            };
+            el.PreviewMouseLeftButtonDown += delegate
+            {
+                var down = new DoubleAnimation(pressScale, TimeSpan.FromMilliseconds(55))
+                {
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                };
+                sc.BeginAnimation(ScaleTransform.ScaleXProperty, down);
+                sc.BeginAnimation(ScaleTransform.ScaleYProperty, down);
+            };
+            el.PreviewMouseLeftButtonUp += delegate
+            {
+                var release = new DoubleAnimation(inside ? hoverScale : 1.0, TimeSpan.FromMilliseconds(190))
+                {
+                    EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.42 }
+                };
+                sc.BeginAnimation(ScaleTransform.ScaleXProperty, release);
+                sc.BeginAnimation(ScaleTransform.ScaleYProperty, release);
+            };
         }
 
         // =====================================================================
@@ -1200,6 +1325,7 @@ namespace HaloPC
                 if (onClick != null) onClick();
                 e.Handled = true;
             };
+            AttachTactileHoverPress(b, 1.028, 0.94);
             return b;
         }
 
@@ -1223,6 +1349,7 @@ namespace HaloPC
                 if (onClick != null) onClick();
                 e.Handled = true;
             };
+            AttachTactileHoverPress(b, 1.03, 0.94);
             return b;
         }
 
@@ -1256,8 +1383,13 @@ namespace HaloPC
             knob.CornerRadius = new CornerRadius(9);
             knob.HorizontalAlignment = HorizontalAlignment.Left;
             knob.VerticalAlignment = VerticalAlignment.Center;
+            knob.RenderTransformOrigin = new Point(0.5, 0.5);
+            var knobSc = new ScaleTransform(1.0, 1.0);
             var tr = new TranslateTransform(state ? 23.0 : 3.0, 0.0);
-            knob.RenderTransform = tr;
+            var knobTg = new TransformGroup();
+            knobTg.Children.Add(knobSc);
+            knobTg.Children.Add(tr);
+            knob.RenderTransform = knobTg;
             track.Child = knob;
 
             Action<bool> paint = delegate(bool animate)
@@ -1267,11 +1399,16 @@ namespace HaloPC
                 double toX = state ? 23.0 : 3.0;
                 if (animate)
                 {
-                    var anim = new DoubleAnimation(toX, TimeSpan.FromMilliseconds(180))
+                    var anim = new DoubleAnimation(toX, TimeSpan.FromMilliseconds(210))
                     {
-                        EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.35 }
+                        EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.42 }
                     };
                     tr.BeginAnimation(TranslateTransform.XProperty, anim);
+                    var stretch = new DoubleAnimation(1.24, 1.0, TimeSpan.FromMilliseconds(210))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                    };
+                    knobSc.BeginAnimation(ScaleTransform.ScaleXProperty, stretch);
                 }
                 else
                 {
@@ -1324,6 +1461,7 @@ namespace HaloPC
                     if (onPick != null) onPick(val);
                     e.Handled = true;
                 };
+                AttachTactileHoverPress(b, 1.022, 0.94);
                 Grid.SetColumn(b, i * 2);
                 g.Children.Add(b);
             }
@@ -1378,8 +1516,13 @@ namespace HaloPC
             thumb.BorderThickness = new Thickness(2);
             thumb.HorizontalAlignment = HorizontalAlignment.Left;
             thumb.VerticalAlignment = VerticalAlignment.Center;
+            thumb.RenderTransformOrigin = new Point(0.5, 0.5);
+            var thumbSc = new ScaleTransform(1.0, 1.0);
             var thumbTr = new TranslateTransform(0, 0);
-            thumb.RenderTransform = thumbTr;
+            var thumbTg = new TransformGroup();
+            thumbTg.Children.Add(thumbSc);
+            thumbTg.Children.Add(thumbTr);
+            thumb.RenderTransform = thumbTg;
             host.Children.Add(thumb);
 
             Action layoutSlider = delegate
@@ -1414,6 +1557,12 @@ namespace HaloPC
             {
                 dragging = true;
                 host.CaptureMouse();
+                var grow = new DoubleAnimation(1.26, TimeSpan.FromMilliseconds(140))
+                {
+                    EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.45 }
+                };
+                thumbSc.BeginAnimation(ScaleTransform.ScaleXProperty, grow);
+                thumbSc.BeginAnimation(ScaleTransform.ScaleYProperty, grow);
                 applyPoint(e.GetPosition(host));
                 e.Handled = true;
             };
@@ -1427,6 +1576,12 @@ namespace HaloPC
                 {
                     dragging = false;
                     host.ReleaseMouseCapture();
+                    var settle = new DoubleAnimation(1.0, TimeSpan.FromMilliseconds(180))
+                    {
+                        EasingFunction = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.35 }
+                    };
+                    thumbSc.BeginAnimation(ScaleTransform.ScaleXProperty, settle);
+                    thumbSc.BeginAnimation(ScaleTransform.ScaleYProperty, settle);
                     e.Handled = true;
                 }
             };

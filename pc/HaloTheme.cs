@@ -108,7 +108,7 @@ namespace HaloPC
     /// </summary>
     public static class HaloTheme
     {
-        public const string AppVersion = "1.6.5";
+        public const string AppVersion = "1.6.6";
         public const string RepoApiLatest = "https://api.github.com/repos/LONERXONE-ops/halo/releases/latest";
         public const string RepoUrl = "https://github.com/LONERXONE-ops/halo";
         public const string SiphonUrl = "https://github.com/LONERXONE-ops/siphon";
@@ -139,16 +139,16 @@ namespace HaloPC
             return b;
         }
 
-        // Ultra-fast liquid spring tokens for instant, razor-sharp desktop morphing
-        public const double Stiff = 1520.0;
-        public const double StiffMoment = 1720.0;
-        public const double DampGrow = 0.62;
-        public const double DampShrink = 0.78;
+        // Lively liquid spring tokens: fast yet organic overshoot and crisp settle
+        public const double Stiff = 1260.0;
+        public const double StiffMoment = 1480.0;
+        public const double DampGrow = 0.54;
+        public const double DampShrink = 0.72;
 
         public static double SpeedMultiplier(int choice)
         {
-            if (choice == 0) return 0.72;
-            if (choice == 2) return 1.50;
+            if (choice == 0) return 0.70;
+            if (choice == 2) return 1.48;
             return 1.0;
         }
 
