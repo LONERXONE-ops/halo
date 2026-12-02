@@ -5,17 +5,16 @@
 <h1 align="center">Halo</h1>
 
 <p align="center">
-  A dynamic island for Android and Windows PC. A black shape around your camera (or the top of your desktop)
+  A dynamic island for Android. A black shape around your camera
   that springs open into notifications, music, calls, codes, rides, timers, in-island downloads and more,
   then tucks itself cleanly back out of the way.<br>
-  Works on Android 11 and newer (feels most at home on Samsung One UI) and Windows 10/11.
+  Works on Android 11 and newer (feels most at home on Samsung One UI).
 </p>
 
 ---
 
 ## Download
 
-### Android
 **[⬇ Get the latest Halo APK](https://github.com/LONERXONE-ops/halo/releases/latest)**
 
 1. Download `Halo-x.y.z.apk` from **Assets** on the [Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest) page and open it. Allow your browser to install unknown apps if asked.
@@ -25,15 +24,6 @@
 > **A switch is greyed out?** Android blocks sideloaded apps from accessibility and notification access until you allow it: **Settings → Apps → Halo → ⋮ → Allow restricted settings**, then try again.
 >
 > **After some updates** (new abilities like the screenshot switch), turn Halo off and on once in **Settings → Accessibility** so Android grants them.
-
-### Windows PC (Halo PC)
-**[⬇ Download HaloPC.exe from Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest)** &nbsp;|&nbsp; **[⬇ Direct Download (`pc/HaloPC.exe`)](https://github.com/LONERXONE-ops/halo/raw/main/pc/HaloPC.exe)**
-
-1. Download **`HaloPC.exe`** from **Assets** on the [Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest) page (or directly from [`pc/HaloPC.exe`](pc/HaloPC.exe)).
-2. Double-click `HaloPC.exe` (or run `HaloPC.exe --install` to install directly as a Windows app). No extra runtime or admin prompt is required on Windows 10/11.
-3. Inside **Home → Windows Desktop App**, click **Install Halo as Windows App** to install Halo to `%LOCALAPPDATA%\Programs\Halo\Halo.exe` with its own app icon, Start Menu & Desktop shortcuts, Windows Installed Apps entry, and automatic background startup.
-4. Summon or expand Halo anytime from any app by pressing **`Alt + H`**, wiggling your cursor at the top edge, or dragging a file to the top bezel.
-5. Want to compile it yourself from source? Run PowerShell script [`pc/build-pc.ps1`](pc/build-pc.ps1) inside [`pc/`](pc/).
 
 ---
 
@@ -50,7 +40,7 @@ Halo works great on its own, and unlocks deeper native features automatically wh
 
 ---
 
-## What Halo Does (Android)
+## What Halo Does
 
 ### In-Island Downloads (with SIPHON)
 - **Native island morphing**: Tapping Download inside Halo's notification center transforms Halo itself into the **Paste your link** card with your exact Halo wallpaper, dim, glass strength, and spring motion.
@@ -102,23 +92,6 @@ A padlock that springs open when you unlock. A wrong PIN, pattern or fingerprint
 
 ---
 
-## Halo for Windows PC
-
-Halo is ported natively to Windows (`pc/HaloPC.exe`) with mobile Halo's pure matte black aesthetic, exact closed-form spring physics, monochrome vector icons, and a full desktop Settings & Customization app:
-
-- **Native Windows Desktop App & Global `Alt + H` Hotkey**: One-click install to `%LOCALAPPDATA%\Programs\Halo\Halo.exe` with Halo's multi-resolution app icon, Start Menu & Desktop shortcuts, Windows Installed Apps registration, automatic background startup, sleep/display/unlock auto-recovery, and a global **`Alt + H`** shortcut to summon or expand Halo from any window.
-- **120 Hz Snappy Wiggle & Smart Triggers**: Stays completely hidden and out of your way by default. Give your cursor a quick flick near the top bezel to drop Halo down immediately (with **Snappy**, **Balanced**, and **Gentle** sensitivity), or switch to **Top hover**, **Smart auto** (appears while music plays), or **Always on**. Automatically hides in fullscreen games and movies.
-- **Detect Where the Camera Is & Privacy Dots**: Automatically detects your Windows webcam, provides a live top-bezel camera alignment reticle (**Top Left**, **Top Center**, **Top Right**, or **Custom** horizontal alignment), and displays glowing green (webcam) or orange (microphone) privacy indicators whenever any app activates your camera or mic.
-- **Unified Sleek Compact Pill, Liquid Glass & Full-Bleed Notch/Floating Customization**: One cohesive ultra-compact pill size (`124 × 28 px` default) across both music and idle states in **Floating pill** or **Docked top notch** style (your custom **Island Wallpaper** fills 100% edge-to-edge in both modes with zero black corners), toggle **Liquid Glass** on or off, adjust **Wallpaper Dim** and **Glass Strength**, tune **Motion speed** and **Motion bounce**, and restore clean defaults anytime with **Return to default settings**.
-- **Always On Top Over Apps**: Stays reliably layered above Chrome, Edge, VS Code, Explorer, Discord, and maximized apps while automatically tucking away during genuine exclusive fullscreen games and videos.
-- **Mobile-Halo Music Player, Wavy Scrubber & Ambient Waves**: Connects natively to Windows System Media Transport Controls (Spotify, YouTube in Chrome/Edge, Apple Music, VLC) with circular album art, smooth blurred album cover fade-in, rolling ambient waves, Samsung-style wavy scrubber, playback controls, and animated beat bars driven by Windows CoreAudio peaks.
-- **Drag & Drop File Shelf & Rich Clipboard Vault**: Drag any file to the top of your monitor (even while Halo is hidden) to open the File Shelf, stash files cleanly, click to open, or drag them straight back out into any app. Clipboard Vault automatically captures images/screenshots (with thumbnails), copied files, links, and text — seeded directly from Windows Clipboard History.
-- **Volume HUD, Charging Moments & One UI Quick Hub**: Compact volume/mute bar pill, charging/battery pops, clean non-scrollable One UI Hub (big clock, live CPU/RAM/Power/Camera status, round Snip / Timer / Mute / Lock / Settings circles), compact expandable section selector, and one-click self-updates straight from GitHub Releases.
-
-Download it directly from the [Latest Release](https://github.com/LONERXONE-ops/halo/releases/latest) (`HaloPC.exe`) or [`pc/HaloPC.exe`](https://github.com/LONERXONE-ops/halo/raw/main/pc/HaloPC.exe).
-
----
-
 ## How It Works
 
 - **Accessibility service**, used to draw the island above everything. Halo never reads your apps; only while the phone is locked does it read the lock screen's message line (for the shake).
@@ -136,7 +109,7 @@ Download it directly from the [Latest Release](https://github.com/LONERXONE-ops/
 
 ## Building
 
-Every push to `main` builds a signed Android APK with GitHub Actions and publishes a release containing both `Halo-x.y.z.apk` and `HaloPC.exe`, with the commit message as its notes. Android app is pure Kotlin and plain Android views (`minSdk 30`, `targetSdk 35`); Halo PC is pure C# WPF (`pc/`).
+Every push to `main` builds a signed Android APK with GitHub Actions and publishes a release containing `Halo-x.y.z.apk`, with the commit message as its notes. Pure Kotlin and plain Android views (`minSdk 30`, `targetSdk 35`).
 
 ## Made by
 
