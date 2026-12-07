@@ -187,6 +187,8 @@ data class TransferInfo(
     val actions: List<Pair<String, PendingIntent>> = emptyList(),
     /** Finished: the ring turns into a tick, then it goes. */
     val done: Boolean = false,
+    /** Source package name (e.g. com.lonerxone.siphon) for companion handoffs. */
+    val packageName: String = "",
 )
 
 /** A one-time code (OTP) found in a message, ready to copy from the island. */
@@ -239,6 +241,7 @@ data class SiphonInfo(
     val result: SiphonLink.InspectResult? = null,
     val selectedIndex: Int = 0,
     val thumb: Bitmap? = null,
+    val activeCount: Int = 0,
 )
 
 /** One row in the notification panel that opens from the camera circle. */
@@ -459,22 +462,98 @@ object IslandStore {
         dispatch()
     }
 
-    private val clearDone = Runnable { if (transfer?.done == true) setTransfer(null) }
+    private val transferMap = LinkedHashMap<String, TransferInfo>()
+    private val transferExpiry = HashMap<String, Runnable>()
 
-    fun setTransfer(t: TransferInfo?) {
-        if (t != null && !t.done) handler.removeCallbacks(clearDone)
-        transfer = t
+    /** All active and recently completed transfers, active first and completed last. */
+    var transfers: List<TransferInfo> = emptyList()
+        private set
+
+    private fun syncTransfers() {
+        val sorted = transferMap.values.sortedWith(
+            compareBy<TransferInfo>({ it.done }, { it.paused })
+        )
+        transfers = sorted
+        transfer = sorted.firstOrNull()
+    }
+
+    fun hasTransfer(key: String): Boolean = transferMap.containsKey(key)
+
+    fun transferByKey(key: String): TransferInfo? = transferMap[key]
+
+    fun upsertTransfer(t: TransferInfo) {
+        if (!t.done) {
+            transferExpiry.remove(t.key)?.let { handler.removeCallbacks(it) }
+        }
+        transferMap[t.key] = t
+        syncTransfers()
         dispatch()
     }
 
-    /** A download (upload, install…) finished: show the tick for a moment, then go. */
-    fun finishTransfer(open: PendingIntent? = null) {
-        val t = transfer ?: return
-        if (t.done) return
-        transfer = t.copy(done = true, progress = 1f, paused = false, contentIntent = open ?: t.contentIntent)
-        handler.removeCallbacks(clearDone)
-        handler.postDelayed(clearDone, 2_400L)
+    fun setTransfer(t: TransferInfo?) {
+        if (t == null) {
+            transferExpiry.values.forEach { handler.removeCallbacks(it) }
+            transferExpiry.clear()
+            transferMap.clear()
+            syncTransfers()
+            dispatch()
+        } else {
+            upsertTransfer(t)
+        }
+    }
+
+    fun removeTransfer(key: String) {
+        transferExpiry.remove(key)?.let { handler.removeCallbacks(it) }
+        if (transferMap.remove(key) != null) {
+            syncTransfers()
+            dispatch()
+        }
+    }
+
+    /** A download (upload, install…) finished: show the tick for a moment, then clear that item. */
+    fun finishTransfer(key: String? = null, open: PendingIntent? = null) {
+        val targetKey = key ?: transfer?.key ?: return
+        val cur = transferMap[targetKey] ?: return
+        if (cur.done) return
+        transferMap[targetKey] = cur.copy(
+            done = true,
+            progress = 1f,
+            paused = false,
+            contentIntent = open ?: cur.contentIntent,
+        )
+        transferExpiry.remove(targetKey)?.let { handler.removeCallbacks(it) }
+        val allDoneNow = transferMap.values.all { it.done }
+        val delayMs = if (allDoneNow && transferMap.size > 1) 3_000L else 2_500L
+        val r = Runnable {
+            transferExpiry.remove(targetKey)
+            if (transferMap[targetKey]?.done == true) {
+                transferMap.remove(targetKey)
+                syncTransfers()
+                dispatch()
+            }
+        }
+        transferExpiry[targetKey] = r
+        handler.postDelayed(r, delayMs)
+        syncTransfers()
         dispatch()
+    }
+
+    /** Aggregate progress across all active/done transfers (-1 when all are indeterminate). */
+    fun transferAggregateProgress(list: List<TransferInfo> = transfers): Float {
+        if (list.isEmpty()) return 0f
+        if (list.size == 1) return if (list[0].done) 1f else list[0].progress
+        if (list.all { it.done }) return 1f
+        val anyKnown = list.any { it.done || it.progress >= 0f }
+        if (!anyKnown) return -1f
+        var sum = 0f
+        for (item in list) {
+            sum += when {
+                item.done -> 1f
+                item.progress >= 0f -> item.progress.coerceIn(0f, 1f)
+                else -> 0.12f
+            }
+        }
+        return (sum / list.size).coerceIn(0f, 1f)
     }
 
     fun setNotifCount(n: Int) {

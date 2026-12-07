@@ -84,6 +84,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         fun recStop()
         /** In-island SIPHON download flow. */
         fun setInputFocus(want: Boolean)
+        fun siphonOpenInput()
+        fun siphonShowDownloads()
+        fun openSiphonApp()
         fun siphonInspect(url: String)
         fun siphonSelectFormat(index: Int)
         fun siphonDownload(wifiOnly: Boolean)
@@ -100,7 +103,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         data class Note(val note: NotifInfo) : Content()
         data class Call(val call: CallInfo) : Content()
         data class Timer(val timer: TimerInfo) : Content()
-        data class Transfer(val transfer: TransferInfo) : Content()
+        data class Transfer(val transfers: List<TransferInfo>) : Content() {
+            val transfer: TransferInfo get() = transfers.first()
+        }
         data class Nav(val nav: NavInfo) : Content()
         data class Torch(val cameraId: String) : Content()
         /** The lock screen: a padlock; [unlocked] = the moment it springs open. */
@@ -259,6 +264,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var progress: ProgressLine? = null
     private var ring: ProgressRing? = null
     private var transferRing: DoneRing? = null
+    private var multiRing: MultiRing? = null
+    private var multiGlyph: MultiTransferGlyph? = null
+    private var compactTransferPct: TextView? = null
+    private var compactTransferCount: TextView? = null
     private var transferActions: View? = null
     private var percentText: TextView? = null
     private var elapsedText: TextView? = null
@@ -270,8 +279,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var batteryText: TextView? = null
     private var siphonThumbImage: ImageView? = null
     private var siphonThumbBound: Bitmap? = null
+    private var siphonShimmer: ShimmerBandView? = null
+    private var siphonActiveTag: TextView? = null
+    private var siphonWifiBtn: TextView? = null
     private var siphonLastSelected = -1
     private var siphonPulseAnim: android.animation.Animator? = null
+    private var siphonTextAnim: android.animation.Animator? = null
     private val siphonFormatViews = ArrayList<Triple<View, TextView, TextView?>>()
     private var lastTouch = 0L
 
@@ -545,8 +558,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             is Content.Lock -> "lock:" + c.unlocked
             is Content.Call -> "c:" + c.call.key + ":" + c.call.ringing + ":" + c.call.name + ":" + c.call.connecting
             is Content.Timer -> "t:" + c.timer.key + ":" + (c.timer.anchor == 0L) + ":" + c.timer.actions.size
-            // Paused and running look different (and have different buttons): rebuild on a change.
-            is Content.Transfer -> "d:" + c.transfer.key + ":" + (c.transfer.paused && !c.transfer.done) + ":" + c.transfer.actions.joinToString { it.first }
+            // Single vs multi download layout keys: progress and per-file completions animate in place.
+            is Content.Transfer -> if (c.transfers.size <= 1) {
+                val t = c.transfer
+                "d:1:" + t.key + ":" + (t.paused && !t.done) + ":" + t.actions.joinToString { it.first }
+            } else {
+                "d:m:" + c.transfers.joinToString(",") { it.key + ":" + (it.paused && !it.done) }
+            }
             is Content.Nav -> "g:" + c.nav.key
             is Content.Otp -> "o:" + c.otp.key + ":" + c.otp.code
             // A new stage rebuilds (so it springs); a new ETA updates in place.
@@ -583,12 +601,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         progress = null
         ring = null
         transferRing = null
+        multiRing = null
+        multiGlyph = null
+        compactTransferPct = null
+        compactTransferCount = null
         transferActions = null
         transferBar = null
         transferCardRing = null
+        multiCardRing = null
+        multiCardGlyph = null
+        transferHeadline = null
         transferGlyph = null
         transferStatus = null
         transferOpen = null
+        multiRows.clear()
+        lastMultiDoneCount = 0
         percentText = null
         elapsedText = null
         remainText = null
@@ -608,9 +635,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         unlockCheck = null
         siphonThumbImage = null
         siphonThumbBound = null
+        siphonShimmer = null
+        siphonActiveTag = null
+        siphonWifiBtn = null
         siphonLastSelected = -1
         siphonPulseAnim?.cancel()
         siphonPulseAnim = null
+        siphonTextAnim?.cancel()
+        siphonTextAnim = null
         siphonFormatViews.clear()
     }
 
@@ -657,7 +689,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     is Content.Popup -> compactPop(c.pop).also { glowColor = if (c.pop.accent == 0) tone(c.pop) else c.pop.accent; glow = 0.7f }
                     is Content.Call -> compactCall(c.call).also { glowColor = Colors.GREEN; glow = 0.55f }
                     is Content.Timer -> compactTimer()
-                    is Content.Transfer -> compactTransfer(c.transfer)
+                    is Content.Transfer -> compactTransfer(c.transfers).also {
+                        if (c.transfers.size > 1) {
+                            glowColor = if (c.transfers.all { it.done }) Colors.GREEN else Colors.INK
+                            glow = 0.35f
+                        }
+                    }
                     is Content.Nav -> compactNav(c.nav)
                     is Content.Otp -> compactOtp(c.otp).also { glowColor = Colors.INK; glow = 0.5f }
                     is Content.Live -> compactLive(c.live)
@@ -692,7 +729,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         is Content.Note -> buildNote(c.note, w.toInt(), top).also { glowColor = Colors.INK; glow = 0.35f }
                         is Content.Call -> buildExpandedCall(c.call, w.toInt(), top).also { glowColor = Colors.INK; glow = 0.6f }
                         is Content.Timer -> buildExpandedTimer(c.timer, w.toInt(), top)
-                        is Content.Transfer -> buildExpandedTransfer(c.transfer, w.toInt(), top)
+                        is Content.Transfer -> buildExpandedTransfer(c.transfers, w.toInt(), top)
                         is Content.Nav -> buildExpandedNav(c.nav, w.toInt(), top)
                         is Content.Rec -> buildExpandedRec(c.rec, w.toInt(), top).also { glowColor = Colors.RED; glow = 0.4f }
                         is Content.Popup -> if (c.pop.kind == "preview_card") buildPreviewCard(w.toInt(), top) else buildCharge(w.toInt(), top).also { glowColor = Colors.GREEN; glow = 0.6f }
@@ -788,15 +825,109 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 updateProgress()
             }
             is Content.Transfer -> {
-                val p = c.transfer.progress
-                if (c.transfer.done) {
-                    finishTransferMorph()
+                val list = c.transfers
+                if (list.size <= 1) {
+                    val t = c.transfer
+                    val p = t.progress
+                    if (t.done) {
+                        finishTransferMorph()
+                    } else {
+                        transferRing?.progress = p
+                        transferCardRing?.progress = p
+                        transferBar?.fraction = p
+                        val pctStr = pctText(t)
+                        percentText?.text = pctStr
+                        compactTransferPct?.text = pctStr
+                        transferDetail?.text = t.detail
+                        multiGlyph?.let { g ->
+                            g.paused = t.paused
+                            g.done = false
+                            g.activeCount = 1
+                        }
+                        multiCardGlyph?.let { g ->
+                            g.paused = t.paused
+                            g.done = false
+                            g.activeCount = 1
+                        }
+                    }
                 } else {
-                    transferRing?.progress = p
-                    transferCardRing?.progress = p
-                    transferBar?.fraction = p
-                    percentText?.text = pctText(c.transfer)
-                    transferDetail?.text = c.transfer.detail
+                    val agg = IslandStore.transferAggregateProgress(list)
+                    val doneCount = list.count { it.done }
+                    val activeCount = list.count { !it.done && !it.paused }
+                    val allDone = doneCount == list.size
+                    val segN = min(list.size, 4)
+                    val segs = FloatArray(segN) { list[it].progress }
+                    val segDone = BooleanArray(segN) { list[it].done }
+
+                    if (doneCount > lastMultiDoneCount && !allDone) {
+                        lastMultiDoneCount = doneCount
+                        multiRing?.pulseFileDone()
+                        multiCardRing?.pulseFileDone()
+                        glowColor = Colors.GREEN
+                        glow = 0.6f
+                        if (springs[0].atRest && springs[1].atRest && animScale() > 0f) {
+                            springs[0].kick(v(0) * 0.75f)
+                            springs[1].kick(-v(1) * 0.55f)
+                            startFrames()
+                        }
+                        if (hapticsEnabled) performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                    } else if (doneCount < lastMultiDoneCount) {
+                        lastMultiDoneCount = doneCount
+                    }
+
+                    multiRing?.let { r ->
+                        r.progress = agg
+                        r.segments = segs
+                        r.segmentDone = segDone
+                    }
+                    multiCardRing?.let { r ->
+                        r.progress = agg
+                        r.segments = segs
+                        r.segmentDone = segDone
+                    }
+                    multiGlyph?.let { g ->
+                        g.activeCount = activeCount.coerceAtLeast(1)
+                        g.paused = activeCount == 0 && !allDone
+                        g.done = allDone
+                    }
+                    multiCardGlyph?.let { g ->
+                        g.activeCount = activeCount.coerceAtLeast(1)
+                        g.paused = activeCount == 0 && !allDone
+                        g.done = allDone
+                    }
+                    transferBar?.fraction = agg
+                    val aggText = aggPctText(agg)
+                    if (!allDone) {
+                        percentText?.text = aggText
+                        compactTransferPct?.text = aggText
+                        compactTransferCount?.text = compactMultiCountText(list.size, doneCount)
+                        transferStatus?.text = multiStatusText(list.size, activeCount, doneCount)
+                        transferHeadline?.text = multiHeadlineText(list.size, activeCount, doneCount)
+                        transferDetail?.text = multiSummaryDetail(list)
+                    }
+
+                    // Update every per-file row smoothly in place.
+                    for (item in list) {
+                        val ref = multiRows[item.key] ?: continue
+                        if (item.done && !ref.finished) {
+                            ref.finished = true
+                            ref.ring.complete(true)
+                            ref.bar.complete()
+                            ref.pct.text = "Done"
+                            ref.pct.setTextColor(Colors.GREEN)
+                            ref.detail.text = "Saved"
+                            ref.detail.setTextColor(Colors.GREEN)
+                        } else if (!item.done) {
+                            ref.ring.progress = item.progress
+                            ref.bar.fraction = item.progress
+                            ref.pct.text = pctText(item)
+                            ref.detail.text = multiRowDetail(item)
+                        }
+                    }
+
+                    if (allDone) {
+                        finishTransferMorph()
+                    }
                 }
             }
             is Content.Live -> {
@@ -812,6 +943,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 val bmp = info.thumb
                 if (bmp != null && bmp !== siphonThumbBound) {
                     siphonThumbBound = bmp
+                    siphonShimmer?.let { sh ->
+                        sh.active = false
+                        sh.animate().alpha(0f).setDuration(200L).withEndAction { sh.visibility = View.GONE }.start()
+                    }
                     siphonThumbImage?.let { img ->
                         img.background = null
                         img.clearColorFilter()
@@ -820,7 +955,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         img.setImageBitmap(bmp)
                         if (animScale() > 0f) {
                             img.alpha = 0f
-                            img.animate().alpha(1f).setDuration(240L).setInterpolator(DecelerateInterpolator(1.6f)).start()
+                            img.scaleX = 1.05f
+                            img.scaleY = 1.05f
+                            img.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(300L)
+                                .setInterpolator(DecelerateInterpolator(1.8f)).start()
+                        }
+                    }
+                }
+                siphonActiveTag?.let { tag ->
+                    if (info.activeCount > 0) {
+                        tag.text = "${info.activeCount} active"
+                        if (tag.visibility != View.VISIBLE) {
+                            tag.visibility = View.VISIBLE
+                            if (animScale() > 0f) {
+                                tag.alpha = 0f
+                                tag.scaleX = 0.85f
+                                tag.scaleY = 0.85f
+                                tag.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(240L)
+                                    .setInterpolator(android.view.animation.OvershootInterpolator(2f)).start()
+                            }
                         }
                     }
                 }
@@ -837,6 +990,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                             row.animate().scaleX(1f).scaleY(1f).setDuration(300L)
                                 .setInterpolator(android.view.animation.OvershootInterpolator(2.6f)).start()
                         }
+                    }
+                    val chosen = info.result?.formats?.getOrNull(info.selectedIndex)
+                    if (chosen != null) {
+                        siphonWifiBtn?.text = siphonDownloadLabel(chosen)
                     }
                 }
             }
@@ -1761,7 +1918,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 outH = old.height.coerceAtLeast(1)
                 outCy = old.top + old.height / 2f + old.translationY
                 old.clipToOutline = false
-                old.animate().alpha(0f).setDuration(HaloTheme.SWAP_OUT_MS).setInterpolator(DecelerateInterpolator(1.5f)).withLayer().withEndAction {
+                old.getChildAt(0)?.animate()?.translationY(-dpf(5f))?.setDuration(HaloTheme.SWAP_OUT_MS)
+                    ?.setInterpolator(DecelerateInterpolator(1.6f))?.start()
+                old.animate().alpha(0f).setDuration(HaloTheme.SWAP_OUT_MS)
+                    .setInterpolator(DecelerateInterpolator(1.6f)).withLayer().withEndAction {
                     removeView(old)
                     if (outgoing === old) outgoing = null
                 }.start()
@@ -1807,15 +1967,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val card = mode == Mode.EXPANDED || mode == Mode.PANEL
         s.pivotX = w / 2f
         s.pivotY = if (card) 0f else h / 2f
-        // Liquid: it pours in squashed (wide and flat) and springs up into shape.
-        s.scaleX = if (card) 0.94f else 0.9f
-        s.scaleY = if (card) 0.78f else 0.6f
+        // Liquid: it pours in squashed (wide and flat) while its inner content glides softly up into place.
+        s.scaleX = if (card) 0.94f else 0.88f
+        s.scaleY = if (card) 0.80f else 0.64f
+        view.translationY = if (card) dpf(8f) else dpf(3f)
         updateClip()
         if (slide != 0) {
             // Swiped in: the new alert is already exactly where the swipe left it.
             s.alpha = 1f
             s.scaleX = 1f
             s.scaleY = 1f
+            view.translationY = 0f
             revealed = true
         }
     }
@@ -1839,8 +2001,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun reveal() {
         revealed = true
         slot?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)
-            ?.setInterpolator(android.view.animation.OvershootInterpolator(1.65f))
+            ?.setInterpolator(android.view.animation.OvershootInterpolator(1.45f))
             ?.setDuration(HaloTheme.REVEAL_MS)?.withLayer()?.start()
+        slot?.getChildAt(0)?.animate()?.translationY(0f)
+            ?.setInterpolator(DecelerateInterpolator(1.8f))
+            ?.setDuration(HaloTheme.REVEAL_MS)?.start()
         // Opened cards: their parts rise in one after another instead of all at once.
         if (mode == Mode.EXPANDED || mode == Mode.PANEL) cascade()
     }
@@ -2754,49 +2919,117 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return Sides(holder, null, dp(24))
     }
 
-    private fun compactTransfer(t: TransferInfo): Sides {
-        val r = DoneRing(context).apply {
-            color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
-            doneColor = Colors.GREEN
-            progress = t.progress
+    private fun compactTransfer(transfers: List<TransferInfo>): Sides {
+        val list = transfers.ifEmpty { return Sides(null, null) }
+        if (list.size == 1) {
+            val t = list[0]
+            val glyph = MultiTransferGlyph(context).apply {
+                activeCount = 1
+                paused = t.paused && !t.done
+                done = t.done
+                color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+                doneColor = Colors.GREEN
+                still = lowPower || animScale() <= 0f
+            }
+            multiGlyph = glyph
+            val left = hRow(
+                sized(roundImage(t.icon, dpf(9f), Colors.GRAPHITE, R.drawable.ic_download), dp(19)),
+                spaced(sized(glyph, dp(14)), 5),
+            )
+            val r = DoneRing(context).apply {
+                color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+                doneColor = Colors.GREEN
+                progress = t.progress
+            }
+            transferRing = r
+            if (t.done) r.post { finishTransferMorph() }
+            val ringView: View = if (t.paused && !t.done) FrameLayout(context).apply {
+                addView(r, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+                addView(icon(R.drawable.ic_pause, Colors.SILVER), LayoutParams(dp(9), dp(9), Gravity.CENTER))
+            } else r
+            val pct = text(11.5f, if (t.done) Colors.GREEN else if (t.paused) Colors.SILVER else Color.WHITE, true).apply {
+                text = if (t.done) "Done" else pctText(t)
+                fontFeatureSettings = "tnum"
+            }
+            compactTransferPct = pct
+            val right = hRow(pct, spaced(sized(ringView, dp(18)), 5))
+            return Sides(left, right)
         }
-        transferRing = r
-        // Built already finished (it opened right at the end): play the flourish once it's on screen.
-        if (t.done) r.post { finishTransferMorph() }
-        // Paused: a small pause sign inside the ring.
-        val right: View = if (t.paused && !t.done) FrameLayout(context).apply {
-            addView(r, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-            addView(icon(R.drawable.ic_pause, Colors.SILVER), LayoutParams(dp(9), dp(9), Gravity.CENTER))
-        } else r
-        return Sides(roundImage(t.icon, dpf(10f), Colors.GRAPHITE, R.drawable.ic_download), right, dp(20), dp(18), dp(18))
+
+        val agg = IslandStore.transferAggregateProgress(list)
+        val doneCount = list.count { it.done }
+        val activeCount = list.count { !it.done && !it.paused }
+        val allDone = doneCount == list.size
+        lastMultiDoneCount = doneCount
+
+        val glyph = MultiTransferGlyph(context).apply {
+            activeCount = activeCount.coerceAtLeast(1)
+            paused = activeCount == 0 && !allDone
+            done = allDone
+            color = if (activeCount == 0 && !allDone) Colors.SILVER else Colors.INK
+            doneColor = Colors.GREEN
+            still = lowPower || animScale() <= 0f
+        }
+        multiGlyph = glyph
+        val countText = text(12f, if (allDone) Colors.GREEN else Color.WHITE, true).apply {
+            text = compactMultiCountText(list.size, doneCount)
+            fontFeatureSettings = "tnum"
+        }
+        compactTransferCount = countText
+        val left = hRow(sized(glyph, dp(17)), spaced(countText, 5))
+
+        val segN = min(list.size, 4)
+        val mr = MultiRing(context).apply {
+            color = if (activeCount == 0 && !allDone) Colors.SILVER else Colors.INK
+            doneColor = Colors.GREEN
+            thickness = 0.13f
+            progress = agg
+            segments = FloatArray(segN) { list[it].progress }
+            segmentDone = BooleanArray(segN) { list[it].done }
+        }
+        multiRing = mr
+        if (allDone) mr.post { finishTransferMorph() }
+
+        val pct = text(11.5f, if (allDone) Colors.GREEN else if (activeCount == 0) Colors.SILVER else Color.WHITE, true).apply {
+            text = if (allDone) "Done" else aggPctText(agg)
+            fontFeatureSettings = "tnum"
+        }
+        compactTransferPct = pct
+        val right = hRow(pct, spaced(sized(mr, dp(20)), 5))
+        return Sides(left, right)
     }
 
     private fun compactSiphon(s: SiphonInfo): Sides {
         val sending = s.stage == SiphonStage.SENDING
         val tint = if (sending) Colors.GREEN else Colors.INK
-        val glyph = icon(R.drawable.ic_download, tint)
-        if (animScale() > 0f) {
-            siphonPulseAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 900L
+        val radar = SiphonRadarView(context).apply {
+            this.sending = sending
+            color = Colors.INK
+            sendColor = Colors.GREEN
+            still = lowPower || animScale() <= 0f
+        }
+        val label = text(12f, if (sending) Colors.GREEN else Color.WHITE, true).apply {
+            text = if (sending) "Sending" else "Inspecting"
+        }
+        if (animScale() > 0f && !lowPower) {
+            siphonTextAnim = android.animation.ValueAnimator.ofFloat(0.62f, 1f).apply {
+                duration = if (sending) 520L else 850L
                 repeatCount = android.animation.ValueAnimator.INFINITE
                 repeatMode = android.animation.ValueAnimator.REVERSE
                 interpolator = android.view.animation.AccelerateDecelerateInterpolator()
-                addUpdateListener { a ->
-                    val f = a.animatedValue as Float
-                    glyph.alpha = 0.68f + 0.32f * f
-                    val sc = 0.94f + 0.12f * f
-                    glyph.scaleX = sc
-                    glyph.scaleY = sc
-                }
+                addUpdateListener { a -> label.alpha = a.animatedValue as Float }
                 start()
             }
         }
+        val left = hRow(sized(radar, dp(20)), spaced(label, 6))
         val spinner = DoneRing(context).apply {
             color = tint
+            doneColor = Colors.GREEN
             thickness = 0.16f
             progress = -1f
         }
-        return Sides(glyph, spinner, dp(17), dp(18), dp(18))
+        if (sending) spinner.postDelayed({ if (spinner.isAttachedToWindow) spinner.complete(true) }, 120L)
+        return Sides(left, spinner, -1, dp(18), dp(18))
     }
 
     // ----- One-time codes -----
@@ -3682,11 +3915,78 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var transferDetail: TextView? = null
     private var transferBar: TransferBar? = null
     private var transferCardRing: DoneRing? = null
+    private var multiCardRing: MultiRing? = null
+    private var multiCardGlyph: MultiTransferGlyph? = null
+    private var transferHeadline: TextView? = null
     private var transferGlyph: View? = null
     private var transferStatus: TextView? = null
     private var transferOpen: View? = null
+    private var lastMultiDoneCount = 0
+
+    private data class MultiRowRef(
+        val ring: DoneRing,
+        val bar: TransferBar,
+        val pct: TextView,
+        val detail: TextView,
+        var finished: Boolean,
+    )
+
+    private val multiRows = HashMap<String, MultiRowRef>()
 
     private fun pctText(t: TransferInfo) = if (t.progress >= 0f) "${(t.progress * 100).toInt()}%" else ""
+
+    private fun aggPctText(agg: Float) = if (agg >= 0f) "${(agg * 100).toInt()}%" else ""
+
+    private fun compactMultiCountText(total: Int, done: Int): String = when {
+        done >= total -> "$total saved"
+        done > 0 -> "$done/$total"
+        else -> "$total files"
+    }
+
+    private fun multiStatusText(total: Int, active: Int, done: Int): String = when {
+        done >= total -> "All done"
+        active == 0 -> "Paused"
+        done > 0 -> "$active active · $done done"
+        else -> "$active active"
+    }
+
+    private fun multiHeadlineText(total: Int, active: Int, done: Int): String = when {
+        done >= total -> "All $total files saved"
+        active == 0 -> "$total downloads paused"
+        else -> "Downloading $total files"
+    }
+
+    private fun multiSummaryDetail(list: List<TransferInfo>): String {
+        val active = list.filter { !it.done && !it.paused }
+        val done = list.count { it.done }
+        val apps = list.map { it.appName }.filter { it.isNotBlank() }.distinct()
+        return buildList {
+            if (apps.size == 1) add(apps[0]) else if (apps.size > 1) add("${apps.size} apps")
+            if (active.isNotEmpty()) add("${active.size} running")
+            if (done > 0) add("$done saved")
+        }.joinToString(" · ").ifBlank { "${list.size} downloads" }
+    }
+
+    private fun multiRowDetail(t: TransferInfo): String = when {
+        t.done -> "Saved"
+        t.paused -> "Paused"
+        t.detail.isNotBlank() -> t.detail
+        else -> t.appName.ifBlank { "Downloading" }
+    }
+
+    private fun hostLabel(url: String): String = try {
+        val host = android.net.Uri.parse(url).host.orEmpty().removePrefix("www.").removePrefix("m.")
+        host.ifBlank { url.take(36) }
+    } catch (_: Exception) {
+        url.take(36)
+    }
+
+    private fun siphonDownloadLabel(fmt: SiphonLink.FormatOption): String = when (fmt.mediaKind.uppercase()) {
+        "GIF" -> "Download GIF over WiFi"
+        "AUDIO" -> "Download Audio over WiFi"
+        "IMAGE" -> "Download Image over WiFi"
+        else -> "Download over WiFi"
+    }
 
     /** What kind of file it is, from its name: a little picture for the middle of the ring. */
     private fun kindIcon(t: TransferInfo): Int {
@@ -3728,20 +4028,57 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 fresh = true
             }
         }
+        multiRing?.let { r ->
+            if (!r.done) {
+                r.complete(true)
+                pop(r)
+                fresh = true
+            }
+        }
         transferCardRing?.let { r ->
             if (!r.done) {
                 r.complete(true)
                 (r.parent as? View)?.let { pop(it) }
                 transferGlyph?.animate()?.alpha(0f)?.scaleX(0.3f)?.scaleY(0.3f)?.setDuration(220L)?.start()
+                multiCardGlyph?.animate()?.alpha(0f)?.scaleX(0.3f)?.scaleY(0.3f)?.setDuration(220L)?.start()
                 fresh = true
             }
         }
+        multiCardRing?.let { r ->
+            if (!r.done) {
+                r.complete(true)
+                (r.parent as? View)?.let { pop(it) }
+                multiCardGlyph?.animate()?.alpha(0f)?.scaleX(0.3f)?.scaleY(0.3f)?.setDuration(220L)?.start()
+                fresh = true
+            }
+        }
+        multiGlyph?.let { g ->
+            g.done = true
+            g.paused = false
+        }
         transferBar?.complete()
+        val list = IslandStore.transfers
+        val isMulti = list.size > 1
         transferStatus?.let { st ->
-            if (st.text != "Done") {
-                st.text = "Done"
+            val targetStatus = if (isMulti) "All done" else "Done"
+            if (st.text != targetStatus) {
+                st.text = targetStatus
                 st.setTextColor(Colors.GREEN)
             }
+        }
+        if (isMulti) {
+            transferHeadline?.let { hl ->
+                hl.text = "All ${list.size} files saved"
+                hl.setTextColor(Colors.GREEN)
+            }
+            compactTransferCount?.let { ct ->
+                ct.text = "${list.size} saved"
+                ct.setTextColor(Colors.GREEN)
+            }
+        }
+        compactTransferPct?.let { cp ->
+            cp.text = "Done"
+            cp.setTextColor(Colors.GREEN)
         }
         percentText?.let { pt ->
             if (pt.text != "Done") {
@@ -3758,7 +4095,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
         val cur = IslandStore.transfer
-        val doneWord = when (cur?.let { kindIcon(it) }) {
+        val doneWord = if (isMulti) "All files saved" else when (cur?.let { kindIcon(it) }) {
             R.drawable.ic_update -> "Uploaded"
             R.drawable.ic_apps -> "Installed"
             else -> "Saved"
@@ -3781,6 +4118,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
         if (fresh) {
+            glowColor = Colors.GREEN
+            glow = 0.65f
             if (springs[0].atRest && springs[1].atRest) {
                 springs[0].kick(v(0) * 1.2f)
                 springs[1].kick(-v(1) * 1.0f)
@@ -3820,127 +4159,394 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return col
     }
 
-    private fun buildExpandedTransfer(t: TransferInfo, w: Int, top: Float): View {
+    private fun buildExpandedTransfer(transfers: List<TransferInfo>, w: Int, top: Float): View {
+        val list = transfers.ifEmpty { return card() }
+        if (list.size == 1) {
+            val t = list[0]
+            val col = card()
+            val status = text(12f, when {
+                t.done -> Colors.GREEN
+                t.paused -> Colors.ORANGE
+                else -> white70
+            }, true).apply {
+                text = when {
+                    t.done -> "Done"
+                    t.paused -> "Paused"
+                    kindIcon(t) == R.drawable.ic_apps -> "Installing"
+                    kindIcon(t) == R.drawable.ic_update -> "Uploading"
+                    else -> "Downloading"
+                }
+            }
+            transferStatus = status
+            col.addView(cameraRow(appTag(t.icon, t.appName, Colors.GRAPHITE), status, w, top))
+            val b = body()
+
+            // The ring, with an animated download arrow inside while downloading.
+            val ringBox = FrameLayout(context)
+            val ring = DoneRing(context).apply {
+                color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+                doneColor = Colors.GREEN
+                thickness = 0.085f
+                progress = t.progress
+            }
+            transferCardRing = ring
+            ringBox.addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            val isDownloadKind = kindIcon(t) == R.drawable.ic_download
+            if (isDownloadKind) {
+                val animGlyph = MultiTransferGlyph(context).apply {
+                    activeCount = 1
+                    paused = t.paused && !t.done
+                    done = t.done
+                    color = if (t.paused) Colors.SILVER else Color.WHITE
+                    doneColor = Colors.GREEN
+                    still = lowPower || animScale() <= 0f
+                }
+                multiCardGlyph = animGlyph
+                transferGlyph = animGlyph
+                ringBox.addView(animGlyph, LayoutParams(dp(20), dp(20), Gravity.CENTER))
+                if (t.done) {
+                    ring.complete(false)
+                    animGlyph.alpha = 0f
+                }
+            } else {
+                val glyph = icon(if (t.paused && !t.done) R.drawable.ic_pause else kindIcon(t), if (t.paused) Colors.SILVER else Color.WHITE)
+                transferGlyph = glyph
+                ringBox.addView(glyph, LayoutParams(dp(20), dp(20), Gravity.CENTER))
+                if (t.done) {
+                    ring.complete(false)
+                    glyph.alpha = 0f
+                }
+            }
+
+            val texts = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), 0, dp(8), 0)
+            }
+            texts.addView(text(15.5f, Color.WHITE, true).apply {
+                text = t.title
+                maxLines = 2
+            })
+            val detail = text(12f, white55, false).apply {
+                text = if (t.done) "Saved" else t.detail
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                fontFeatureSettings = "tnum"
+                setPadding(0, dp(3), 0, 0)
+            }
+            transferDetail = detail
+            texts.addView(detail)
+
+            val pct = text(24f, when {
+                t.done -> Colors.GREEN
+                t.paused -> Colors.SILVER
+                else -> Color.WHITE
+            }, true).apply {
+                text = if (t.done) "Done" else pctText(t)
+                fontFeatureSettings = "tnum"
+                gravity = Gravity.END
+            }
+            percentText = pct
+
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                clipChildren = false
+                clipToPadding = false
+            }
+            row.addView(ringBox, LinearLayout.LayoutParams(dp(48), dp(48)))
+            row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(pct, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            b.addView(row)
+
+            val bar = TransferBar(context).apply {
+                color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+                doneColor = Colors.GREEN
+                active = !t.paused && !t.done
+                fraction = if (t.done) 1f else t.progress
+            }
+            transferBar = bar
+            b.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { topMargin = dp(14) })
+
+            val slot = FrameLayout(context).apply {
+                setPadding(0, dp(14), 0, 0)
+                clipChildren = false
+            }
+            val open = pillButton("Open", BtnStyle.MAIN) {
+                host.send(IslandStore.transfer?.contentIntent ?: t.contentIntent)
+            }
+            transferOpen = open
+            val fromSiphon = t.packageName == SiphonLink.PACKAGE || t.appName.equals("SIPHON", ignoreCase = true)
+            if (t.actions.isNotEmpty() && !t.done) {
+                val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                t.actions.forEachIndexed { i, (label, pi) ->
+                    val l = label.lowercase()
+                    val danger = l.contains("cancel") || l.contains("delete") || l.contains("stop")
+                    val main = l.contains("resume") || l.contains("retry") || l.contains("open") || l.contains("install")
+                    val btn = pillButton(label, when {
+                        danger -> BtnStyle.DANGER
+                        main -> BtnStyle.MAIN
+                        else -> BtnStyle.CLEAR
+                    }) {
+                        host.send(pi)
+                    }
+                    actions.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = dp(8) })
+                }
+                if (fromSiphon && SiphonLink.isInstalled(context)) {
+                    val addBtn = pillButton("Add link", BtnStyle.MAIN) {
+                        haptic()
+                        host.siphonOpenInput()
+                    }
+                    actions.addView(addBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
+                }
+                transferActions = actions
+                slot.addView(actions, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                open.visibility = View.INVISIBLE
+                slot.addView(open, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                b.addView(slot)
+            } else if (t.done && t.contentIntent != null) {
+                slot.addView(open, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                b.addView(slot)
+            }
+            col.addView(b)
+            return col
+        }
+
+        // Multi-file concurrent downloads view
         val col = card()
+        val agg = IslandStore.transferAggregateProgress(list)
+        val doneCount = list.count { it.done }
+        val activeCount = list.count { !it.done && !it.paused }
+        val allDone = doneCount == list.size
+        lastMultiDoneCount = doneCount
+        val distinctApps = list.map { it.appName }.filter { it.isNotBlank() }.distinct()
+        val sharedIcon = if (distinctApps.size == 1) list.firstOrNull { it.icon != null }?.icon else null
+        val headerAppName = if (distinctApps.size == 1) distinctApps[0] else "Downloads"
+
         val status = text(12f, when {
-            t.done -> Colors.GREEN
-            t.paused -> Colors.ORANGE
+            allDone -> Colors.GREEN
+            activeCount == 0 -> Colors.ORANGE
             else -> white70
         }, true).apply {
-            text = when {
-                t.done -> "Done"
-                t.paused -> "Paused"
-                kindIcon(t) == R.drawable.ic_apps -> "Installing"
-                kindIcon(t) == R.drawable.ic_update -> "Uploading"
-                else -> "Downloading"
-            }
+            text = multiStatusText(list.size, activeCount, doneCount)
+            fontFeatureSettings = "tnum"
         }
         transferStatus = status
-        col.addView(cameraRow(appTag(t.icon, t.appName, Colors.GRAPHITE), status, w, top))
+        col.addView(cameraRow(appTag(sharedIcon, headerAppName, Colors.GRAPHITE), status, w, top))
         val b = body()
 
-        // The ring, with the kind of file in its middle.
+        // Aggregate hero ring + multi-stream animated glyph + headline + live total percentage
         val ringBox = FrameLayout(context)
-        val ring = DoneRing(context).apply {
-            color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+        val segN = min(list.size, 4)
+        val bigRing = MultiRing(context).apply {
+            color = if (activeCount == 0 && !allDone) Colors.SILVER else Colors.INK
             doneColor = Colors.GREEN
             thickness = 0.085f
-            progress = t.progress
+            progress = agg
+            segments = FloatArray(segN) { list[it].progress }
+            segmentDone = BooleanArray(segN) { list[it].done }
         }
-        transferCardRing = ring
-        ringBox.addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        val glyph = icon(if (t.paused && !t.done) R.drawable.ic_pause else kindIcon(t), if (t.paused) Colors.SILVER else Color.WHITE)
-        transferGlyph = glyph
-        ringBox.addView(glyph, LayoutParams(dp(20), dp(20), Gravity.CENTER))
-        if (t.done) {
-            ring.complete(false)
-            glyph.alpha = 0f
+        multiCardRing = bigRing
+        ringBox.addView(bigRing, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+        val centerGlyph = MultiTransferGlyph(context).apply {
+            this.activeCount = activeCount.coerceAtLeast(1)
+            paused = activeCount == 0 && !allDone
+            done = allDone
+            color = if (activeCount == 0 && !allDone) Colors.SILVER else Color.WHITE
+            doneColor = Colors.GREEN
+            still = lowPower || animScale() <= 0f
+        }
+        multiCardGlyph = centerGlyph
+        ringBox.addView(centerGlyph, LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        if (allDone) {
+            bigRing.complete(false)
+            centerGlyph.alpha = 0f
         }
 
-        val texts = LinearLayout(context).apply {
+        val headTexts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), 0, dp(8), 0)
         }
-        texts.addView(text(15.5f, Color.WHITE, true).apply {
-            text = t.title
-            maxLines = 2
-        })
-        val detail = text(12f, white55, false).apply {
-            text = if (t.done) "Saved" else t.detail
+        val headline = text(15.5f, if (allDone) Colors.GREEN else Color.WHITE, true).apply {
+            text = multiHeadlineText(list.size, activeCount, doneCount)
+            maxLines = 1
+        }
+        transferHeadline = headline
+        headTexts.addView(headline)
+        val summaryDetail = text(12f, white55, false).apply {
+            text = multiSummaryDetail(list)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             fontFeatureSettings = "tnum"
-            setPadding(0, dp(3), 0, 0)
+            setPadding(0, dp(2), 0, 0)
         }
-        transferDetail = detail
-        texts.addView(detail)
+        transferDetail = summaryDetail
+        headTexts.addView(summaryDetail)
 
-        val pct = text(24f, when {
-            t.done -> Colors.GREEN
-            t.paused -> Colors.SILVER
+        val totalPct = text(22f, when {
+            allDone -> Colors.GREEN
+            activeCount == 0 -> Colors.SILVER
             else -> Color.WHITE
         }, true).apply {
-            text = if (t.done) "Done" else pctText(t)
+            text = if (allDone) "Done" else aggPctText(agg)
             fontFeatureSettings = "tnum"
             gravity = Gravity.END
         }
-        percentText = pct
+        percentText = totalPct
 
-        val row = LinearLayout(context).apply {
+        val heroRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            // The ring pops bigger for a moment when it's done: let it, don't slice it flat.
             clipChildren = false
             clipToPadding = false
         }
-        row.addView(ringBox, LinearLayout.LayoutParams(dp(48), dp(48)))
-        row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(pct, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        b.addView(row)
+        heroRow.addView(ringBox, LinearLayout.LayoutParams(dp(48), dp(48)))
+        heroRow.addView(headTexts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        heroRow.addView(totalPct, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        b.addView(heroRow)
 
-        val bar = TransferBar(context).apply {
-            color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+        val aggBar = TransferBar(context).apply {
+            color = if (activeCount == 0 && !allDone) Colors.SILVER else Colors.INK
             doneColor = Colors.GREEN
-            active = !t.paused && !t.done
-            fraction = if (t.done) 1f else t.progress
+            active = activeCount > 0 && !allDone
+            fraction = if (allDone) 1f else agg
         }
-        transferBar = bar
-        b.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { topMargin = dp(14) })
+        transferBar = aggBar
+        b.addView(aggBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(12) })
 
-        // The app's buttons, and an Open button waiting in the same spot for when it's done.
-        val slot = FrameLayout(context).apply {
-            setPadding(0, dp(14), 0, 0)
-            clipChildren = false
+        // Per-file live progress list
+        val rowsCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        // Opens what the app says (once done, usually the file itself).
-        val open = pillButton("Open", BtnStyle.MAIN) {
-            host.send(IslandStore.transfer?.contentIntent ?: t.contentIntent)
-        }
-        transferOpen = open
-        if (t.actions.isNotEmpty() && !t.done) {
-            val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-            t.actions.forEachIndexed { i, (label, pi) ->
-                val l = label.lowercase()
-                val danger = l.contains("cancel") || l.contains("delete") || l.contains("stop")
-                val main = l.contains("resume") || l.contains("retry") || l.contains("open") || l.contains("install")
-                val btn = pillButton(label, when {
-                    danger -> BtnStyle.DANGER
-                    main -> BtnStyle.MAIN
-                    else -> BtnStyle.CLEAR
-                }) {
-                    host.send(pi)
+        list.forEachIndexed { idx, item ->
+            val rowCard = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(11), dp(9), dp(11), dp(9))
+                background = GradientDrawable().apply {
+                    setColor(Color.rgb(20, 20, 22))
+                    cornerRadius = dpf(14f)
                 }
-                actions.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = dp(8) })
+                if (item.contentIntent != null) {
+                    setOnClickListener {
+                        haptic()
+                        host.send(item.contentIntent)
+                    }
+                }
             }
-            transferActions = actions
-            slot.addView(actions, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            open.visibility = View.INVISIBLE
-            slot.addView(open, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            b.addView(slot)
-        } else if (t.done && t.contentIntent != null) {
-            slot.addView(open, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-            b.addView(slot)
+            val topLine = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val miniRing = DoneRing(context).apply {
+                color = if (item.paused && !item.done) Colors.SILVER else Colors.INK
+                doneColor = Colors.GREEN
+                thickness = 0.14f
+                progress = if (item.done) 1f else item.progress
+            }
+            if (item.done) miniRing.complete(false)
+            topLine.addView(miniRing, LinearLayout.LayoutParams(dp(20), dp(20)))
+
+            val meta = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(9), 0, dp(8), 0)
+            }
+            meta.addView(text(13f, Color.WHITE, true).apply {
+                text = item.title
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            val rowDet = text(11f, if (item.done) Colors.GREEN else white55, false).apply {
+                text = multiRowDetail(item)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                fontFeatureSettings = "tnum"
+                setPadding(0, dp(1), 0, 0)
+            }
+            meta.addView(rowDet)
+            topLine.addView(meta, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            val rowPct = text(12f, when {
+                item.done -> Colors.GREEN
+                item.paused -> Colors.SILVER
+                else -> Color.WHITE
+            }, true).apply {
+                text = if (item.done) "Done" else pctText(item)
+                fontFeatureSettings = "tnum"
+            }
+            topLine.addView(rowPct, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            // Quick inline action button (Pause / Resume / Cancel) if the app exposes one.
+            val quickAction = if (!item.done) item.actions.firstOrNull() else null
+            if (quickAction != null) {
+                val lbl = quickAction.first.lowercase()
+                val glyphRes = when {
+                    lbl.contains("resume") || lbl.contains("play") -> R.drawable.ic_play
+                    lbl.contains("cancel") || lbl.contains("stop") -> R.drawable.ic_close
+                    else -> R.drawable.ic_pause
+                }
+                val btn = ImageView(context).apply {
+                    setImageResource(glyphRes)
+                    setColorFilter(Color.WHITE)
+                    setPadding(dp(5), dp(5), dp(5), dp(5))
+                    background = HaloButtons.background(BtnStyle.CLEAR, dpf(11f))
+                    setOnClickListener {
+                        haptic()
+                        host.send(quickAction.second)
+                    }
+                }
+                topLine.addView(btn, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginStart = dp(8) })
+            }
+            rowCard.addView(topLine, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            val miniBar = TransferBar(context).apply {
+                color = if (item.paused && !item.done) Colors.SILVER else Colors.INK
+                doneColor = Colors.GREEN
+                active = !item.paused && !item.done
+                fraction = if (item.done) 1f else item.progress
+            }
+            rowCard.addView(miniBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)).apply { topMargin = dp(7) })
+
+            multiRows[item.key] = MultiRowRef(miniRing, miniBar, rowPct, rowDet, item.done)
+            rowsCol.addView(rowCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                if (idx > 0) topMargin = dp(6)
+            })
         }
+
+        rowsCol.measure(
+            MeasureSpec.makeMeasureSpec((w - dp(36)).coerceAtLeast(dp(120)), MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+        )
+        val rowsScrollH = min(rowsCol.measuredHeight, dp(216))
+        val rowsScroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(rowsCol, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        b.addView(rowsScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowsScrollH).apply {
+            topMargin = dp(12)
+        })
+
+        // Companion SIPHON quick footer when SIPHON is downloading or installed alongside downloads.
+        val hasSiphon = list.any { it.packageName == SiphonLink.PACKAGE || it.appName.equals("SIPHON", ignoreCase = true) }
+        if (hasSiphon && SiphonLink.isInstalled(context)) {
+            val footer = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val addBtn = pillButton("Add link", BtnStyle.MAIN) {
+                haptic()
+                host.siphonOpenInput()
+            }
+            val openAppBtn = pillButton("Open SIPHON", BtnStyle.CLEAR) {
+                haptic()
+                host.openSiphonApp()
+            }
+            footer.addView(addBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            footer.addView(openAppBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
+            b.addView(footer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(12)
+            })
+        }
+
         col.addView(b)
         return col
     }
@@ -3965,23 +4571,85 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             spaced(text(12f, white70, true).apply { text = "SIPHON" }, 6),
         )
         if (s.stage == SiphonStage.INPUT) {
+            val rightGroup = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val liveCount = maxOf(s.activeCount, IslandStore.transfers.count { !it.done })
+            val activeTag = text(11.5f, Color.WHITE, true).apply {
+                text = if (liveCount > 0) "$liveCount active" else ""
+                visibility = if (liveCount > 0) View.VISIBLE else View.GONE
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = HaloButtons.background(BtnStyle.CLEAR, dpf(12f))
+                setOnClickListener {
+                    haptic()
+                    host.siphonShowDownloads()
+                }
+            }
+            siphonActiveTag = activeTag
+            rightGroup.addView(activeTag, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            })
             val closeBtn = text(12f, white70, true).apply {
                 text = "Close"
-                setPadding(dp(8), dp(4), dp(4), dp(4))
+                setPadding(dp(6), dp(4), dp(4), dp(4))
                 setOnClickListener {
                     haptic()
                     host.siphonClose()
                 }
             }
-            col.addView(cameraRow(tag, closeBtn, w, top))
+            rightGroup.addView(closeBtn)
+            col.addView(cameraRow(tag, rightGroup, w, top))
             val b = body()
             b.addView(text(17f, Color.WHITE, true).apply {
-                text = "Paste your link"
+                text = "Inspect a link"
             })
             b.addView(text(12f, white55, false).apply {
-                text = "Inspect any video or file and send it to SIPHON"
+                text = "Extract video, GIF, audio or files straight into SIPHON"
                 setPadding(0, dp(3), 0, dp(12))
             })
+
+            // Smart clipboard suggestion when a link is already copied.
+            val clipLink = clipboardUrl()
+            if (!clipLink.isNullOrBlank() && clipLink != s.url) {
+                val clipRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                    background = GradientDrawable().apply {
+                        setColor(Color.rgb(22, 22, 24))
+                        cornerRadius = dpf(14f)
+                    }
+                    HaloButtons.react(this, null, { hapticsEnabled }, depth = 0.96f)
+                    setOnClickListener {
+                        haptic()
+                        host.siphonInspect(clipLink)
+                    }
+                }
+                val clipMeta = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                clipMeta.addView(text(12.5f, Color.WHITE, true).apply {
+                    text = "Inspect copied link"
+                    maxLines = 1
+                })
+                clipMeta.addView(text(11f, white55, false).apply {
+                    text = hostLabel(clipLink)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, dp(1), 0, 0)
+                })
+                clipRow.addView(clipMeta, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                clipRow.addView(text(11.5f, Color.BLACK, true).apply {
+                    text = "Go"
+                    setPadding(dp(11), dp(5), dp(11), dp(5))
+                    background = HaloButtons.background(BtnStyle.MAIN, dpf(12f))
+                })
+                b.addView(clipRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                })
+            }
+
             if (!s.error.isNullOrBlank()) {
                 val err = text(12f, Color.rgb(255, 138, 128), false).apply {
                     text = s.error
@@ -4060,17 +4728,38 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             return col
         }
 
-        // SiphonStage.RESULTS: redesigned dropdown with hero video thumbnail, 2-column quality grid, and WiFi / data actions.
+        // SiphonStage.RESULTS: animated hero preview with shimmer, media kind summary, 2-column quality grid, and WiFi / data actions.
         val res = s.result
+        val resultsRight = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val liveCount = maxOf(s.activeCount, IslandStore.transfers.count { !it.done })
+        if (liveCount > 0) {
+            val activeTag = text(11f, Color.WHITE, true).apply {
+                text = "$liveCount active"
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = HaloButtons.background(BtnStyle.CLEAR, dpf(12f))
+                setOnClickListener {
+                    haptic()
+                    host.siphonShowDownloads()
+                }
+            }
+            siphonActiveTag = activeTag
+            resultsRight.addView(activeTag, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            })
+        }
         val newLinkBtn = text(12f, white70, true).apply {
             text = "New link"
-            setPadding(dp(8), dp(4), dp(4), dp(4))
+            setPadding(dp(6), dp(4), dp(4), dp(4))
             setOnClickListener {
                 haptic()
                 host.siphonBackToInput()
             }
         }
-        col.addView(cameraRow(tag, newLinkBtn, w, top))
+        resultsRight.addView(newLinkBtn)
+        col.addView(cameraRow(tag, resultsRight, w, top))
         val b = body()
         if (res == null) {
             b.addView(text(13f, white70, false).apply { text = "Nothing found yet" })
@@ -4083,12 +4772,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         )
         siphonLastSelected = s.selectedIndex
         val showHero = s.thumb != null || (!res.thumbnailUrl.isNullOrBlank() && !res.isDirectFile)
+        val kindSummary = formats.map {
+            when (it.mediaKind.uppercase()) {
+                "GIF" -> "GIF"
+                "AUDIO" -> "Audio"
+                "IMAGE" -> "Image"
+                "VIDEO" -> "Video"
+                else -> "File"
+            }
+        }.distinct().joinToString(", ")
 
         if (showHero) {
             val heroR = dpf(20f)
             val hero = FrameLayout(context).apply {
                 background = GradientDrawable().apply {
-                    setColor(Color.argb(95, 28, 28, 32))
+                    setColor(Color.rgb(20, 20, 22))
                     cornerRadius = heroR
                 }
                 outlineProvider = object : ViewOutlineProvider() {
@@ -4106,12 +4804,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 } else {
                     scaleType = ImageView.ScaleType.CENTER_INSIDE
                     setImageResource(R.drawable.ic_download)
-                    setColorFilter(Color.argb(120, 255, 255, 255))
+                    setColorFilter(Color.argb(90, 255, 255, 255))
                     setPadding(dp(44), dp(44), dp(44), dp(44))
                 }
             }
             siphonThumbImage = thumbView
             hero.addView(thumbView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+
+            if (s.thumb == null && animScale() > 0f && !lowPower) {
+                val shimmer = ShimmerBandView(context)
+                siphonShimmer = shimmer
+                hero.addView(shimmer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            }
 
             val scrim = View(context).apply {
                 background = GradientDrawable(
@@ -4119,13 +4823,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     intArrayOf(
                         Color.argb(30, 0, 0, 0),
                         Color.argb(85, 0, 0, 0),
-                        Color.argb(228, 0, 0, 0),
+                        Color.argb(232, 0, 0, 0),
                     ),
                 )
             }
             hero.addView(scrim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-            // Top-right frosted badge showing site or format count.
             val topChipLabel = when {
                 res.site.isNotBlank() -> res.site
                 formats.size > 1 -> "${formats.size} options"
@@ -4135,7 +4838,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 text = topChipLabel
                 setPadding(dp(9), dp(4), dp(9), dp(4))
                 background = GradientDrawable().apply {
-                    setColor(Color.argb(145, 0, 0, 0))
+                    setColor(Color.argb(165, 0, 0, 0))
                     cornerRadius = dpf(10f)
                 }
             }
@@ -4144,7 +4847,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 marginEnd = dp(10)
             })
 
-            // Bottom overlay: crisp video title + duration pill.
             val bottomOverlay = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.BOTTOM
@@ -4160,8 +4862,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 setShadowLayer(dpf(4f), 0f, dpf(1f), Color.argb(180, 0, 0, 0))
             })
             val subInfo = ArrayList<String>()
-            if (formats.size > 1) subInfo += "${formats.size} qualities found"
-            else subInfo += "Ready to download"
+            if (formats.size > 1) subInfo += "${formats.size} options"
+            if (kindSummary.isNotBlank()) subInfo += kindSummary
             titleBlock.addView(text(11f, white70, false).apply {
                 text = subInfo.joinToString(" · ")
                 setPadding(0, dp(2), 0, 0)
@@ -4174,7 +4876,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     fontFeatureSettings = "tnum"
                     setPadding(dp(8), dp(3), dp(8), dp(3))
                     background = GradientDrawable().apply {
-                        setColor(Color.argb(175, 0, 0, 0))
+                        setColor(Color.argb(185, 0, 0, 0))
                         cornerRadius = dpf(8f)
                     }
                 }
@@ -4184,11 +4886,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             hero.addView(bottomOverlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
-            // Subtle glass rim inside the thumbnail card.
             val border = View(context).apply {
                 background = GradientDrawable().apply {
                     setColor(Color.TRANSPARENT)
-                    setStroke(dp(1), Color.argb(46, 255, 255, 255))
+                    setStroke(dp(1), Color.argb(40, 255, 255, 255))
                     cornerRadius = heroR
                 }
             }
@@ -4218,7 +4919,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val subParts = ArrayList<String>()
             if (res.site.isNotBlank()) subParts += res.site
             if (res.formattedDuration.isNotBlank()) subParts += res.formattedDuration
-            if (res.isDirectFile) subParts += "Direct file"
+            if (kindSummary.isNotBlank()) subParts += kindSummary
             if (subParts.isNotEmpty()) {
                 metaCol.addView(text(11.5f, white55, false).apply {
                     text = subParts.joinToString(" · ")
@@ -4249,7 +4950,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             })
         }
 
-        // Compact 2-column quality & size picker (single wide tile if only 1 option).
+        // Compact 2-column quality & media kind picker (single wide tile if only 1 option).
         val formatsGrid = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -4267,8 +4968,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 ellipsize = android.text.TextUtils.TruncateAt.END
             }
             val detailParts = ArrayList<String>()
+            val kindTag = fmt.mediaKind.uppercase()
+            if (kindTag == "GIF" || kindTag == "AUDIO" || kindTag == "IMAGE") detailParts += kindTag
+            if (fmt.ext.isNotBlank() && !detailParts.contains(fmt.ext.uppercase())) detailParts += fmt.ext.uppercase()
             if (fmt.formattedSize.isNotBlank()) detailParts += fmt.formattedSize
-            if (fmt.ext.isNotBlank()) detailParts += fmt.ext.uppercase()
             val detailText = if (detailParts.isNotEmpty()) detailParts.joinToString(" · ") else "Auto"
             val sizeView = text(11f, if (picked) Color.argb(175, 0, 0, 0) else white70, true).apply {
                 text = detailText
@@ -4281,7 +4984,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             tile.addView(sizeView)
             HaloButtons.react(tile, null, { hapticsEnabled }, depth = 0.95f)
             tile.setOnClickListener {
+                haptic()
                 host.siphonSelectFormat(idx)
+            }
+            if (animScale() > 0f && idx < 6) {
+                tile.alpha = 0f
+                tile.translationY = dpf(8f)
+                tile.animate().alpha(1f).translationY(0f)
+                    .setStartDelay(55L + idx * 24L).setDuration(230L)
+                    .setInterpolator(android.view.animation.OvershootInterpolator(1.3f)).start()
             }
             siphonFormatViews += Triple(tile, titleView, sizeView)
             return tile
@@ -4315,7 +5026,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             MeasureSpec.makeMeasureSpec((w - dp(36)).coerceAtLeast(dp(120)), MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
         )
-        val scrollH = min(formatsGrid.measuredHeight, dp(140))
+        val scrollH = min(formatsGrid.measuredHeight, dp(144))
         val formatsScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -4323,12 +5034,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         b.addView(formatsScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollH))
 
+        val pickedFmt = formats.getOrNull(s.selectedIndex) ?: formats[0]
         val actionsCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val wifiBtn = pillButton("Download over WiFi", BtnStyle.MAIN) {
+        val wifiBtn = pillButton(siphonDownloadLabel(pickedFmt), BtnStyle.MAIN) {
             host.siphonDownload(wifiOnly = true)
         }
+        siphonWifiBtn = wifiBtn
         val dataBtn = pillButton("Download over data anyway", BtnStyle.CLEAR) {
             host.siphonDownload(wifiOnly = false)
         }

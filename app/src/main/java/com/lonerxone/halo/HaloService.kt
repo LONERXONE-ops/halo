@@ -775,7 +775,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
             // Halo Launcher's own player is on screen: the island steps back so only one shows.
             IslandStore.music?.takeIf { p.getBoolean(Prefs.MUSIC, true) && !launcherShowsMusic }?.let { add(IslandView.Content.Music(it)) }
             IslandStore.nav?.takeIf { p.getBoolean(Prefs.NAV, true) }?.let { add(IslandView.Content.Nav(it)) }
-            IslandStore.transfer?.takeIf { p.getBoolean(Prefs.TRANSFERS, true) }?.let { add(IslandView.Content.Transfer(it)) }
+            IslandStore.transfers.takeIf { it.isNotEmpty() && p.getBoolean(Prefs.TRANSFERS, true) }?.let { add(IslandView.Content.Transfer(it)) }
             // The flashlight shows for a moment, then the island settles back into the
             // camera; it stays one tap away as a chip in the notification center.
             val torchAge = android.os.SystemClock.uptimeMillis() - IslandStore.torchSince
@@ -877,7 +877,14 @@ class HaloService : AccessibilityService(), IslandView.Host {
         is IslandView.Content.Music -> IslandView.Bubble("m", c.info.art ?: c.info.appIcon, R.drawable.ic_note, c.info.accent, -1f, onHold = { openMusicApp(c.info) }) { bringForward("m") }
         is IslandView.Content.Call -> IslandView.Bubble("c", null, R.drawable.ic_call, Colors.GREEN, -1f, onHold = { send(c.call.contentIntent) }) { bringForward("c") }
         is IslandView.Content.Timer -> IslandView.Bubble("t", null, R.drawable.ic_timer, Colors.INK, -1f, onHold = { send(c.timer.contentIntent) }) { bringForward("t") }
-        is IslandView.Content.Transfer -> IslandView.Bubble("d", c.transfer.icon, R.drawable.ic_download, Colors.INK, max(0f, c.transfer.progress), onHold = { send(c.transfer.contentIntent) }) { bringForward("d") }
+        is IslandView.Content.Transfer -> IslandView.Bubble(
+            "d",
+            c.transfer.icon,
+            R.drawable.ic_download,
+            Colors.INK,
+            max(0f, IslandStore.transferAggregateProgress(c.transfers)),
+            onHold = { send(c.transfer.contentIntent) },
+        ) { bringForward("d") }
         is IslandView.Content.Nav -> IslandView.Bubble("g", c.nav.arrow, R.drawable.ic_nav, Colors.GREEN, -1f, onHold = { send(c.nav.contentIntent) }) { bringForward("g") }
         is IslandView.Content.Torch -> IslandView.Bubble("f", null, R.drawable.ic_flashlight, Colors.INK, -1f, onHold = { torchOff() }) { torchOff() }
         is IslandView.Content.Rec -> IslandView.Bubble("r", null, R.drawable.ic_record, Colors.RED, -1f, onHold = { recStop() }) { bringForward("r") }
@@ -1095,7 +1102,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
             "siphon" -> {
                 if (SiphonLink.isInstalled(this)) {
                     island?.transformPanelToSiphon()
-                    IslandStore.setSiphon(SiphonInfo(IslandStore.nextId(), SiphonStage.INPUT))
+                    siphonOpenInput()
                 }
             }
             "dnd" -> if (nm.isNotificationPolicyAccessGranted) {
@@ -1472,6 +1479,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
                         selectedIndex = 0,
                         error = null,
                         thumb = fastThumb,
+                        activeCount = maxOf(res.activeCount, IslandStore.transfers.count { !it.done }),
                     )
                 )
                 if (fastThumb == null && !thumbUrl.isNullOrBlank()) {
@@ -1511,9 +1519,23 @@ class HaloService : AccessibilityService(), IslandView.Host {
                 val latest = IslandStore.siphon
                 if (latest == null || latest.id != id) return@post
                 if (res.ok) {
-                    val shortStatus = if (res.message.contains("waitlist", ignoreCase = true)) "Queued" else "Sent"
-                    IslandStore.setSiphon(null)
-                    IslandStore.showPop("SIPHON", shortStatus, Colors.INK, R.drawable.ic_download, 2_800L, "saved")
+                    val waitlisted = res.message.contains("waitlist", ignoreCase = true)
+                    val alreadyDownloading = IslandStore.transfers.any { !it.done }
+                    main.postDelayed({
+                        val current = IslandStore.siphon
+                        if (current == null || current.id != id) return@postDelayed
+                        IslandStore.setSiphon(null)
+                        if (waitlisted) {
+                            IslandStore.showPop("SIPHON", "Waitlisted", Colors.INK, R.drawable.ic_download, 2_400L, "saved")
+                        } else if (alreadyDownloading) {
+                            // Hand off directly from green SENDING pill into the live Multi-Download island!
+                            focus = "d"
+                            push()
+                        } else {
+                            focus = "d"
+                            IslandStore.showPop("SIPHON", "Starting", Colors.GREEN, R.drawable.ic_download, 1_100L, "saved")
+                        }
+                    }, 340L)
                 } else {
                     IslandStore.setSiphon(latest.copy(stage = SiphonStage.RESULTS, error = res.message))
                 }
@@ -1521,9 +1543,52 @@ class HaloService : AccessibilityService(), IslandView.Host {
         }
     }
 
+    override fun siphonOpenInput() {
+        if (!SiphonLink.isInstalled(this)) return
+        val localActive = IslandStore.transfers.count { !it.done }
+        val id = IslandStore.nextId()
+        IslandStore.setSiphon(SiphonInfo(id = id, stage = SiphonStage.INPUT, activeCount = localActive))
+        if (localActive == 0) {
+            siphonIo.execute {
+                val remoteActive = SiphonLink.activeCount(this)
+                if (remoteActive > 0) {
+                    main.post {
+                        val cur = IslandStore.siphon
+                        if (cur != null && cur.id == id && cur.stage == SiphonStage.INPUT) {
+                            IslandStore.setSiphon(cur.copy(activeCount = remoteActive))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun siphonShowDownloads() {
+        setInputFocus(false)
+        IslandStore.setSiphon(null)
+        if (IslandStore.transfers.isNotEmpty()) {
+            focus = "d"
+            island?.expandNext = true
+            push()
+        } else {
+            SiphonLink.openSiphon(this)
+        }
+    }
+
+    override fun openSiphonApp() {
+        SiphonLink.openSiphon(this)
+    }
+
     override fun siphonBackToInput() {
         val cur = IslandStore.siphon ?: return
-        IslandStore.setSiphon(SiphonInfo(id = cur.id, stage = SiphonStage.INPUT, url = cur.url))
+        IslandStore.setSiphon(
+            SiphonInfo(
+                id = cur.id,
+                stage = SiphonStage.INPUT,
+                url = cur.url,
+                activeCount = maxOf(cur.activeCount, IslandStore.transfers.count { !it.done }),
+            )
+        )
     }
 
     override fun siphonClose() {

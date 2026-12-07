@@ -153,11 +153,11 @@ class HaloNotificationListener : NotificationListenerService() {
         }
         refresh()
         refreshCount()
-        // Pick up a call or media notification that was already showing.
+        // Pick up a call, media, or ongoing transfer notification that was already showing.
         try {
             activeNotifications?.forEach { sbn ->
                 mediaToken(sbn.notification)?.let { adopt(it) }
-                if (isCall(sbn)) handleCall(sbn)
+                if (isCall(sbn)) handleCall(sbn) else handleOngoing(sbn)
             }
         } catch (_: Exception) {
         }
@@ -226,9 +226,9 @@ class HaloNotificationListener : NotificationListenerService() {
         IslandStore.rec?.let { if (!it.own && it.key == sbn.key) IslandStore.setRec(null) }
         if (IslandStore.nav?.key == sbn.key) IslandStore.setNav(null)
         // Removed right at the end (most apps swap in a "Complete" notice): that's a finish, not a cancel.
-        IslandStore.transfer?.let { t ->
-            if (t.key == sbn.key && !t.done) {
-                if (t.progress >= 0.97f) IslandStore.finishTransfer() else IslandStore.setTransfer(null)
+        IslandStore.transferByKey(sbn.key)?.let { t ->
+            if (!t.done) {
+                if (t.progress >= 0.96f) IslandStore.finishTransfer(sbn.key) else IslandStore.removeTransfer(sbn.key)
             }
         }
     }
@@ -633,7 +633,8 @@ class HaloNotificationListener : NotificationListenerService() {
             }
         }
 
-        // Downloads, uploads and installs
+        // Downloads, uploads and installs (supports multiple concurrent files)
+        if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return false
         val max = ex.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
         val prog = ex.getInt(Notification.EXTRA_PROGRESS, 0)
         val indeterminate = ex.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
@@ -642,10 +643,10 @@ class HaloNotificationListener : NotificationListenerService() {
         val sayPaused = Regex("\\b(paused|waiting for (network|wi-?fi)|queued)\\b", RegexOption.IGNORE_CASE).containsMatchIn("$title $text") ||
             (actionTitles.any { it.contains("resume") } && actionTitles.none { it.contains("pause") })
         // A paused download often stops being "ongoing"; it's still the same download.
-        if (hasBar && (sbn.isOngoing || (sayPaused && IslandStore.transfer?.key == sbn.key))) {
+        if (hasBar && (sbn.isOngoing || (sayPaused && IslandStore.hasTransfer(sbn.key)))) {
             if (!prefs.getBoolean(Prefs.TRANSFERS, true)) return true
             val sub = ex.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
-            IslandStore.setTransfer(
+            IslandStore.upsertTransfer(
                 TransferInfo(
                     key = sbn.key,
                     title = title.ifEmpty { text.ifEmpty { "Downloading" } },
@@ -656,14 +657,15 @@ class HaloNotificationListener : NotificationListenerService() {
                     detail = listOf(if (title.isNotEmpty()) text else "", sub).filter { it.isNotEmpty() }.distinct().joinToString(" · "),
                     paused = sayPaused,
                     actions = n.actions?.filter { it.actionIntent != null && !it.title.isNullOrBlank() }?.take(3)?.map { it.title.toString() to it.actionIntent }.orEmpty(),
+                    packageName = pkg,
                 ),
             )
             return true
         }
         // A transfer that just finished turns into a normal notification.
-        if (IslandStore.transfer?.key == sbn.key) {
+        if (IslandStore.hasTransfer(sbn.key)) {
             // The ring turns into a tick on the island (no separate "Done" pop).
-            IslandStore.finishTransfer(sbn.notification.contentIntent)
+            IslandStore.finishTransfer(sbn.key, sbn.notification.contentIntent)
             return true
         }
         return false

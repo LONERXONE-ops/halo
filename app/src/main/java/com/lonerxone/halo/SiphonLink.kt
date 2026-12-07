@@ -21,6 +21,8 @@ object SiphonLink {
         val sizeBytes: Long,
         val formattedSize: String,
         val isAudioOnly: Boolean,
+        val isGif: Boolean = false,
+        val mediaKind: String = "VIDEO",
     )
 
     data class InspectResult(
@@ -34,6 +36,7 @@ object SiphonLink {
         val formattedDuration: String = "",
         val isDirectFile: Boolean = false,
         val isWifi: Boolean = false,
+        val activeCount: Int = 0,
         val formats: List<FormatOption> = emptyList(),
     )
 
@@ -70,6 +73,7 @@ object SiphonLink {
                 formattedDuration = reply.getString("formattedDuration").orEmpty(),
                 isDirectFile = reply.getBoolean("isDirectFile", false),
                 isWifi = reply.getBoolean("isWifi", false),
+                activeCount = reply.getInt("activeCount", 0),
                 formats = formats,
             )
         } catch (e: Exception) {
@@ -114,6 +118,16 @@ object SiphonLink {
         }
     }
 
+    fun activeCount(context: Context): Int {
+        if (!isInstalled(context)) return 0
+        return try {
+            val reply = context.contentResolver.call(BRIDGE_URI, "ping", null, null)
+            reply?.getInt("activeCount", 0) ?: 0
+        } catch (_: Exception) {
+            0
+        }
+    }
+
     fun openSiphon(context: Context) {
         try {
             val launch = context.packageManager.getLaunchIntentForPackage(PACKAGE) ?: return
@@ -129,13 +143,30 @@ object SiphonLink {
             val arr = JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val formatId = o.optString("formatId", "best")
+                val label = o.optString("label", "Best quality")
+                val ext = o.optString("ext", "mp4")
+                val isAudio = o.optBoolean("isAudioOnly", false)
+                val lowerExt = ext.lowercase()
+                val isGif = o.optBoolean("isGif", lowerExt == "gif" || formatId.startsWith("gif:") || label.contains("gif", ignoreCase = true))
+                val kind = o.optString("mediaKind", "").ifBlank {
+                    when {
+                        isGif -> "GIF"
+                        isAudio || lowerExt in setOf("mp3", "m4a", "aac", "opus", "ogg", "flac", "wav") -> "AUDIO"
+                        lowerExt in setOf("jpg", "jpeg", "png", "webp", "avif", "heic") || formatId.startsWith("img:") -> "IMAGE"
+                        lowerExt in setOf("mp4", "mkv", "webm", "mov", "m4v", "ts") || formatId.startsWith("vid:") -> "VIDEO"
+                        else -> "FILE"
+                    }
+                }
                 FormatOption(
-                    formatId = o.optString("formatId", "best"),
-                    label = o.optString("label", "Best quality"),
-                    ext = o.optString("ext", "mp4"),
+                    formatId = formatId,
+                    label = label,
+                    ext = ext,
                     sizeBytes = o.optLong("sizeBytes", 0L),
                     formattedSize = o.optString("formattedSize", ""),
-                    isAudioOnly = o.optBoolean("isAudioOnly", false),
+                    isAudioOnly = isAudio,
+                    isGif = isGif,
+                    mediaKind = kind,
                 )
             }
         } catch (_: Exception) {

@@ -1037,3 +1037,488 @@ class TransferBar(context: Context) : View(context) {
         }
     }
 }
+
+/**
+ * Animated download output glyph: a crisp arrow gliding into a tray for a
+ * single file, or staggered cascading download chevrons with side data streams
+ * when multiple files download concurrently. Pure monochrome white, turning
+ * green on completion.
+ */
+class MultiTransferGlyph(context: Context) : View(context) {
+    var activeCount: Int = 1
+        set(v) {
+            field = v.coerceAtLeast(1)
+            invalidate()
+        }
+    var paused: Boolean = false
+        set(v) {
+            field = v
+            invalidate()
+        }
+    var done: Boolean = false
+        set(v) {
+            field = v
+            invalidate()
+        }
+    var color: Int = Color.WHITE
+        set(v) {
+            field = v
+            invalidate()
+        }
+    var doneColor: Int = Color.rgb(52, 199, 89)
+    var still: Boolean = false
+
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val path = android.graphics.Path()
+
+    override fun onDraw(c: Canvas) {
+        val s = min(width, height).toFloat()
+        if (s <= 0f) return
+        val cx = width / 2f
+        val cy = height / 2f
+        val sw = max(1.6f * resources.displayMetrics.density, s * 0.115f)
+        stroke.strokeWidth = sw
+
+        if (done) {
+            stroke.color = doneColor
+            stroke.alpha = 255
+            path.reset()
+            path.moveTo(cx - s * 0.25f, cy + s * 0.02f)
+            path.lineTo(cx - s * 0.06f, cy + s * 0.20f)
+            path.lineTo(cx + s * 0.27f, cy - s * 0.17f)
+            c.drawPath(path, stroke)
+            return
+        }
+
+        if (paused) {
+            stroke.color = color
+            stroke.alpha = 210
+            val dx = s * 0.15f
+            val h = s * 0.26f
+            c.drawLine(cx - dx, cy - h, cx - dx, cy + h, stroke)
+            c.drawLine(cx + dx, cy - h, cx + dx, cy + h, stroke)
+            return
+        }
+
+        val now = SystemClock.uptimeMillis()
+        val streams = activeCount.coerceIn(1, 3)
+        val period = if (streams > 1) 1050L else 1250L
+        val basePhase = if (still) 0.5f else (now % period) / period.toFloat()
+
+        // Base receiver tray at the bottom, brightening slightly as a chevron arrives.
+        val trayY = cy + s * 0.34f
+        val trayHalf = s * if (streams > 1) 0.34f else 0.28f
+        val impact = if (still) 0f else (sin(basePhase * Math.PI * 2.0 * streams).toFloat() * 0.5f + 0.5f)
+        stroke.color = color
+        stroke.alpha = (165 + (80 * impact).toInt()).coerceIn(0, 255)
+        path.reset()
+        path.moveTo(cx - trayHalf, trayY - s * 0.06f)
+        path.lineTo(cx - trayHalf, trayY)
+        path.lineTo(cx + trayHalf, trayY)
+        path.lineTo(cx + trayHalf, trayY - s * 0.06f)
+        c.drawPath(path, stroke)
+
+        if (streams == 1) {
+            val ease = basePhase * basePhase * (3f - 2f * basePhase)
+            val travel = s * 0.36f
+            val tipY = cy - s * 0.16f + travel * ease
+            val alpha = (sin(basePhase * Math.PI).toFloat().coerceIn(0.22f, 1f) * 255f).toInt()
+            stroke.alpha = alpha
+            val stemTop = (tipY - s * 0.30f).coerceAtLeast(cy - s * 0.40f)
+            c.drawLine(cx, stemTop, cx, tipY, stroke)
+            val wing = s * 0.20f
+            path.reset()
+            path.moveTo(cx - wing, tipY - wing * 0.9f)
+            path.lineTo(cx, tipY)
+            path.lineTo(cx + wing, tipY - wing * 0.9f)
+            c.drawPath(path, stroke)
+        } else {
+            // Layered cascading multi-file chevrons + side packet dots.
+            val topY = cy - s * 0.36f
+            val botY = trayY - s * 0.11f
+            val wing = s * 0.22f
+            for (i in 0 until streams) {
+                val ph = (basePhase + i.toFloat() / streams) % 1f
+                val alphaF = sin(ph * Math.PI).toFloat().coerceIn(0f, 1f)
+                val y = topY + (botY - topY) * ph
+                val sc = 0.78f + 0.22f * alphaF
+                stroke.alpha = (alphaF * 255f).toInt().coerceIn(0, 255)
+                path.reset()
+                path.moveTo(cx - wing * sc, y - wing * 0.75f * sc)
+                path.lineTo(cx, y)
+                path.lineTo(cx + wing * sc, y - wing * 0.75f * sc)
+                c.drawPath(path, stroke)
+            }
+            dot.color = color
+            val dotR = max(1.1f * resources.displayMetrics.density, s * 0.055f)
+            for (side in -1..1 step 2) {
+                val ph = (basePhase + if (side < 0) 0.18f else 0.64f) % 1f
+                val dy = topY + (botY - topY) * ph
+                dot.alpha = (sin(ph * Math.PI).toFloat().coerceIn(0f, 1f) * 190f).toInt()
+                c.drawCircle(cx + side * s * 0.34f, dy, dotR, dot)
+            }
+        }
+
+        if (!still && isShown) postInvalidateOnAnimation()
+    }
+}
+
+/**
+ * Multi-file progress ring: smooth gliding aggregate outer arc with a bright
+ * leading dot, plus inner segmented per-file orbit arcs when multiple files
+ * download together (each inner segment lights up green as its file completes).
+ * Plays an outward ripple pulse whenever any file completes, and blooms into
+ * the signature green tick when the entire batch finishes.
+ */
+class MultiRing(context: Context) : View(context) {
+    var color: Int = Color.WHITE
+        set(v) {
+            field = v
+            invalidate()
+        }
+    var doneColor: Int = Color.rgb(52, 199, 89)
+    var thickness: Float = 0.125f
+
+    var progress: Float = 0f
+        set(v) {
+            field = v
+            if (shownProgress < 0f && v >= 0f) shownProgress = v
+            invalidate()
+        }
+
+    var segments: FloatArray = FloatArray(0)
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    var segmentDone: BooleanArray = BooleanArray(0)
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    private var shownProgress = -1f
+    private var lastT = 0L
+    private var t = 0f
+    private var anim: android.animation.ValueAnimator? = null
+    private var pulseT = 1f
+    private var pulseAnim: android.animation.ValueAnimator? = null
+
+    private val d = resources.displayMetrics.density
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val inner = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val disc = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.WHITE
+    }
+    private val ripple = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val oval = RectF()
+    private val innerOval = RectF()
+    private val full = android.graphics.Path()
+    private val part = android.graphics.Path()
+    private val pm = android.graphics.PathMeasure()
+    private val pop = android.view.animation.OvershootInterpolator(2f)
+
+    val done get() = t >= 1f
+
+    fun pulseFileDone() {
+        pulseAnim?.cancel()
+        pulseAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 560L
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            addUpdateListener {
+                pulseT = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    fun complete(animate: Boolean = true) {
+        if (t >= 1f || anim?.isRunning == true) return
+        if (!animate) {
+            t = 1f
+            invalidate()
+            return
+        }
+        val from = t
+        anim = android.animation.ValueAnimator.ofFloat(from, 1f).apply {
+            duration = 760L
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener {
+                t = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    private fun mix(a: Int, b: Int, f: Float) = Color.argb(
+        255,
+        (Color.red(a) + (Color.red(b) - Color.red(a)) * f).toInt(),
+        (Color.green(a) + (Color.green(b) - Color.green(a)) * f).toInt(),
+        (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * f).toInt(),
+    )
+
+    override fun onDetachedFromWindow() {
+        anim?.cancel()
+        pulseAnim?.cancel()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(c: Canvas) {
+        val size = min(width, height).toFloat()
+        if (size <= 0f) return
+        val now = SystemClock.uptimeMillis()
+        val dt = if (lastT == 0L) 0.016f else ((now - lastT) / 1000f).coerceIn(0f, 0.05f)
+        lastT = now
+
+        val targetP = progress.coerceIn(0f, 1f)
+        var gliding = false
+        if (progress >= 0f) {
+            if (shownProgress < 0f) shownProgress = targetP
+            val diff = targetP - shownProgress
+            if (kotlin.math.abs(diff) > 0.002f) {
+                shownProgress += diff * (1f - kotlin.math.exp(-8.5f * dt))
+                gliding = true
+            } else {
+                shownProgress = targetP
+            }
+        }
+
+        val cx = width / 2f
+        val cy = height / 2f
+        val sw = max(2f * d, size * thickness)
+        val r = size / 2f - sw / 2f
+        oval.set(cx - r, cy - r, cx + r, cy + r)
+
+        val p1 = (t / 0.3f).coerceIn(0f, 1f)
+        val p2 = ((t - 0.22f) / 0.42f).coerceIn(0f, 1f)
+        val p3 = ((t - 0.42f) / 0.5f).coerceIn(0f, 1f)
+        val ringAlpha = 1f - p2
+
+        // Inner per-file orbit arcs when 2+ files are active.
+        val segN = min(segments.size, 4)
+        if (segN > 1 && ringAlpha > 0.05f && size >= 18f * d) {
+            val isw = max(1.4f * d, sw * 0.58f)
+            val ir = (r - sw * 1.15f - isw * 0.5f).coerceAtLeast(size * 0.16f)
+            innerOval.set(cx - ir, cy - ir, cx + ir, cy + ir)
+            inner.strokeWidth = isw
+            val gap = 14f
+            val span = (360f / segN) - gap
+            for (i in 0 until segN) {
+                val startDeg = -90f + i * (360f / segN) + gap / 2f
+                val isDone = i < segmentDone.size && segmentDone[i]
+                val frac = if (isDone) 1f else segments[i].coerceIn(0f, 1f)
+                inner.color = if (isDone) doneColor else color
+                inner.alpha = (42 * ringAlpha).toInt()
+                c.drawArc(innerOval, startDeg, span, false, inner)
+                inner.alpha = (230 * ringAlpha).toInt()
+                val drawSpan = if (segments[i] < 0f && !isDone) span * 0.35f else max(span * 0.08f, span * frac)
+                val spinOff = if (segments[i] < 0f && !isDone) ((now % 1200L) / 1200f) * (span - drawSpan) else 0f
+                c.drawArc(innerOval, startDeg + spinOff, drawSpan, false, inner)
+            }
+        }
+
+        if (ringAlpha > 0.01f) {
+            ring.strokeWidth = sw
+            ring.color = mix(color, doneColor, p1)
+            ring.alpha = (54 * ringAlpha).toInt()
+            c.drawOval(oval, ring)
+            ring.alpha = (255 * ringAlpha).toInt()
+            if (progress < 0f && t <= 0f) {
+                val a = (now % 1100L) / 1100f * 360f
+                c.drawArc(oval, a - 90f, 96f, false, ring)
+                if (isShown) postInvalidateOnAnimation()
+            } else {
+                val baseP = max(0f, shownProgress)
+                val shown = baseP + (1f - baseP) * p1
+                val sweep = 360f * shown
+                c.drawArc(oval, -90f, sweep, false, ring)
+                // Crisp glowing comet tip at the head of the active arc.
+                if (t <= 0f && shown > 0.02f && shown < 0.995f) {
+                    val rad = Math.toRadians((-90f + sweep).toDouble())
+                    val tipX = cx + (kotlin.math.cos(rad) * r).toFloat()
+                    val tipY = cy + (kotlin.math.sin(rad) * r).toFloat()
+                    disc.color = Color.WHITE
+                    disc.alpha = (240 * ringAlpha).toInt()
+                    c.drawCircle(tipX, tipY, sw * 0.62f, disc)
+                }
+            }
+        }
+
+        // Single-file completion pulse inside a multi-file batch.
+        if (pulseT < 1f) {
+            val pr = r * (0.78f + 0.32f * pulseT)
+            ripple.strokeWidth = max(1.2f * d, 2.2f * d * (1f - pulseT))
+            ripple.color = doneColor
+            ripple.alpha = (210 * (1f - pulseT)).toInt().coerceIn(0, 255)
+            c.drawCircle(cx, cy, min(size / 2f - ripple.strokeWidth / 2f, pr), ripple)
+        }
+
+        if (p2 > 0f) {
+            val s = pop.getInterpolation(p2)
+            disc.color = doneColor
+            disc.alpha = 255
+            c.drawCircle(cx, cy, min(size / 2f, (size / 2f) * 0.86f * s), disc)
+        }
+        if (p3 > 0f) {
+            full.reset()
+            full.moveTo(cx - size * 0.22f, cy + size * 0.01f)
+            full.lineTo(cx - size * 0.06f, cy + size * 0.17f)
+            full.lineTo(cx + size * 0.24f, cy - size * 0.15f)
+            pm.setPath(full, false)
+            part.reset()
+            pm.getSegment(0f, pm.length * p3, part, true)
+            tick.strokeWidth = max(2f * d, size * 0.12f)
+            c.drawPath(part, tick)
+        }
+
+        val indeterminateSegment = segN > 1 && segments.any { it < 0f }
+        if ((gliding || indeterminateSegment) && isShown) postInvalidateOnAnimation() else if (progress >= 0f && !gliding) lastT = 0L
+    }
+}
+
+/**
+ * Animated radar / orbital scanner for the Halo <-> SIPHON inspect & handoff pill.
+ * Inspecting: dual counter-rotating orbital arcs + sonar ping ripple + breathing core.
+ * Sending: crisp green expanding launch waves confirming dispatch to SIPHON.
+ */
+class SiphonRadarView(context: Context) : View(context) {
+    var sending: Boolean = false
+        set(v) {
+            field = v
+            invalidate()
+        }
+    var color: Int = Color.WHITE
+    var sendColor: Int = Color.rgb(52, 199, 89)
+    var still: Boolean = false
+
+    private val d = resources.displayMetrics.density
+    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val pingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val outer = RectF()
+    private val inner = RectF()
+
+    override fun onDraw(c: Canvas) {
+        val size = min(width, height).toFloat()
+        if (size <= 0f) return
+        val cx = width / 2f
+        val cy = height / 2f
+        val now = SystemClock.uptimeMillis()
+        val activeColor = if (sending) sendColor else color
+
+        if (sending) {
+            val ph = if (still) 0.5f else (now % 900L) / 900f
+            for (k in 0 until 2) {
+                val t = (ph + k * 0.5f) % 1f
+                val r = size * (0.18f + 0.30f * t)
+                pingPaint.color = sendColor
+                pingPaint.strokeWidth = max(1.2f * d, 2.0f * d * (1f - t * 0.5f))
+                pingPaint.alpha = (220 * (1f - t)).toInt().coerceIn(0, 255)
+                c.drawCircle(cx, cy, r, pingPaint)
+            }
+            val pulse = if (still) 1f else 0.88f + 0.16f * sin(ph * 6.2832f)
+            fillPaint.color = sendColor
+            fillPaint.alpha = 255
+            c.drawCircle(cx, cy, size * 0.18f * pulse, fillPaint)
+        } else {
+            val sw = max(1.4f * d, size * 0.105f)
+            val r1 = size / 2f - sw
+            outer.set(cx - r1, cy - r1, cx + r1, cy + r1)
+            val r2 = r1 * 0.62f
+            inner.set(cx - r2, cy - r2, cx + r2, cy + r2)
+
+            // Subtle sonar ripple expanding from center.
+            val pingPh = if (still) 0.4f else (now % 1400L) / 1400f
+            val pr = size * 0.14f + (r1 - size * 0.14f) * pingPh
+            pingPaint.color = activeColor
+            pingPaint.strokeWidth = max(1f * d, sw * 0.55f * (1f - pingPh))
+            pingPaint.alpha = (110 * (1f - pingPh)).toInt().coerceIn(0, 255)
+            c.drawCircle(cx, cy, pr, pingPaint)
+
+            // Outer clockwise arc + inner counter-clockwise arc.
+            val a1 = if (still) -45f else (now % 1150L) / 1150f * 360f
+            val a2 = if (still) 135f else 360f - ((now % 1550L) / 1550f * 360f)
+            arcPaint.color = activeColor
+            arcPaint.strokeWidth = sw
+            arcPaint.alpha = 240
+            c.drawArc(outer, a1, 115f, false, arcPaint)
+            arcPaint.strokeWidth = sw * 0.85f
+            arcPaint.alpha = 155
+            c.drawArc(inner, a2, 95f, false, arcPaint)
+
+            // Breathing core dot.
+            val breath = if (still) 1f else 0.78f + 0.28f * (0.5f + 0.5f * sin(now / 260f))
+            fillPaint.color = activeColor
+            fillPaint.alpha = 245
+            c.drawCircle(cx, cy, size * 0.125f * breath, fillPaint)
+        }
+
+        if (!still && isShown) postInvalidateOnAnimation()
+    }
+}
+
+/**
+ * Monochrome diagonal shimmer sweep for loading hero media previews inside Halo.
+ */
+class ShimmerBandView(context: Context) : View(context) {
+    var active: Boolean = true
+        set(v) {
+            field = v
+            invalidate()
+        }
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val m = android.graphics.Matrix()
+    private var shaderW = 0
+    private var shader: android.graphics.LinearGradient? = null
+
+    override fun onDraw(c: Canvas) {
+        if (!active || width <= 0 || height <= 0) return
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (shader == null || shaderW != width) {
+            shaderW = width
+            val band = w * 0.42f
+            shader = android.graphics.LinearGradient(
+                0f, 0f, band, h * 0.35f,
+                intArrayOf(Color.TRANSPARENT, Color.argb(30, 255, 255, 255), Color.TRANSPARENT),
+                floatArrayOf(0f, 0.5f, 1f),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+            paint.shader = shader
+        }
+        val ph = (SystemClock.uptimeMillis() % 1350L) / 1350f
+        val x = -w * 0.5f + (w * 2.0f) * ph
+        m.reset()
+        m.setTranslate(x, 0f)
+        shader?.setLocalMatrix(m)
+        c.drawRect(0f, 0f, w, h, paint)
+        if (isShown) postInvalidateOnAnimation()
+    }
+}
