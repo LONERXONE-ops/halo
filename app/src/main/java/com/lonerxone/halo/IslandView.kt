@@ -2934,7 +2934,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             multiGlyph = glyph
             val left = hRow(
                 sized(roundImage(t.icon, dpf(9f), Colors.GRAPHITE, R.drawable.ic_download), dp(19)),
-                spaced(sized(glyph, dp(14)), 5),
+                sized(glyph, dp(14)).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(5) },
             )
             val r = DoneRing(context).apply {
                 color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
@@ -2952,7 +2952,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 fontFeatureSettings = "tnum"
             }
             compactTransferPct = pct
-            val right = hRow(pct, spaced(sized(ringView, dp(18)), 5))
+            val right = hRow(pct, sized(ringView, dp(18)).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(5) })
             return Sides(left, right)
         }
 
@@ -2963,7 +2963,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         lastMultiDoneCount = doneCount
 
         val glyph = MultiTransferGlyph(context).apply {
-            activeCount = activeCount.coerceAtLeast(1)
+            this.activeCount = activeCount.coerceAtLeast(1)
             paused = activeCount == 0 && !allDone
             done = allDone
             color = if (activeCount == 0 && !allDone) Colors.SILVER else Colors.INK
@@ -2995,7 +2995,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             fontFeatureSettings = "tnum"
         }
         compactTransferPct = pct
-        val right = hRow(pct, spaced(sized(mr, dp(20)), 5))
+        val right = hRow(pct, sized(mr, dp(20)).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(5) })
         return Sides(left, right)
     }
 
