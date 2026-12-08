@@ -87,6 +87,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         fun siphonOpenInput()
         fun siphonShowDownloads()
         fun openSiphonApp()
+        fun siphonControlDownload(downloadId: String, action: String)
         fun siphonInspect(url: String)
         fun siphonSelectFormat(index: Int)
         fun siphonDownload(wifiOnly: Boolean)
@@ -834,6 +835,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     } else {
                         transferRing?.progress = p
                         transferCardRing?.progress = p
+                        transferBar?.active = !t.paused && !t.done
                         transferBar?.fraction = p
                         val pctStr = pctText(t)
                         percentText?.text = pctStr
@@ -919,6 +921,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                             ref.detail.setTextColor(Colors.GREEN)
                         } else if (!item.done) {
                             ref.ring.progress = item.progress
+                            ref.bar.active = !item.paused
                             ref.bar.fraction = item.progress
                             ref.pct.text = pctText(item)
                             ref.detail.text = multiRowDetail(item)
@@ -3933,9 +3936,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private val multiRows = HashMap<String, MultiRowRef>()
 
-    private fun pctText(t: TransferInfo) = if (t.progress >= 0f) "${(t.progress * 100).toInt()}%" else ""
+    private fun pctText(t: TransferInfo) = if (t.progress >= 0f) "${(t.progress * 100).toInt()}%" else "..."
 
-    private fun aggPctText(agg: Float) = if (agg >= 0f) "${(agg * 100).toInt()}%" else ""
+    private fun aggPctText(agg: Float) = if (agg >= 0f) "${(agg * 100).toInt()}%" else "..."
 
     private fun compactMultiCountText(total: Int, done: Int): String = when {
         done >= total -> "$total saved"
@@ -4226,11 +4229,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 text = t.title
                 maxLines = 2
             })
-            val detail = text(12f, white55, false).apply {
+            val detail = text(12f, Color.argb(215, 255, 255, 255), false).apply {
                 text = if (t.done) "Saved" else t.detail
                 maxLines = 1
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 fontFeatureSettings = "tnum"
+                if (islandPic != null) setShadowLayer(dpf(3f), 0f, dpf(1f), Color.argb(175, 0, 0, 0))
                 setPadding(0, dp(3), 0, 0)
             }
             transferDetail = detail
@@ -4244,6 +4248,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 text = if (t.done) "Done" else pctText(t)
                 fontFeatureSettings = "tnum"
                 gravity = Gravity.END
+                if (islandPic != null) setShadowLayer(dpf(4f), 0f, dpf(1f), Color.argb(185, 0, 0, 0))
             }
             percentText = pct
 
@@ -4276,20 +4281,33 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             transferOpen = open
             val fromSiphon = t.packageName == SiphonLink.PACKAGE || t.appName.equals("SIPHON", ignoreCase = true)
-            if (t.actions.isNotEmpty() && !t.done) {
+            if (!t.done && (t.actions.isNotEmpty() || (fromSiphon && t.siphonId.isNotEmpty()))) {
                 val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-                t.actions.forEachIndexed { i, (label, pi) ->
-                    val l = label.lowercase()
-                    val danger = l.contains("cancel") || l.contains("delete") || l.contains("stop")
-                    val main = l.contains("resume") || l.contains("retry") || l.contains("open") || l.contains("install")
-                    val btn = pillButton(label, when {
-                        danger -> BtnStyle.DANGER
-                        main -> BtnStyle.MAIN
-                        else -> BtnStyle.CLEAR
-                    }) {
-                        host.send(pi)
+                if (t.actions.isNotEmpty()) {
+                    t.actions.forEachIndexed { i, (label, pi) ->
+                        val l = label.lowercase()
+                        val danger = l.contains("cancel") || l.contains("delete") || l.contains("stop")
+                        val main = l.contains("resume") || l.contains("retry") || l.contains("open") || l.contains("install")
+                        val btn = pillButton(label, when {
+                            danger -> BtnStyle.DANGER
+                            main -> BtnStyle.MAIN
+                            else -> BtnStyle.CLEAR
+                        }) {
+                            host.send(pi)
+                        }
+                        actions.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = dp(8) })
                     }
-                    actions.addView(btn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (i > 0) marginStart = dp(8) })
+                } else if (fromSiphon && t.siphonId.isNotEmpty()) {
+                    val pauseOrResume = pillButton(if (t.paused) "Resume" else "Pause", if (t.paused) BtnStyle.MAIN else BtnStyle.CLEAR) {
+                        haptic()
+                        host.siphonControlDownload(t.siphonId, if (t.paused) "resume" else "pause")
+                    }
+                    val cancelBtn = pillButton("Cancel", BtnStyle.DANGER) {
+                        haptic()
+                        host.siphonControlDownload(t.siphonId, "cancel")
+                    }
+                    actions.addView(pauseOrResume, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    actions.addView(cancelBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
                 }
                 if (fromSiphon && SiphonLink.isInstalled(context)) {
                     val addBtn = pillButton("Add link", BtnStyle.MAIN) {
@@ -4475,7 +4493,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             topLine.addView(rowPct, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-            // Quick inline action button (Pause / Resume / Cancel) if the app exposes one.
+            // Quick inline action button (Pause / Resume / Cancel) via notification action or SIPHON bridge.
             val quickAction = if (!item.done) item.actions.firstOrNull() else null
             if (quickAction != null) {
                 val lbl = quickAction.first.lowercase()
@@ -4492,6 +4510,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     setOnClickListener {
                         haptic()
                         host.send(quickAction.second)
+                    }
+                }
+                topLine.addView(btn, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginStart = dp(8) })
+            } else if (!item.done && item.siphonId.isNotEmpty()) {
+                val btn = ImageView(context).apply {
+                    setImageResource(if (item.paused) R.drawable.ic_play else R.drawable.ic_pause)
+                    setColorFilter(Color.WHITE)
+                    setPadding(dp(5), dp(5), dp(5), dp(5))
+                    background = HaloButtons.background(BtnStyle.CLEAR, dpf(11f))
+                    setOnClickListener {
+                        haptic()
+                        host.siphonControlDownload(item.siphonId, if (item.paused) "resume" else "pause")
                     }
                 }
                 topLine.addView(btn, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginStart = dp(8) })

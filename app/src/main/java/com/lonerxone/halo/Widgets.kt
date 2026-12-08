@@ -918,7 +918,7 @@ class TransferBar(context: Context) : View(context) {
     private var doneT = 0f
     private var doneAnim: android.animation.ValueAnimator? = null
     private val d = resources.displayMetrics.density
-    private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(36, 255, 255, 255) }
+    private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(64, 255, 255, 255) }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shine = Paint(Paint.ANTI_ALIAS_FLAG)
     private val r = RectF()

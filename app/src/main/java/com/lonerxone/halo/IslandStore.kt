@@ -189,6 +189,10 @@ data class TransferInfo(
     val done: Boolean = false,
     /** Source package name (e.g. com.lonerxone.siphon) for companion handoffs. */
     val packageName: String = "",
+    /** True when progress & metadata are driven directly by SIPHON's live bridge. */
+    val bridgeSynced: Boolean = false,
+    /** Stable SIPHON download id when linked via bridge. */
+    val siphonId: String = "",
 )
 
 /** A one-time code (OTP) found in a message, ready to copy from the island. */
@@ -481,13 +485,144 @@ object IslandStore {
 
     fun transferByKey(key: String): TransferInfo? = transferMap[key]
 
+    private val siphonDoneIds = HashSet<String>()
+
     fun upsertTransfer(t: TransferInfo) {
         if (!t.done) {
             transferExpiry.remove(t.key)?.let { handler.removeCallbacks(it) }
         }
+        // If this is a SIPHON notification and we already have a live bridge-synced record for it,
+        // keep the fresher bridge progress/detail while adopting the notification's actions & intent.
+        if (t.packageName == SiphonLink.PACKAGE && !t.bridgeSynced) {
+            val matchKey = transferMap.entries.firstOrNull { (k, cur) ->
+                cur.bridgeSynced && (k == t.key || (t.siphonId.isNotEmpty() && cur.siphonId == t.siphonId) || cur.title == t.title)
+            }?.key
+            if (matchKey != null) {
+                val cur = transferMap[matchKey]!!
+                if (cur.done) return
+                val mergedProgress = if (t.progress > cur.progress && cur.progress >= 0f) t.progress else cur.progress
+                transferMap[matchKey] = cur.copy(
+                    icon = t.icon ?: cur.icon,
+                    contentIntent = t.contentIntent ?: cur.contentIntent,
+                    actions = t.actions.ifEmpty { cur.actions },
+                    progress = mergedProgress,
+                    paused = t.paused,
+                )
+                syncTransfers()
+                dispatch()
+                return
+            }
+        }
         transferMap[t.key] = t
         syncTransfers()
         dispatch()
+    }
+
+    /**
+     * Reconciles live active & recently completed SIPHON downloads straight from SIPHON's Room DB,
+     * eliminating Android/One UI notification progress lag while preserving notification actions.
+     */
+    fun syncSiphonTransfers(
+        items: List<SiphonLink.ActiveDownload>,
+        appIcon: Bitmap?,
+        fallbackIntent: PendingIntent?,
+    ) {
+        val seenKeys = HashSet<String>()
+        var changed = false
+
+        for (d in items) {
+            val key = "siphon:${d.id}"
+            seenKeys += key
+
+            // Adopt any existing SIPHON notification entry (same key or matching title) so we never duplicate.
+            val existingNotifKey = if (transferMap.containsKey(key)) {
+                null
+            } else {
+                transferMap.entries.firstOrNull { (_, cur) ->
+                    cur.packageName == SiphonLink.PACKAGE && !cur.bridgeSynced &&
+                        (cur.siphonId == d.id || cur.title == d.title)
+                }?.key
+            }
+            val adopted = existingNotifKey?.let { oldKey ->
+                transferExpiry.remove(oldKey)?.let { handler.removeCallbacks(it) }
+                transferMap.remove(oldKey)
+            }
+            val prev = transferMap[key] ?: adopted
+
+            if (d.done) {
+                // Only celebrate completion for items we actually tracked (or haven't celebrated yet).
+                if (prev != null && !prev.done) {
+                    siphonDoneIds += d.id
+                    transferMap[key] = prev.copy(
+                        key = key,
+                        title = d.title,
+                        progress = 1f,
+                        detail = "Saved",
+                        paused = false,
+                        packageName = SiphonLink.PACKAGE,
+                        bridgeSynced = true,
+                        siphonId = d.id,
+                    )
+                    finishTransfer(key)
+                    changed = true
+                }
+                continue
+            }
+
+            siphonDoneIds.remove(d.id)
+            transferExpiry.remove(key)?.let { handler.removeCallbacks(it) }
+            val next = TransferInfo(
+                key = key,
+                title = d.title,
+                appName = "SIPHON",
+                icon = prev?.icon ?: appIcon,
+                progress = d.progress,
+                contentIntent = prev?.contentIntent ?: fallbackIntent,
+                detail = d.detail,
+                paused = d.status.startsWith("PAUSED"),
+                actions = prev?.actions.orEmpty(),
+                done = false,
+                packageName = SiphonLink.PACKAGE,
+                bridgeSynced = true,
+                siphonId = d.id,
+            )
+            if (prev != next) {
+                transferMap[key] = next
+                changed = true
+            }
+        }
+
+        // Any previously bridge-synced SIPHON item no longer reported by SIPHON either finished or was paused/cancelled.
+        val staleKeys = transferMap.entries
+            .filter { (k, v) -> v.packageName == SiphonLink.PACKAGE && v.bridgeSynced && !v.done && k !in seenKeys }
+            .map { it.key }
+        for (k in staleKeys) {
+            val cur = transferMap[k] ?: continue
+            if (cur.progress >= 0.90f) {
+                finishTransfer(k)
+            } else {
+                transferExpiry.remove(k)?.let { handler.removeCallbacks(it) }
+                transferMap.remove(k)
+            }
+            changed = true
+        }
+
+        // Also drop stale non-bridge SIPHON entries when SIPHON reports zero active downloads.
+        if (items.none { !it.done }) {
+            val staleNotifKeys = transferMap.entries
+                .filter { (_, v) -> v.packageName == SiphonLink.PACKAGE && !v.done && !v.paused }
+                .map { it.key }
+            for (k in staleNotifKeys) {
+                val cur = transferMap[k] ?: continue
+                if (cur.progress >= 0.90f) finishTransfer(k) else transferMap.remove(k)
+                changed = true
+            }
+        }
+
+        if (changed) {
+            syncTransfers()
+            dispatch()
+        }
     }
 
     fun setTransfer(t: TransferInfo?) {
@@ -700,7 +835,11 @@ object IslandStore {
     }
 
     private fun dispatch() {
-        for (l in listeners.toList()) l()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            for (l in listeners.toList()) l()
+        } else {
+            handler.post { for (l in listeners.toList()) l() }
+        }
     }
 }
 

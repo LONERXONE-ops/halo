@@ -226,9 +226,14 @@ class HaloNotificationListener : NotificationListenerService() {
         IslandStore.rec?.let { if (!it.own && it.key == sbn.key) IslandStore.setRec(null) }
         if (IslandStore.nav?.key == sbn.key) IslandStore.setNav(null)
         // Removed right at the end (most apps swap in a "Complete" notice): that's a finish, not a cancel.
-        IslandStore.transferByKey(sbn.key)?.let { t ->
-            if (!t.done) {
-                if (t.progress >= 0.96f) IslandStore.finishTransfer(sbn.key) else IslandStore.removeTransfer(sbn.key)
+        val siphonId = sbn.notification.extras?.getString("siphon_download_id").orEmpty()
+        val transferKey = if (sbn.packageName == SiphonLink.PACKAGE && siphonId.isNotEmpty()) "siphon:$siphonId" else sbn.key
+        if (sbn.packageName == SiphonLink.PACKAGE) {
+            HaloService.instance?.nudgeSiphonSync()
+        }
+        IslandStore.transferByKey(transferKey)?.let { t ->
+            if (!t.done && !t.bridgeSynced) {
+                if (t.progress >= 0.96f) IslandStore.finishTransfer(transferKey) else IslandStore.removeTransfer(transferKey)
             }
         }
     }
@@ -642,30 +647,43 @@ class HaloNotificationListener : NotificationListenerService() {
         val actionTitles = n.actions?.map { it.title?.toString()?.lowercase().orEmpty() }.orEmpty()
         val sayPaused = Regex("\\b(paused|waiting for (network|wi-?fi)|queued)\\b", RegexOption.IGNORE_CASE).containsMatchIn("$title $text") ||
             (actionTitles.any { it.contains("resume") } && actionTitles.none { it.contains("pause") })
+        val siphonId = if (pkg == SiphonLink.PACKAGE) ex.getString("siphon_download_id").orEmpty() else ""
+        val transferKey = if (siphonId.isNotEmpty()) "siphon:$siphonId" else sbn.key
         // A paused download often stops being "ongoing"; it's still the same download.
-        if (hasBar && (sbn.isOngoing || (sayPaused && IslandStore.hasTransfer(sbn.key)))) {
+        if (hasBar && (sbn.isOngoing || (sayPaused && IslandStore.hasTransfer(transferKey)))) {
             if (!prefs.getBoolean(Prefs.TRANSFERS, true)) return true
             val sub = ex.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+            val parsedPct = when {
+                indeterminate && prog <= 0 -> -1f
+                max > 0 -> (prog.toFloat() / max).coerceIn(0f, 1f)
+                else -> -1f
+            }
+            val textPct = if (parsedPct <= 0f) {
+                Regex("(\\d{1,3})\\s*%").find("$text $sub")?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?.takeIf { it in 1..100 }?.div(100f)
+            } else null
             IslandStore.upsertTransfer(
                 TransferInfo(
-                    key = sbn.key,
+                    key = transferKey,
                     title = title.ifEmpty { text.ifEmpty { "Downloading" } },
                     appName = appName(pkg),
                     icon = appIcon(pkg),
-                    progress = if (max > 0) (prog.toFloat() / max).coerceIn(0f, 1f) else -1f,
+                    progress = textPct ?: parsedPct,
                     contentIntent = n.contentIntent,
                     detail = listOf(if (title.isNotEmpty()) text else "", sub).filter { it.isNotEmpty() }.distinct().joinToString(" · "),
                     paused = sayPaused,
                     actions = n.actions?.filter { it.actionIntent != null && !it.title.isNullOrBlank() }?.take(3)?.map { it.title.toString() to it.actionIntent }.orEmpty(),
                     packageName = pkg,
+                    siphonId = siphonId,
                 ),
             )
+            if (pkg == SiphonLink.PACKAGE) HaloService.instance?.nudgeSiphonSync()
             return true
         }
         // A transfer that just finished turns into a normal notification.
-        if (IslandStore.hasTransfer(sbn.key)) {
+        if (IslandStore.hasTransfer(transferKey)) {
             // The ring turns into a tick on the island (no separate "Done" pop).
-            IslandStore.finishTransfer(sbn.key, sbn.notification.contentIntent)
+            IslandStore.finishTransfer(transferKey, sbn.notification.contentIntent)
             return true
         }
         return false

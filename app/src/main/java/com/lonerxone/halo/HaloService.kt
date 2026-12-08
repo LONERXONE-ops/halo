@@ -58,6 +58,42 @@ class HaloService : AccessibilityService(), IslandView.Host {
     private var touchAttached = false
     private var inputFocused = false
     private val siphonIo = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val siphonSyncIo = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile
+    private var siphonSyncRunning = false
+    private val siphonSyncTick = Runnable { runSiphonSyncOnce() }
+
+    /** Pulls live active downloads directly from SIPHON's bridge so Halo's meter never lags behind. */
+    fun nudgeSiphonSync() {
+        main.removeCallbacks(siphonSyncTick)
+        runSiphonSyncOnce()
+    }
+
+    private fun runSiphonSyncOnce() {
+        if (!Prefs.get(this).getBoolean(Prefs.TRANSFERS, true)) return
+        if (!SiphonLink.isInstalled(this)) return
+        if (siphonSyncRunning) return
+        siphonSyncRunning = true
+        siphonSyncIo.execute {
+            try {
+                val items = SiphonLink.activeDownloads(this)
+                if (items != null) {
+                    val icon = if (items.isNotEmpty()) SiphonLink.appIcon(this) else null
+                    val openPi = if (items.isNotEmpty()) SiphonLink.launchPendingIntent(this) else null
+                    val hasRunning = items.any { !it.done }
+                    main.post {
+                        IslandStore.syncSiphonTransfers(items, icon, openPi)
+                        main.removeCallbacks(siphonSyncTick)
+                        if (hasRunning || IslandStore.transfers.any { it.packageName == SiphonLink.PACKAGE && !it.done }) {
+                            main.postDelayed(siphonSyncTick, 350L)
+                        }
+                    }
+                }
+            } finally {
+                siphonSyncRunning = false
+            }
+        }
+    }
 
     private var locked = false
     private var landscape = false
@@ -76,8 +112,13 @@ class HaloService : AccessibilityService(), IslandView.Host {
                     UpdateWatch.maybeCheck(this@HaloService)
                     ensureListener()
                     watchCalls()
+                    nudgeSiphonSync()
                     // Screen wakes on the lock screen: the padlock drops in and clicks shut.
                     if (locked) island?.replayLock()
+                }
+                ACTION_SIPHON_SYNC -> {
+                    nudgeSiphonSync()
+                    return
                 }
                 Intent.ACTION_BATTERY_CHANGED -> {
                     onBattery(intent)
@@ -209,6 +250,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
             addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED)
             addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             addAction(ACTION_BT_BATTERY)
+            addAction(ACTION_SIPHON_SYNC)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
@@ -227,6 +269,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
             registerReceiver(linkReceiver, link, LauncherLink.PERMISSION, null)
         }
         LauncherLink.schedule(this)
+        nudgeSiphonSync()
     }
 
     private val linkReceiver = object : BroadcastReceiver() {
@@ -521,6 +564,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
         // Never leave the phone without pop-ups when the island isn't there to show them.
         PopupControl.release(this)
         main.removeCallbacks(settle)
+        main.removeCallbacks(siphonSyncTick)
         IslandStore.removeListener(storeListener)
         try {
             unregisterReceiver(receiver)
@@ -1530,9 +1574,11 @@ class HaloService : AccessibilityService(), IslandView.Host {
                         } else if (alreadyDownloading) {
                             // Hand off directly from green SENDING pill into the live Multi-Download island!
                             focus = "d"
+                            nudgeSiphonSync()
                             push()
                         } else {
                             focus = "d"
+                            nudgeSiphonSync()
                             IslandStore.showPop("SIPHON", "Starting", Colors.GREEN, R.drawable.ic_download, 1_100L, "saved")
                         }
                     }, 340L)
@@ -1577,6 +1623,14 @@ class HaloService : AccessibilityService(), IslandView.Host {
 
     override fun openSiphonApp() {
         SiphonLink.openSiphon(this)
+    }
+
+    override fun siphonControlDownload(downloadId: String, action: String) {
+        if (downloadId.isBlank()) return
+        siphonSyncIo.execute {
+            SiphonLink.controlDownload(this, downloadId, action)
+            main.postDelayed({ nudgeSiphonSync() }, 200L)
+        }
     }
 
     override fun siphonBackToInput() {
@@ -1709,6 +1763,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
         private const val ACTION_BT_BATTERY = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
         /** Sent by the Wi-Fi service when the hotspot turns on or off (hidden in the SDK, stable for years). */
         private const val ACTION_HOTSPOT = "android.net.wifi.WIFI_AP_STATE_CHANGED"
+        private const val ACTION_SIPHON_SYNC = "com.lonerxone.halo.SIPHON_SYNC"
         private const val EXTRA_BT_BATTERY = "android.bluetooth.device.extra.BATTERY_LEVEL"
 
         private const val COMMON =

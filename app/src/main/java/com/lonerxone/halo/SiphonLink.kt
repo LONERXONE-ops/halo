@@ -45,6 +45,21 @@ object SiphonLink {
         val message: String,
     )
 
+    data class ActiveDownload(
+        val id: String,
+        val title: String,
+        val site: String,
+        val progress: Float,
+        val speedBps: Long,
+        val etaSeconds: Long,
+        val status: String,
+        val detail: String,
+        val done: Boolean,
+    )
+
+    @Volatile
+    private var cachedIcon: android.graphics.Bitmap? = null
+
     fun isInstalled(context: Context): Boolean = try {
         context.packageManager.getPackageInfo(PACKAGE, 0)
         true
@@ -126,6 +141,120 @@ object SiphonLink {
         } catch (_: Exception) {
             0
         }
+    }
+
+    /**
+     * Reads exact live download progress directly from SIPHON's Room database via ContentProvider,
+     * bypassing Android / One UI notification throttling so Halo stays 100% locked in sync.
+     */
+    fun activeDownloads(context: Context): List<ActiveDownload>? {
+        if (!isInstalled(context)) return null
+        return try {
+            val reply = context.contentResolver.call(BRIDGE_URI, "active_downloads", null, null) ?: return null
+            if (!reply.getBoolean("ok", false)) return null
+            val raw = reply.getString("activeJson").orEmpty()
+            if (raw.isBlank()) return emptyList()
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.optString("id", "").trim()
+                if (id.isEmpty()) return@mapNotNull null
+                val done = o.optBoolean("done", false)
+                val status = o.optString("status", "DOWNLOADING")
+                val pctRaw = o.optDouble("progress", 0.0).toFloat()
+                val speed = o.optLong("speedBps", 0L)
+                val eta = o.optLong("etaSeconds", 0L)
+                val prog = when {
+                    done -> 1f
+                    pctRaw > 0.05f -> (pctRaw / 100f).coerceIn(0f, 1f)
+                    status == "MOVING" -> 0.98f
+                    else -> -1f
+                }
+                val detail = o.optString("detail", "").ifBlank {
+                    when {
+                        done -> "Saved"
+                        status == "MOVING" -> "Saving file"
+                        else -> {
+                            val spd = formatSpeed(speed)
+                            val etaStr = formatEta(eta)
+                            listOf(spd, etaStr).filter { it.isNotEmpty() }.joinToString(" · ")
+                                .ifBlank { "Starting" }
+                        }
+                    }
+                }
+                ActiveDownload(
+                    id = id,
+                    title = o.optString("title", "Download").ifBlank { "Download" },
+                    site = o.optString("site", ""),
+                    progress = prog,
+                    speedBps = speed,
+                    etaSeconds = eta,
+                    status = status,
+                    detail = detail,
+                    done = done,
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun controlDownload(context: Context, downloadId: String, action: String): Boolean {
+        if (!isInstalled(context) || downloadId.isBlank()) return false
+        return try {
+            val extras = Bundle().apply { putString("action", action) }
+            val reply = context.contentResolver.call(BRIDGE_URI, "control_download", downloadId, extras)
+            reply?.getBoolean("ok", false) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun appIcon(context: Context): android.graphics.Bitmap? {
+        cachedIcon?.let { return it }
+        return try {
+            val dr = context.packageManager.getApplicationIcon(PACKAGE)
+            val sz = (48 * context.resources.displayMetrics.density).toInt().coerceAtLeast(48)
+            val bmp = android.graphics.Bitmap.createBitmap(sz, sz, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bmp)
+            dr.setBounds(0, 0, sz, sz)
+            dr.draw(canvas)
+            cachedIcon = bmp
+            bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun launchPendingIntent(context: Context): android.app.PendingIntent? = try {
+        val launch = context.packageManager.getLaunchIntentForPackage(PACKAGE)
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (launch != null) {
+            android.app.PendingIntent.getActivity(
+                context,
+                9401,
+                launch,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+            )
+        } else null
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun formatSpeed(bps: Long): String {
+        if (bps <= 0L) return ""
+        val kb = bps / 1024.0
+        val mb = kb / 1024.0
+        return if (mb >= 1.0) String.format(java.util.Locale.US, "%.1f MB/s", mb)
+        else String.format(java.util.Locale.US, "%.0f KB/s", kb)
+    }
+
+    private fun formatEta(seconds: Long): String {
+        if (seconds <= 0L) return ""
+        val m = seconds / 60L
+        val s = seconds % 60L
+        return if (m > 0L) String.format(java.util.Locale.US, "%dm %02ds left", m, s)
+        else String.format(java.util.Locale.US, "%ds left", s)
     }
 
     fun openSiphon(context: Context) {
