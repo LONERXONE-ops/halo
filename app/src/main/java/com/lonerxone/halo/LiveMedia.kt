@@ -8,6 +8,9 @@ import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.AnimatedImageDrawable
+import android.media.MediaCodecList
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.media.ThumbnailUtils
@@ -171,6 +174,10 @@ object LiveMedia {
         val tmp = File(context.filesDir, "staging_${key}_${stamp}.mp4")
         return try {
             sourceFile.copyTo(tmp, overwrite = true)
+            if (!canDevicePlayVideo(tmp)) {
+                tmp.delete()
+                return ImportResult(ok = false, error = "This resolution is not supported on this device")
+            }
             val poster = extractVideoPoster(tmp) ?: fallbackPoster
                 ?: return ImportResult(ok = false, error = "Unsupported video format").also { tmp.delete() }
             if (dst.exists()) dst.delete()
@@ -377,6 +384,86 @@ object LiveMedia {
         null
     }
 
+    /** Returns true if the device has a hardware H.264 decoder capable of 3840x2160 playback. */
+    fun supportsHardware4k(): Boolean = try {
+        val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        codecs.any { info ->
+            if (info.isEncoder || !info.isHardwareAccelerated) return@any false
+            val caps = try {
+                info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            } catch (_: Throwable) {
+                null
+            } ?: return@any false
+            val vc = caps.videoCapabilities ?: return@any false
+            vc.isSizeSupported(3840, 2160)
+        }
+    } catch (_: Throwable) {
+        true
+    }
+
+    /**
+     * Checks that a downloaded video file has a valid video track whose codec and dimensions
+     * are supported by a hardware decoder (or regular decoder for <=1080p) on this device.
+     */
+    fun canDevicePlayVideo(file: File): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            var fmt: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val track = extractor.getTrackFormat(i)
+                val mime = track.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/")) {
+                    fmt = track
+                    break
+                }
+            }
+            val videoFmt = fmt ?: return false
+            val mime = videoFmt.getString(MediaFormat.KEY_MIME) ?: return false
+            val w = if (videoFmt.containsKey(MediaFormat.KEY_WIDTH)) videoFmt.getInteger(MediaFormat.KEY_WIDTH) else 0
+            val h = if (videoFmt.containsKey(MediaFormat.KEY_HEIGHT)) videoFmt.getInteger(MediaFormat.KEY_HEIGHT) else 0
+            val fps = try {
+                when {
+                    !videoFmt.containsKey(MediaFormat.KEY_FRAME_RATE) -> 0.0
+                    else -> try {
+                        videoFmt.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
+                    } catch (_: Throwable) {
+                        videoFmt.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble()
+                    }
+                }
+            } catch (_: Throwable) {
+                0.0
+            }
+            val needsHw = maxOf(w, h) > 1920
+            val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            for (info in codecs) {
+                if (info.isEncoder) continue
+                if (needsHw && !info.isHardwareAccelerated) continue
+                val caps = try {
+                    info.getCapabilitiesForType(mime)
+                } catch (_: Throwable) {
+                    continue
+                }
+                val vc = caps.videoCapabilities ?: continue
+                val ok = when {
+                    w <= 0 || h <= 0 -> true
+                    fps > 0.0 -> vc.areSizeAndRateSupported(w, h, fps)
+                    else -> vc.isSizeSupported(w, h)
+                }
+                if (ok) return true
+            }
+            false
+        } catch (_: Throwable) {
+            true
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun extractVideoPoster(file: File): Bitmap? {
         val retriever = MediaMetadataRetriever()
         val raw = try {
@@ -563,7 +650,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                     }
                 }
                 setOnErrorListener { _, _, _ ->
-                    prepared = false
+                    releasePlayer()
                     true
                 }
                 prepareAsync()

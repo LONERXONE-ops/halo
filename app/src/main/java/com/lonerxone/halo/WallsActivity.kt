@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
@@ -44,11 +45,7 @@ import java.util.concurrent.Executors
  * Supports two modes in one monochrome gallery:
  * - Photos: static Wallhaven wallpapers (SFW only, free, no account).
  * - Live: looping MP4 live wallpapers (MotionBGs, SFW only, free, no account)
- *   with instant live preview and original 4K (3840x2160) / 1080p HD download.
- *
- * The island is wide, so it gets landscape 16:9 wallpapers. The notification
- * center is tall, so it gets portrait 9:16 wallpapers (and center-cropped
- * live topics). Everything chosen is saved locally so it keeps working offline.
+ *   with instant live preview and original 4K / 1080p / Mobile HD download options.
  */
 class WallsActivity : Activity() {
     private class Wall(
@@ -65,14 +62,16 @@ class WallsActivity : Activity() {
     private class LiveTopic(val name: String, val path: String, val trailingSlashPages: Boolean = false)
 
     private class LiveQuality(
+        val tier: String,
         val label: String,
-        val detail: String,
+        val resolution: String,
         val url: String,
         val sizeBytes: Long,
-        val is4k: Boolean = false,
+        val sizeText: String,
     )
 
-    private class ResolvedLive(
+    private class ParsedDetail(
+        val mediaId: String?,
         val previewUrl: String?,
         val posterUrl: String?,
         val options: List<LiveQuality>,
@@ -95,7 +94,7 @@ class WallsActivity : Activity() {
 
     private lateinit var liveTopics: List<LiveTopic>
 
-    private val io = Executors.newFixedThreadPool(4)
+    private val io = Executors.newFixedThreadPool(6)
     private val ui = Handler(Looper.getMainLooper())
     private val thumbs = object : LruCache<String, Bitmap>(28 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
@@ -111,6 +110,7 @@ class WallsActivity : Activity() {
     @Volatile
     private var previewGen = 0
     private val seed = (100000..999999).random().toString()
+    private var hw4kSupported = true
 
     private lateinit var key: String
     private var island = true
@@ -148,6 +148,7 @@ class WallsActivity : Activity() {
         key = intent.getStringExtra(EXTRA_KEY) ?: Prefs.ISLAND_PIC
         island = key == Prefs.ISLAND_PIC
         liveMode = intent.getBooleanExtra(EXTRA_LIVE, false)
+        hw4kSupported = LiveMedia.supportsHardware4k()
 
         // Verified SFW live wallpaper feeds (desktop 16:9 for island; native portrait /mobile/ first for notifications).
         liveTopics = listOf(
@@ -293,8 +294,8 @@ class WallsActivity : Activity() {
     }
 
     private fun subtitleText(): String = when {
-        liveMode && island -> "Original 4K live wallpapers for the island"
-        liveMode -> "Original 4K live wallpapers for behind your notifications"
+        liveMode && island -> "Looping live wallpapers for the island"
+        liveMode -> "Looping live wallpapers for behind your notifications"
         island -> "Desktop wallpapers for the island"
         else -> "Phone wallpapers for behind your notifications"
     }
@@ -323,7 +324,7 @@ class WallsActivity : Activity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f),
         )
         modeBar.addView(
-            segment(R.drawable.ic_play, "Live 4K", liveMode) { switchMode(live = true) },
+            segment(R.drawable.ic_play, "Live", liveMode) { switchMode(live = true) },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f),
         )
     }
@@ -390,7 +391,6 @@ class WallsActivity : Activity() {
             }
         } else {
             val t = photoTopics.getOrNull(topicIndex) ?: photoTopics.first()
-            // Desktop pictures for the wide island, phone pictures for the tall center.
             val shape = if (island) "&ratios=16x9,16x10,21x9&atleast=1920x1080" else "&ratios=portrait&atleast=1080x1920"
             io.execute {
                 val result = try {
@@ -402,7 +402,6 @@ class WallsActivity : Activity() {
                     val list = (0 until data.length()).map { i ->
                         val o = data.getJSONObject(i)
                         val th = o.getJSONObject("thumbs")
-                        // "original" keeps the picture's real shape ("large" is a zoomed-in crop).
                         Wall(o.getString("id"), th.optString("original", th.optString("large")), o.getString("path"))
                     }
                     list to (j.optJSONObject("meta")?.optInt("last_page", 1) ?: 1)
@@ -494,10 +493,10 @@ class WallsActivity : Activity() {
     }
 
     /**
-     * Resolves the instant looping preview MP4 AND the real original 4K / 1080p / Mobile HD
-     * download streams from a MotionBGs detail page.
+     * Parses preview stream, poster, and download quality tiers directly from detail HTML
+     * (zero extra round-trips on desktop pages; canonical trailing slashes avoid 301 redirects).
      */
-    private fun resolveLiveStreams(detailHtml: String, detailUrl: String, expectedPreviewGen: Int): ResolvedLive {
+    private fun parseDetailHtml(detailHtml: String): ParsedDetail {
         val previewUrl = (LIVE_VIDEO_SOURCE_REGEX.find(detailHtml)?.groupValues?.getOrNull(1)
             ?: LIVE_ANY_MP4_REGEX.find(detailHtml)?.groupValues?.getOrNull(1))
             ?.takeIf { it.isNotBlank() }
@@ -507,95 +506,100 @@ class WallsActivity : Activity() {
             ?.takeIf { it.isNotBlank() }
             ?.let { absLiveUrl(it) }
 
-        val dlMap = LinkedHashMap<String, String>()
+        val options = ArrayList<LiveQuality>(3)
+        val seenTiers = HashSet<String>()
         var mediaId: String? = null
-        for (m in LIVE_DL_REGEX.findAll(detailHtml)) {
-            val tier = m.groupValues[1].lowercase(Locale.US)
-            val id = m.groupValues[2]
+
+        for (m in LIVE_DL_ANCHOR_REGEX.findAll(detailHtml)) {
+            val tier = m.groupValues[2].lowercase(Locale.US)
+            val id = m.groupValues[3]
+            val body = m.groupValues[4]
             if (mediaId == null) mediaId = id
-            dlMap.putIfAbsent(tier, "$LIVE_BASE/dl/$tier/$id")
+            if (!seenTiers.add(tier)) continue
+
+            val mbVal = LIVE_SIZE_MB_REGEX.find(body)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+            val bytesApprox = if (mbVal != null && mbVal > 0.0) (mbVal * 1024.0 * 1024.0).toLong() else 0L
+            val sizeLabel = if (mbVal != null && mbVal > 0.0) String.format(Locale.US, "%.1f MB", mbVal) else ""
+            val res = LIVE_RES_REGEX.find(body)?.groupValues?.getOrNull(1).orEmpty()
+
+            options += makeQuality(tier, id, bytesApprox, sizeLabel, res)
         }
+
         if (mediaId == null) {
             mediaId = LIVE_MEDIA_ID_REGEX.find(detailHtml)?.groupValues?.getOrNull(1)
         }
 
-        val options = ArrayList<LiveQuality>(3)
-
-        // Probe /dl/4k/<id> first so BOTH desktop and mobile pages default to true original 4K quality.
-        if (mediaId != null && previewGen == expectedPreviewGen && !isDestroyed) {
-            val url4k = dlMap["4k"] ?: "$LIVE_BASE/dl/4k/$mediaId"
-            val size4k = probeMp4Size(url4k, detailUrl)
-            if (size4k > 0L) {
-                options += LiveQuality(
-                    label = "4K",
-                    detail = "Original 4K",
-                    url = url4k,
-                    sizeBytes = size4k,
-                    is4k = true,
-                )
-            }
-        }
-
-        // Probe /dl/hd/<id> (1080p Full HD) as high-res option and automatic fallback.
-        if (mediaId != null && previewGen == expectedPreviewGen && !isDestroyed) {
-            val urlHd = dlMap["hd"] ?: "$LIVE_BASE/dl/hd/$mediaId"
-            val sizeHd = probeMp4Size(urlHd, detailUrl)
-            if (sizeHd > 0L) {
-                options += LiveQuality(
-                    label = "1080p",
-                    detail = "Full HD",
-                    url = urlHd,
-                    sizeBytes = sizeHd,
-                    is4k = false,
-                )
-            }
-        }
-
-        // Include native portrait Mobile HD when present on /mobile/ pages for users wanting a compact portrait clip.
-        val urlMhd = dlMap["mhd"]
-        if (urlMhd != null && previewGen == expectedPreviewGen && !isDestroyed) {
-            val sizeMhd = probeMp4Size(urlMhd, detailUrl)
-            if (sizeMhd > 0L) {
-                options += LiveQuality(
-                    label = "Portrait HD",
-                    detail = "Mobile HD",
-                    url = urlMhd,
-                    sizeBytes = sizeMhd,
-                    is4k = false,
-                )
-            }
-        }
-
         if (options.isEmpty() && previewUrl != null) {
             options += LiveQuality(
-                label = "HD",
-                detail = "Live video",
+                tier = "preview",
+                label = "Standard",
+                resolution = "",
                 url = previewUrl,
                 sizeBytes = 0L,
-                is4k = false,
+                sizeText = "",
             )
         }
 
-        return ResolvedLive(previewUrl, posterUrl, options)
+        return ParsedDetail(mediaId, previewUrl, posterUrl, sortQualities(options))
     }
 
-    /** Sends a fast HEAD check to confirm the endpoint returns video/mp4 and get its exact byte size. */
+    private fun makeQuality(
+        tier: String,
+        mediaId: String,
+        sizeBytes: Long,
+        sizeText: String,
+        parsedRes: String,
+    ): LiveQuality {
+        val url = "$LIVE_BASE/dl/$tier/$mediaId/"
+        val resolvedSizeText = sizeText.ifEmpty { formatMb(sizeBytes) }
+        return when (tier) {
+            "4k" -> LiveQuality("4k", "4K", parsedRes.ifEmpty { "3840x2160" }, url, sizeBytes, resolvedSizeText)
+            "hd" -> LiveQuality("hd", "1080p", parsedRes.ifEmpty { "1920x1080" }, url, sizeBytes, resolvedSizeText)
+            "mhd" -> LiveQuality("mhd", "Mobile HD", parsedRes.ifEmpty { "720x1280" }, url, sizeBytes, resolvedSizeText)
+            else -> LiveQuality(tier, tier.uppercase(Locale.US), parsedRes, url, sizeBytes, resolvedSizeText)
+        }
+    }
+
+    private fun sortQualities(list: List<LiveQuality>): List<LiveQuality> {
+        fun rank(tier: String) = when (tier) {
+            "4k" -> 0
+            "hd" -> 1
+            "mhd" -> 2
+            else -> 3
+        }
+        return list.sortedBy { rank(it.tier) }
+    }
+
+    /** Probes a canonical trailing-slash /dl/<tier>/<id>/ URL to verify video/mp4 and read exact size. */
     private fun probeMp4Size(url: String, referer: String): Long {
-        val c = openConn(url, browserUa = true, readTimeoutMs = 10_000, referer = referer)
-        return try {
-            c.requestMethod = "HEAD"
+        val c = openConn(url, browserUa = true, readTimeoutMs = 10_000, referer = referer, method = "HEAD")
+        try {
             val code = c.responseCode
             val ct = c.contentType?.lowercase(Locale.US).orEmpty()
             val len = c.contentLengthLong
             if (code in 200..299 && (ct.contains("video") || ct.contains("octet-stream") || ct.isEmpty()) && len > 0L && len <= MAX_LIVE_WALL_BYTES) {
-                len
+                return len
+            }
+        } catch (_: Throwable) {
+        } finally {
+            c.disconnect()
+        }
+        // Fallback: 1-byte Range GET in case a proxy strips HEAD Content-Length.
+        val g = openConn(url, browserUa = true, readTimeoutMs = 10_000, referer = referer, method = "GET", range = "bytes=0-0")
+        return try {
+            val code = g.responseCode
+            val ct = g.contentType?.lowercase(Locale.US).orEmpty()
+            val cr = g.getHeaderField("Content-Range").orEmpty()
+            val total = cr.substringAfter('/', "").toLongOrNull() ?: g.contentLengthLong
+            if (code in 200..299 && (ct.contains("video") || ct.contains("octet-stream")) && total > 0L && total <= MAX_LIVE_WALL_BYTES) {
+                total
             } else {
                 -1L
             }
         } catch (_: Throwable) {
             -1L
         } finally {
-            c.disconnect()
+            g.disconnect()
         }
     }
 
@@ -639,7 +643,8 @@ class WallsActivity : Activity() {
         val c = openConn(url, browserUa = true, readTimeoutMs = 60_000, referer = referer)
         return try {
             val code = c.responseCode
-            if (code !in 200..299) return false
+            val ct = c.contentType?.lowercase(Locale.US).orEmpty()
+            if (code !in 200..299 || ct.contains("text/html")) return false
             val expectedTotal = c.contentLengthLong
             var total = 0L
             var lastUiMs = 0L
@@ -659,7 +664,7 @@ class WallsActivity : Activity() {
                         out.write(buf, 0, n)
                         if (onProgress != null) {
                             val now = System.currentTimeMillis()
-                            if (now - lastUiMs >= 80L || (expectedTotal > 0L && total >= expectedTotal)) {
+                            if (now - lastUiMs >= 65L || (expectedTotal > 0L && total >= expectedTotal)) {
                                 lastUiMs = now
                                 onProgress(total, expectedTotal)
                             }
@@ -675,21 +680,45 @@ class WallsActivity : Activity() {
         }
     }
 
+    /**
+     * Opens an HTTP connection and manually follows up to 5 redirects (including relative
+     * Location headers and 301/307/308) while preserving User-Agent, Referer, and HTTP method.
+     */
     private fun openConn(
         url: String,
         browserUa: Boolean,
         readTimeoutMs: Int,
         referer: String = "$LIVE_BASE/",
+        method: String = "GET",
+        range: String? = null,
     ): HttpURLConnection {
-        val c = URL(url).openConnection() as HttpURLConnection
-        c.instanceFollowRedirects = true
-        c.setRequestProperty("User-Agent", if (browserUa) BROWSER_UA else "Halo-Android")
-        if (browserUa) {
-            c.setRequestProperty("Referer", referer)
+        var current = url
+        for (hop in 0 until 5) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = method
+                setRequestProperty("User-Agent", if (browserUa) BROWSER_UA else "Halo-Android")
+                if (browserUa) {
+                    setRequestProperty("Referer", referer)
+                    setRequestProperty("Accept", "*/*")
+                }
+                if (range != null) {
+                    setRequestProperty("Range", range)
+                }
+                connectTimeout = 15_000
+                readTimeout = readTimeoutMs
+            }
+            val code = conn.responseCode
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw Exception("Empty redirect")
+                current = URL(URL(current), loc).toString()
+                continue
+            }
+            return conn
         }
-        c.connectTimeout = 15_000
-        c.readTimeout = readTimeoutMs
-        return c
+        throw Exception("Too many redirects")
     }
 
     /** A thumbnail card in the shape it'll have: 16:9 for the island, 9:16 for notifications. */
@@ -711,7 +740,7 @@ class WallsActivity : Activity() {
                 setImageResource(R.drawable.ic_play)
                 imageTintList = ColorStateList.valueOf(Color.WHITE)
             }, LinearLayout.LayoutParams(dp(9), dp(9)))
-            addView(label("4K", 9.5f, Color.WHITE, true).apply {
+            addView(label("LIVE", 9.5f, Color.WHITE, true).apply {
                 letterSpacing = 0.05f
                 setPadding(dp(4), 0, 0, 0)
             })
@@ -742,7 +771,6 @@ class WallsActivity : Activity() {
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val w = MeasureSpec.getSize(widthMeasureSpec)
-            // As the wallpapers really are: desktop 16:9, phone 9:16.
             val h = if (island) (w * 9f / 16f).toInt() else (w * 16f / 9f).toInt()
             super.onMeasure(
                 MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
@@ -798,17 +826,16 @@ class WallsActivity : Activity() {
     }
 
     /**
-     * Shows the wallpaper in place with Set and Cancel.
-     * For static photos, loads the crisp full image.
-     * For live wallpapers, plays an instant muted looping preview and downloads
-     * the original 4K (3840x2160) or 1080p HD MP4 with live progress when Set is tapped.
+     * Shows the wallpaper preview sheet with Set and Cancel.
+     * In Live mode, plays an instant looping preview, displays a clean contained monochrome
+     * quality & download status card, and downloads the chosen original quality cleanly.
      */
     private fun preview(w: Wall) {
         if (sheet != null) closePreview()
         val myPreviewGen = ++previewGen
         val root = window.decorView as ViewGroup
         val s = FrameLayout(this).apply {
-            setBackgroundColor(Color.argb(235, 0, 0, 0))
+            setBackgroundColor(Color.argb(238, 0, 0, 0))
             isClickable = true
         }
         val box = LinearLayout(this).apply {
@@ -841,7 +868,6 @@ class WallsActivity : Activity() {
         }
         frame.addView(dimOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        var badgeText: TextView? = null
         if (w.isLive) {
             val badge = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -856,12 +882,10 @@ class WallsActivity : Activity() {
                     setImageResource(R.drawable.ic_play)
                     imageTintList = ColorStateList.valueOf(Color.WHITE)
                 }, LinearLayout.LayoutParams(dp(10), dp(10)))
-                val bt = label("LIVE", 10.5f, Color.WHITE, true).apply {
+                addView(label("LIVE", 10.5f, Color.WHITE, true).apply {
                     letterSpacing = 0.06f
                     setPadding(dp(5), 0, 0, 0)
-                }
-                badgeText = bt
-                addView(bt)
+                })
             }
             frame.addView(
                 badge,
@@ -873,155 +897,281 @@ class WallsActivity : Activity() {
         }
 
         val sw = resources.displayMetrics.widthPixels - dp(40)
-        // The whole wallpaper as it is: 16:9 for the island, 9:16 for notifications.
         box.addView(
             frame,
             if (island) {
                 LinearLayout.LayoutParams(sw, (sw * 9f / 16f).toInt())
             } else {
-                LinearLayout.LayoutParams((sw * 0.62f).toInt(), (sw * 0.62f * 16f / 9f).toInt())
+                LinearLayout.LayoutParams((sw * 0.56f).toInt(), (sw * 0.56f * 16f / 9f).toInt())
             },
         )
-
-        val state = label(
-            if (w.isLive) "Loading live preview and 4K stream…" else "Getting the full picture…",
-            13f,
-            Color.rgb(160, 160, 168),
-            false,
-        ).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, dp(14), 0, dp(10))
-        }
-        box.addView(state)
-
-        // Monochrome quality picker (only visible in Live mode when multiple quality tiers exist).
-        val qualityRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(0, 0, 0, dp(14))
-        }
-        box.addView(qualityRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
-        // Crisp monochrome progress bar shown during original 4K download.
-        val progressTrack = FrameLayout(this).apply {
-            background = round(Color.rgb(38, 38, 42), dpf(2f))
-            visibility = View.GONE
-        }
-        val progressFill = View(this).apply {
-            background = round(Color.WHITE, dpf(2f))
-        }
-        progressTrack.addView(progressFill, FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT))
-        box.addView(
-            progressTrack,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4)).apply {
-                bottomMargin = dp(14)
-            },
-        )
-
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val cancel = label("Cancel", 15f, Color.WHITE, true).apply {
-            gravity = Gravity.CENTER
-            background = round(Color.rgb(44, 44, 48), dpf(25f))
-            setOnClickListener { closePreview() }
-        }
-        val set = label(if (island) "Set for island" else "Set for notifications", 15f, Color.BLACK, true).apply {
-            gravity = Gravity.CENTER
-            background = round(Color.WHITE, dpf(25f))
-            alpha = 0.5f
-            isEnabled = false
-        }
-        row.addView(cancel, LinearLayout.LayoutParams(0, dp(50), 1f))
-        row.addView(set, LinearLayout.LayoutParams(0, dp(50), 1.4f).apply { marginStart = dp(10) })
-        box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        s.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
-        root.addView(s)
-        sheet = s
-        s.alpha = 0f
-        frame.scaleX = 0.9f
-        frame.scaleY = 0.9f
-        s.animate().alpha(1f).setDuration(180L).start()
-        frame.animate().scaleX(1f).scaleY(1f).setDuration(360L).setInterpolator(OvershootInterpolator(1.4f)).start()
 
         if (w.isLive) {
-            var liveOptions: List<LiveQuality> = emptyList()
-            var selectedIdx = 0
+            // Contained monochrome download quality + progress card.
+            val panel = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = GradientDrawable().apply {
+                    setColor(Color.rgb(18, 18, 21))
+                    setStroke(dp(1), Color.argb(26, 255, 255, 255))
+                    cornerRadius = dpf(18f)
+                }
+            }
+
+            val headerRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val statusLeft = label("Loading live preview…", 12.5f, Color.rgb(168, 168, 176), true).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val statusRight = label("", 12f, Color.WHITE, true).apply {
+                maxLines = 1
+                gravity = Gravity.END
+            }
+            headerRow.addView(statusLeft, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            headerRow.addView(statusRight, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(10)
+            })
+            panel.addView(headerRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            // Full-width recessed segmented selector for quality/size options.
+            val qualityTrack = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(dp(3), dp(3), dp(3), dp(3))
+                background = GradientDrawable().apply {
+                    setColor(Color.rgb(10, 10, 12))
+                    setStroke(dp(1), Color.argb(20, 255, 255, 255))
+                    cornerRadius = dpf(14f)
+                }
+                visibility = View.GONE
+            }
+            panel.addView(
+                qualityTrack,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(10)
+                },
+            )
+
+            // Smooth GPU-scaled monochrome download progress bar (no layout thrashing).
+            val progressTrack = FrameLayout(this).apply {
+                background = round(Color.rgb(36, 36, 42), dpf(3f))
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(v: View, o: Outline) {
+                        o.setRoundRect(0, 0, v.width, v.height, dpf(3f))
+                    }
+                }
+                visibility = View.GONE
+            }
+            val progressFill = View(this).apply {
+                background = round(Color.WHITE, dpf(3f))
+                pivotX = 0f
+                scaleX = 0f
+            }
+            progressTrack.addView(progressFill, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            panel.addView(
+                progressTrack,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                    topMargin = dp(10)
+                },
+            )
+
+            box.addView(
+                panel,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(14)
+                    bottomMargin = dp(14)
+                },
+            )
+
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val cancel = label("Cancel", 15f, Color.WHITE, true).apply {
+                gravity = Gravity.CENTER
+                background = round(Color.rgb(44, 44, 48), dpf(25f))
+                setOnClickListener { closePreview() }
+            }
+            val set = label(if (island) "Set for island" else "Set for notifications", 15f, Color.BLACK, true).apply {
+                gravity = Gravity.CENTER
+                background = round(Color.WHITE, dpf(25f))
+                alpha = 0.45f
+                isEnabled = false
+            }
+            row.addView(cancel, LinearLayout.LayoutParams(0, dp(50), 1f))
+            row.addView(set, LinearLayout.LayoutParams(0, dp(50), 1.4f).apply { marginStart = dp(10) })
+            box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            s.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            root.addView(s)
+            sheet = s
+            s.alpha = 0f
+            frame.scaleX = 0.92f
+            frame.scaleY = 0.92f
+            s.animate().alpha(1f).setDuration(180L).start()
+            frame.animate().scaleX(1f).scaleY(1f).setDuration(340L).setInterpolator(OvershootInterpolator(1.3f)).start()
+
+            var liveOptions = ArrayList<LiveQuality>()
+            var selectedTier = ""
+            var userPicked = false
             var readyPreviewFile: File? = null
             var resolvedPreviewUrl: String? = null
             var bestPoster: Bitmap? = thumbs.get(w.thumb)
             var downloading = false
 
-            fun updateQualityUi() {
-                val chosen = liveOptions.getOrNull(selectedIdx) ?: return
-                badgeText?.text = if (chosen.is4k) "4K LIVE" else "${chosen.label.uppercase(Locale.US)} LIVE"
-                val sizePart = formatMb(chosen.sizeBytes).takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
-                state.text = "${chosen.detail}$sizePart ready"
+            fun selectedQuality(): LiveQuality? =
+                liveOptions.firstOrNull { it.tier == selectedTier } ?: liveOptions.firstOrNull()
+
+            fun pickDefaultTier(opts: List<LiveQuality>): String {
+                val has4k = opts.any { it.tier == "4k" }
+                val hasHd = opts.any { it.tier == "hd" }
+                return when {
+                    has4k && hw4kSupported -> "4k"
+                    hasHd -> "hd"
+                    else -> opts.firstOrNull()?.tier.orEmpty()
+                }
+            }
+
+            fun renderQualityPanel() {
+                val active = selectedQuality() ?: return
+                if (!downloading) {
+                    statusLeft.text = "Quality"
+                    statusRight.text = listOf(active.resolution, active.sizeText).filter { it.isNotEmpty() }.joinToString(" · ")
+                }
                 if (liveOptions.size > 1) {
-                    qualityRow.visibility = View.VISIBLE
-                    qualityRow.removeAllViews()
-                    for ((i, opt) in liveOptions.withIndex()) {
-                        val active = i == selectedIdx
-                        val sizeStr = formatMb(opt.sizeBytes)
-                        val chipText = if (sizeStr.isNotEmpty()) "${opt.label} · $sizeStr" else opt.label
-                        qualityRow.addView(
-                            label(chipText, 12f, if (active) Color.BLACK else Color.rgb(215, 215, 222), true).apply {
-                                gravity = Gravity.CENTER
-                                setPadding(dp(13), dp(6), dp(13), dp(6))
-                                background = round(if (active) Color.WHITE else Color.rgb(34, 34, 38), dpf(15f))
-                                setOnClickListener {
-                                    if (!downloading && selectedIdx != i) {
-                                        selectedIdx = i
-                                        updateQualityUi()
-                                    }
+                    qualityTrack.visibility = View.VISIBLE
+                    qualityTrack.removeAllViews()
+                    for ((idx, opt) in liveOptions.withIndex()) {
+                        val isOn = opt.tier == active.tier
+                        val cell = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            gravity = Gravity.CENTER
+                            setPadding(dp(6), dp(8), dp(6), dp(8))
+                            background = if (isOn) round(Color.WHITE, dpf(11f)) else null
+                            addView(label(opt.label, 12.5f, if (isOn) Color.BLACK else Color.rgb(228, 228, 234), true).apply {
+                                maxLines = 1
+                            })
+                            val sub = opt.sizeText.ifEmpty { opt.resolution }
+                            if (sub.isNotEmpty()) {
+                                addView(label(sub, 10.5f, if (isOn) Color.rgb(65, 65, 72) else Color.rgb(138, 138, 146), false).apply {
+                                    maxLines = 1
+                                    setPadding(0, dp(1), 0, 0)
+                                })
+                            }
+                            isClickable = true
+                            setOnClickListener {
+                                if (!downloading && selectedTier != opt.tier) {
+                                    userPicked = true
+                                    selectedTier = opt.tier
+                                    renderQualityPanel()
                                 }
-                            },
-                            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                                if (i > 0) marginStart = dp(8)
+                            }
+                        }
+                        qualityTrack.addView(
+                            cell,
+                            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                if (idx > 0) marginStart = dp(3)
                             },
                         )
                     }
                 } else {
-                    qualityRow.visibility = View.GONE
+                    qualityTrack.visibility = View.GONE
                 }
             }
 
             io.execute {
-                val resolved = try {
+                val parsed = try {
                     val detailHtml = get(w.detailUrl, browserUa = true)
-                    resolveLiveStreams(detailHtml, w.detailUrl, myPreviewGen)
+                    parseDetailHtml(detailHtml)
                 } catch (_: Throwable) {
                     null
                 }
 
-                // Upgrade the preview poster bitmap if a sharper poster URL exists on the detail page.
-                val sharpPoster = resolved?.posterUrl?.let { pUrl ->
-                    try {
-                        val data = bytes(pUrl, browserUa = true)
-                        BitmapFactory.decodeByteArray(data, 0, data.size)
-                    } catch (_: Throwable) {
-                        null
-                    }
-                }
-                if (sharpPoster != null) {
-                    bestPoster = sharpPoster
+                if (parsed == null || parsed.options.isEmpty()) {
                     ui.post {
                         if (sheet === s && previewGen == myPreviewGen && !isDestroyed) {
-                            img.setImageBitmap(sharpPoster)
+                            statusLeft.text = "Couldn't load this wallpaper. Try another."
+                            statusRight.text = ""
+                        }
+                    }
+                    return@io
+                }
+
+                // Publish parsed options IMMEDIATELY so the user sees sizes right away without waiting on probes!
+                ui.post {
+                    if (sheet !== s || previewGen != myPreviewGen || isDestroyed) return@post
+                    resolvedPreviewUrl = parsed.previewUrl
+                    liveOptions = ArrayList(parsed.options)
+                    selectedTier = pickDefaultTier(liveOptions)
+                    renderQualityPanel()
+                    set.isEnabled = true
+                    set.animate().alpha(1f).setDuration(180L).start()
+                }
+
+                // On /mobile/ pages where only Mobile HD is in HTML, probe 4K and 1080p in parallel (non-blocking).
+                val mediaId = parsed.mediaId
+                if (mediaId != null && parsed.options.none { it.tier == "4k" }) {
+                    io.execute {
+                        val extras = ArrayList<LiveQuality>(2)
+                        val url4k = "$LIVE_BASE/dl/4k/$mediaId/"
+                        val size4k = probeMp4Size(url4k, w.detailUrl)
+                        if (size4k > 0L) {
+                            extras += makeQuality("4k", mediaId, size4k, formatMb(size4k), "3840x2160")
+                        }
+                        if (previewGen == myPreviewGen && !isDestroyed && parsed.options.none { it.tier == "hd" }) {
+                            val urlHd = "$LIVE_BASE/dl/hd/$mediaId/"
+                            val sizeHd = probeMp4Size(urlHd, w.detailUrl)
+                            if (sizeHd > 0L) {
+                                extras += makeQuality("hd", mediaId, sizeHd, formatMb(sizeHd), "1920x1080")
+                            }
+                        }
+                        if (extras.isNotEmpty()) {
+                            ui.post {
+                                if (sheet !== s || previewGen != myPreviewGen || isDestroyed || downloading) return@post
+                                val merged = ArrayList<LiveQuality>(liveOptions)
+                                for (ex in extras) {
+                                    if (merged.none { it.tier == ex.tier }) merged += ex
+                                }
+                                liveOptions = ArrayList(sortQualities(merged))
+                                if (!userPicked) {
+                                    selectedTier = pickDefaultTier(liveOptions)
+                                }
+                                renderQualityPanel()
+                            }
                         }
                     }
                 }
 
-                // Download the lightweight preview MP4 for instant playback in the sheet.
+                // Load sharper detail poster in parallel.
+                parsed.posterUrl?.let { pUrl ->
+                    io.execute {
+                        val bmp = try {
+                            val d = bytes(pUrl, browserUa = true)
+                            BitmapFactory.decodeByteArray(d, 0, d.size)
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (bmp != null) {
+                            bestPoster = bmp
+                            ui.post {
+                                if (sheet === s && previewGen == myPreviewGen && !isDestroyed) {
+                                    img.setImageBitmap(bmp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Download lightweight looping preview clip immediately for live playback.
+                val previewUrl = parsed.previewUrl ?: return@io
                 val previewTmp = File(cacheDir, "wall_preview_${myPreviewGen}_${w.id}.mp4")
-                val previewOk = resolved?.previewUrl != null &&
-                    downloadToFile(resolved.previewUrl, previewTmp, myPreviewGen, referer = w.detailUrl)
+                val previewOk = downloadToFile(previewUrl, previewTmp, myPreviewGen, referer = w.detailUrl)
                 if (!previewOk) {
                     try {
                         previewTmp.delete()
                     } catch (_: Throwable) {
                     }
+                    return@io
                 }
-
                 ui.post {
                     if (sheet !== s || previewGen != myPreviewGen || isDestroyed) {
                         try {
@@ -1030,65 +1180,56 @@ class WallsActivity : Activity() {
                         }
                         return@post
                     }
-                    if (resolved == null || resolved.options.isEmpty()) {
-                        state.text = "Couldn't load this live wallpaper. Try another."
-                        return@post
+                    readyPreviewFile = previewTmp
+                    previewFile = previewTmp
+                    if (downloading) return@post
+                    val lv = LiveVideoView(this).apply {
+                        setVideo(previewTmp, System.currentTimeMillis())
+                        activePlayback = true
                     }
-                    liveOptions = resolved.options
-                    resolvedPreviewUrl = resolved.previewUrl
-                    selectedIdx = 0
-                    if (previewOk) {
-                        readyPreviewFile = previewTmp
-                        previewFile = previewTmp
-                        val lv = LiveVideoView(this).apply {
-                            setVideo(previewTmp, System.currentTimeMillis())
-                            activePlayback = true
-                        }
-                        previewVideo = lv
-                        videoSlot.removeAllViews()
-                        videoSlot.addView(lv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-                    }
-                    updateQualityUi()
-                    set.isEnabled = true
-                    set.animate().alpha(1f).setDuration(200L).start()
+                    previewVideo = lv
+                    videoSlot.removeAllViews()
+                    videoSlot.addView(lv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
                 }
             }
 
             set.setOnClickListener {
                 if (downloading) return@setOnClickListener
-                val chosen = liveOptions.getOrNull(selectedIdx) ?: return@setOnClickListener
+                val chosen = selectedQuality() ?: return@setOnClickListener
                 downloading = true
+                previewVideo?.activePlayback = false
                 set.isEnabled = false
-                set.alpha = 0.5f
-                qualityRow.alpha = 0.45f
+                set.alpha = 0.45f
+                qualityTrack.alpha = 0.45f
                 progressTrack.visibility = View.VISIBLE
-                progressFill.layoutParams = (progressFill.layoutParams as FrameLayout.LayoutParams).apply { width = 0 }
-                progressFill.requestLayout()
+                progressFill.scaleX = 0.02f
+                statusLeft.text = "Downloading ${chosen.label}…"
+                statusRight.text = "0%"
                 val fallbackPoster = bestPoster
 
                 io.execute {
-                    // Build download candidates: chosen quality first, then automatic lower-tier fallback if 4K fails to decode.
                     val candidates = ArrayList<LiveQuality>()
                     candidates += chosen
                     liveOptions.forEach { opt ->
-                        if (opt !== chosen && opt.url != chosen.url) candidates += opt
+                        if (opt.tier != chosen.tier && opt.url != chosen.url) candidates += opt
                     }
 
                     var finalResult: LiveMedia.ImportResult? = null
-                    var usedLabel = chosen.detail
+                    var usedLabel = chosen.label
                     for ((attemptIdx, opt) in candidates.withIndex()) {
                         if (previewGen != myPreviewGen || isDestroyed) break
                         ui.post {
                             if (sheet === s && previewGen == myPreviewGen && !isDestroyed) {
-                                state.text = if (attemptIdx == 0) {
-                                    "Downloading ${opt.detail}…"
+                                statusLeft.text = if (attemptIdx == 0) {
+                                    "Downloading ${opt.label}…"
                                 } else {
-                                    "Switching to ${opt.detail}…"
+                                    "Trying ${opt.label}…"
                                 }
+                                statusRight.text = "0%"
+                                progressFill.scaleX = 0.02f
                             }
                         }
 
-                        // If the only available option is the already-downloaded preview clip, reuse it directly.
                         val reusePreview = readyPreviewFile != null &&
                             readyPreviewFile!!.exists() &&
                             opt.url == resolvedPreviewUrl
@@ -1105,18 +1246,13 @@ class WallsActivity : Activity() {
                                 ui.post {
                                     if (sheet !== s || previewGen != myPreviewGen || isDestroyed) return@post
                                     if (total > 0L) {
-                                        val frac = (got.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                                        val pct = (frac * 100f).toInt()
-                                        state.text = "Downloading ${opt.detail}… $pct% (${formatMb(got)} / ${formatMb(total)})"
-                                        val trackW = progressTrack.width
-                                        if (trackW > 0) {
-                                            progressFill.layoutParams = (progressFill.layoutParams as FrameLayout.LayoutParams).apply {
-                                                width = (trackW * frac).toInt().coerceAtLeast(dp(6))
-                                            }
-                                            progressFill.requestLayout()
-                                        }
+                                        val frac = (got.toFloat() / total.toFloat()).coerceIn(0.02f, 1f)
+                                        val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                        statusRight.text = "$pct% · ${formatMb(got)} / ${formatMb(total)}"
+                                        progressFill.scaleX = frac
                                     } else {
-                                        state.text = "Downloading ${opt.detail}… ${formatMb(got)}"
+                                        statusRight.text = formatMb(got)
+                                        progressFill.scaleX = 0.35f
                                     }
                                 }
                             }
@@ -1132,7 +1268,7 @@ class WallsActivity : Activity() {
                             continue
                         }
 
-                        // Lock out cancel/back synchronously before touching disk install.
+                        // Lock cancel/back synchronously before touching disk install.
                         installing = true
                         if (previewGen != myPreviewGen || isDestroyed) {
                             installing = false
@@ -1147,14 +1283,12 @@ class WallsActivity : Activity() {
                         ui.post {
                             if (sheet === s && previewGen == myPreviewGen && !isDestroyed) {
                                 cancel.isEnabled = false
-                                state.text = "Installing ${opt.detail}…"
-                                val trackW = progressTrack.width
-                                if (trackW > 0) {
-                                    progressFill.layoutParams = (progressFill.layoutParams as FrameLayout.LayoutParams).apply { width = trackW }
-                                    progressFill.requestLayout()
-                                }
+                                statusLeft.text = "Applying ${opt.label}…"
+                                statusRight.text = "100%"
+                                progressFill.scaleX = 1f
                             }
                         }
+
                         val res = LiveMedia.installVideoFile(this, dlFile, key, fallbackPoster)
                         if (!reusePreview) {
                             try {
@@ -1164,7 +1298,7 @@ class WallsActivity : Activity() {
                         }
                         if (res.ok) {
                             finalResult = res
-                            usedLabel = opt.detail
+                            usedLabel = opt.label
                             break
                         } else {
                             installing = false
@@ -1183,16 +1317,18 @@ class WallsActivity : Activity() {
                         if (finalResult?.ok == true) {
                             releasePreviewResources()
                             HaloService.instance?.reloadPrefs()
-                            if (island) IslandStore.showPop(usedLabel, "Set", Colors.INK, R.drawable.ic_play, 2_400L)
+                            if (island) IslandStore.showPop("Live wallpaper", "$usedLabel set", Colors.INK, R.drawable.ic_play, 2_400L)
                             setResult(RESULT_OK)
                             finish()
                         } else {
+                            previewVideo?.activePlayback = true
                             progressTrack.visibility = View.GONE
-                            qualityRow.alpha = 1f
+                            qualityTrack.alpha = 1f
                             cancel.isEnabled = true
                             set.isEnabled = true
                             set.alpha = 1f
-                            state.text = finalResult?.error ?: "Couldn't download live wallpaper. Try again."
+                            statusLeft.text = finalResult?.error ?: "Couldn't download wallpaper. Try another."
+                            statusRight.text = ""
                         }
                     }
                 }
@@ -1201,6 +1337,35 @@ class WallsActivity : Activity() {
         }
 
         // Static photo path: shrink to at most 2160 px and keep ready to save.
+        val state = label("Getting the full picture…", 13f, Color.rgb(160, 160, 168), false).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(16), 0, dp(16))
+        }
+        box.addView(state)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancel = label("Cancel", 15f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            background = round(Color.rgb(44, 44, 48), dpf(25f))
+            setOnClickListener { closePreview() }
+        }
+        val set = label(if (island) "Set for island" else "Set for notifications", 15f, Color.BLACK, true).apply {
+            gravity = Gravity.CENTER
+            background = round(Color.WHITE, dpf(25f))
+            alpha = 0.45f
+            isEnabled = false
+        }
+        row.addView(cancel, LinearLayout.LayoutParams(0, dp(50), 1f))
+        row.addView(set, LinearLayout.LayoutParams(0, dp(50), 1.4f).apply { marginStart = dp(10) })
+        box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        s.addView(box, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        root.addView(s)
+        sheet = s
+        s.alpha = 0f
+        frame.scaleX = 0.92f
+        frame.scaleY = 0.92f
+        s.animate().alpha(1f).setDuration(180L).start()
+        frame.animate().scaleX(1f).scaleY(1f).setDuration(340L).setInterpolator(OvershootInterpolator(1.3f)).start()
+
         var full: Bitmap? = null
         io.execute {
             val b = try {
@@ -1223,7 +1388,7 @@ class WallsActivity : Activity() {
                 img.setImageBitmap(b)
                 state.text = if (island) "The island shows the middle of it" else "Fills the space behind your notifications"
                 set.isEnabled = true
-                set.animate().alpha(1f).setDuration(200L).start()
+                set.animate().alpha(1f).setDuration(180L).start()
             }
         }
         set.setOnClickListener {
@@ -1317,8 +1482,16 @@ class WallsActivity : Activity() {
             "(?:https://motionbgs\\.com)?(/media/\\d+/[^\"'\\s>]+\\.mp4)",
             RegexOption.IGNORE_CASE,
         )
-        private val LIVE_DL_REGEX = Regex(
-            "/dl/(4k|hd|mhd)/(\\d+)",
+        private val LIVE_DL_ANCHOR_REGEX = Regex(
+            "<a[^>]*href=[\"']?(/dl/(4k|hd|mhd)/(\\d+)/?)[\"']?[^>]*>([\\s\\S]{0,600}?)</a>",
+            RegexOption.IGNORE_CASE,
+        )
+        private val LIVE_SIZE_MB_REGEX = Regex(
+            "\\((\\d+(?:\\.\\d+)?)\\s*Mb\\)",
+            RegexOption.IGNORE_CASE,
+        )
+        private val LIVE_RES_REGEX = Regex(
+            "(\\d{3,4}x\\d{3,4})",
             RegexOption.IGNORE_CASE,
         )
         private val LIVE_MEDIA_ID_REGEX = Regex(
