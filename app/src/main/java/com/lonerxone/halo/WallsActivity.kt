@@ -1093,7 +1093,7 @@ class WallsActivity : Activity() {
                             statusRight.text = ""
                         }
                     }
-                    return@io
+                    return@execute
                 }
 
                 // Publish parsed options IMMEDIATELY so the user sees sizes right away without waiting on probes!
@@ -1162,7 +1162,7 @@ class WallsActivity : Activity() {
                 }
 
                 // Download lightweight looping preview clip immediately for live playback.
-                val previewUrl = parsed.previewUrl ?: return@io
+                val previewUrl = parsed.previewUrl ?: return@execute
                 val previewTmp = File(cacheDir, "wall_preview_${myPreviewGen}_${w.id}.mp4")
                 val previewOk = downloadToFile(previewUrl, previewTmp, myPreviewGen, referer = w.detailUrl)
                 if (!previewOk) {
@@ -1170,7 +1170,7 @@ class WallsActivity : Activity() {
                         previewTmp.delete()
                     } catch (_: Throwable) {
                     }
-                    return@io
+                    return@execute
                 }
                 ui.post {
                     if (sheet !== s || previewGen != myPreviewGen || isDestroyed) {
