@@ -149,6 +149,71 @@ object LiveMedia {
         }
     }
 
+    /**
+     * Installs an already-downloaded local MP4 file (e.g. from the built-in live wallpaper gallery)
+     * using the exact same atomic, timestamp-versioned storage pipeline as gallery imports.
+     */
+    fun installVideoFile(
+        context: Context,
+        sourceFile: File,
+        key: String,
+        fallbackPoster: Bitmap? = null,
+    ): ImportResult {
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) {
+            return ImportResult(ok = false, error = "Live wallpaper file missing")
+        }
+        if (sourceFile.length() > MAX_VIDEO_BYTES) {
+            return ImportResult(ok = false, error = "Video is too large (max 50 MB)")
+        }
+        val stamp = System.currentTimeMillis()
+        val dst = Prefs.mediaFile(context, key, "mp4", stamp)
+        // Use a "staging_" prefix so it can never match clearLiveMedia's "${key}_" cleanup scan.
+        val tmp = File(context.filesDir, "staging_${key}_${stamp}.mp4")
+        return try {
+            sourceFile.copyTo(tmp, overwrite = true)
+            val poster = extractVideoPoster(tmp) ?: fallbackPoster
+                ?: return ImportResult(ok = false, error = "Unsupported video format").also { tmp.delete() }
+            if (dst.exists()) dst.delete()
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+                tmp.delete()
+            }
+            if (!dst.exists() || dst.length() <= 0L) {
+                return ImportResult(ok = false, error = "Couldn't save video file")
+            }
+            savePosterAtomic(context, key, stamp, poster)
+            Prefs.get(context).edit()
+                .putLong(key, stamp)
+                .putString(Prefs.picKindKey(key), MediaKind.VIDEO.prefValue)
+                .putString(Prefs.picPathKey(key), dst.name)
+                .commit()
+            Prefs.clearLiveMedia(context, key, keepName = dst.name)
+            ImportResult(ok = true, kind = MediaKind.VIDEO)
+        } catch (_: Throwable) {
+            tmp.delete()
+            ImportResult(ok = false, error = "Couldn't save live wallpaper")
+        }
+    }
+
+    /**
+     * Installs a decoded static photo bitmap atomically and clears any previous live media.
+     */
+    fun installPhotoBitmap(context: Context, bitmap: Bitmap, key: String): ImportResult {
+        return try {
+            val stamp = System.currentTimeMillis()
+            Prefs.clearLiveMedia(context, key)
+            savePosterAtomic(context, key, stamp, bitmap)
+            Prefs.get(context).edit()
+                .putLong(key, stamp)
+                .putString(Prefs.picKindKey(key), MediaKind.PHOTO.prefValue)
+                .remove(Prefs.picPathKey(key))
+                .commit()
+            ImportResult(ok = true, kind = MediaKind.PHOTO)
+        } catch (_: Throwable) {
+            ImportResult(ok = false, error = "Couldn't save wallpaper")
+        }
+    }
+
     private fun importAnimatedImage(
         context: Context,
         uri: Uri,
