@@ -143,9 +143,11 @@ class HaloService : AccessibilityService(), IslandView.Host {
             when (intent.action) {
                 Intent.ACTION_POWER_CONNECTED -> onCharging()
                 Intent.ACTION_SCREEN_OFF -> {
+                    island?.setScreenActive(false)
                     setLocked(true)
                 }
                 Intent.ACTION_SCREEN_ON -> {
+                    island?.setScreenActive(true)
                     UpdateWatch.maybeCheck(this@HaloService)
                     ensureListener()
                     watchCalls()
@@ -806,33 +808,27 @@ class HaloService : AccessibilityService(), IslandView.Host {
         v.glassStrength = p.getInt(Prefs.GLASS, 0) / 100f
         v.artBackdrop = p.getBoolean(Prefs.ART_BACKDROP, true)
         v.picDim = p.getInt(Prefs.PIC_DIM, 45).coerceIn(0, 90) / 100f
-        val ip = loadPic(p, Prefs.ISLAND_PIC)
-        if (ip !== v.islandPic) v.islandPic = ip
-        val pp = loadPic(p, Prefs.PANEL_PIC)
-        if (pp !== v.panelPic) v.panelPic = pp
+        val ib = loadBackdrop(p, Prefs.ISLAND_PIC)
+        val pb = loadBackdrop(p, Prefs.PANEL_PIC)
+        v.setBackdrops(ib, pb)
         // Only Halo's own switch turns the effects off. Battery saver just slows
         // the clock updates; the bars and the cover backdrop stay.
         v.lowPower = p.getBoolean(Prefs.LOW_POWER, false)
         v.saver = getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
     }
 
-    private val picCache = HashMap<String, Pair<Long, android.graphics.Bitmap>>()
+    private val backdropCache = HashMap<String, LoadedBackdrop>()
 
-    /** Decodes a saved picture once per change (the pref holds a timestamp). */
-    private fun loadPic(p: android.content.SharedPreferences, key: String): android.graphics.Bitmap? {
+    /** Decodes a saved photo, animated GIF, or live video once per change (the pref holds a timestamp). */
+    private fun loadBackdrop(p: android.content.SharedPreferences, key: String): LoadedBackdrop? {
         val stamp = p.getLong(key, 0L)
         if (stamp == 0L) {
-            picCache.remove(key)
+            backdropCache.remove(key)?.animatedDrawable?.stop()
             return null
         }
-        picCache[key]?.let { if (it.first == stamp) return it.second }
-        val f = Prefs.picFile(this, key)
-        if (!f.exists()) return null
-        return try {
-            android.graphics.BitmapFactory.decodeFile(f.absolutePath)?.also { picCache[key] = stamp to it }
-        } catch (_: Throwable) {
-            null
-        }
+        backdropCache[key]?.let { if (it.stamp == stamp) return it }
+        backdropCache.remove(key)?.animatedDrawable?.stop()
+        return LiveMedia.loadBackdrop(this, p, key)?.also { backdropCache[key] = it }
     }
 
     /** Called by the settings screen after a full preference change. */

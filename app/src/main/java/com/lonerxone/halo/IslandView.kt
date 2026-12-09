@@ -209,6 +209,183 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
     /** 0..0.9: black laid over the pictures so text stays readable. */
     var picDim = 0.45f
+        set(value) {
+            field = value
+            videoDimView?.alpha = value
+            invalidate()
+        }
+    private var screenActive = true
+    private var islandAnim: android.graphics.drawable.AnimatedImageDrawable? = null
+    private var panelAnim: android.graphics.drawable.AnimatedImageDrawable? = null
+    private var islandVideo: java.io.File? = null
+    private var panelVideo: java.io.File? = null
+    private var videoHost: FrameLayout? = null
+    private var liveVideoView: LiveVideoView? = null
+    private var videoDimView: View? = null
+    private var videoLastW = 0
+    private var videoLastH = 0
+    private val mediaClipPath = android.graphics.Path()
+    private val animCallback = object : Drawable.Callback {
+        override fun invalidateDrawable(who: Drawable) {
+            invalidate()
+        }
+        override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
+            postDelayed(what, (`when` - SystemClock.uptimeMillis()).coerceAtLeast(0L))
+        }
+        override fun unscheduleDrawable(who: Drawable, what: Runnable) {
+            removeCallbacks(what)
+        }
+    }
+
+    fun setScreenActive(active: Boolean) {
+        if (screenActive == active) return
+        screenActive = active
+        syncLiveMediaPlayback()
+    }
+
+    fun setBackdrops(island: LoadedBackdrop?, panel: LoadedBackdrop?) {
+        val nextIslandPic = island?.poster
+        if (nextIslandPic !== islandPic) islandPic = nextIslandPic
+        val nextPanelPic = panel?.poster
+        if (nextPanelPic !== panelPic) panelPic = nextPanelPic
+
+        val nextIslandAnim = island?.animatedDrawable
+        if (nextIslandAnim !== islandAnim) {
+            islandAnim?.stop()
+            islandAnim?.callback = null
+            islandAnim = nextIslandAnim
+            islandAnim?.callback = animCallback
+        }
+        val nextPanelAnim = panel?.animatedDrawable
+        if (nextPanelAnim !== panelAnim) {
+            panelAnim?.stop()
+            panelAnim?.callback = null
+            panelAnim = nextPanelAnim
+            panelAnim?.callback = animCallback
+        }
+        islandVideo = island?.videoFile
+        panelVideo = panel?.videoFile
+        syncLiveMediaPlayback()
+        invalidate()
+    }
+
+    private fun activeVideoFile(): java.io.File? {
+        if (mode == Mode.IDLE || mode == Mode.HIDDEN || lowPower || !screenActive) return null
+        return when {
+            mode == Mode.PANEL -> panelVideo
+            islandVideo != null -> islandVideo
+            content is Content.Siphon -> panelVideo
+            else -> null
+        }
+    }
+
+    private fun ensureVideoHost(): FrameLayout {
+        videoHost?.let { return it }
+        val host = FrameLayout(context).apply {
+            visibility = View.GONE
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(v: View, outline: Outline) {
+                    if (liveRect.isEmpty) {
+                        outline.setRoundRect(0, 0, v.width, v.height, liveR)
+                        return
+                    }
+                    val ox = v.left + v.translationX
+                    val oy = v.top + v.translationY
+                    val l = (liveRect.left - ox).toInt().coerceIn(0, v.width)
+                    val t = (liveRect.top - oy).toInt().coerceIn(0, v.height)
+                    val r = (liveRect.right - ox).toInt().coerceIn(l, v.width)
+                    val b = (liveRect.bottom - oy).toInt().coerceIn(t, v.height)
+                    outline.setRoundRect(l, t, r, b, liveR.coerceAtMost(minOf(r - l, b - t) / 2f))
+                }
+            }
+            clipToOutline = true
+        }
+        val video = LiveVideoView(context)
+        val dim = View(context).apply {
+            setBackgroundColor(Color.BLACK)
+            alpha = picDim
+        }
+        host.addView(video, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        host.addView(dim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(host, 0, LayoutParams(1, 1, Gravity.TOP or Gravity.START))
+        videoHost = host
+        liveVideoView = video
+        videoDimView = dim
+        return host
+    }
+
+    private fun syncLiveMediaPlayback() {
+        val visible = mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower && screenActive
+        val wantPanelGif = visible && mode == Mode.PANEL && panelAnim != null
+        val wantIslandGif = visible && mode != Mode.PANEL && (islandAnim != null || (content is Content.Siphon && panelAnim != null))
+        val activeGif = when {
+            wantPanelGif -> panelAnim
+            wantIslandGif -> islandAnim ?: panelAnim
+            else -> null
+        }
+        islandAnim?.let { a ->
+            if (a === activeGif) {
+                if (!a.isRunning) a.start()
+            } else if (a.isRunning) {
+                a.stop()
+            }
+        }
+        panelAnim?.let { a ->
+            if (a === activeGif) {
+                if (!a.isRunning) a.start()
+            } else if (a.isRunning) {
+                a.stop()
+            }
+        }
+
+        val vf = activeVideoFile()
+        if (vf == null) {
+            liveVideoView?.activePlayback = false
+            videoHost?.visibility = View.GONE
+            return
+        }
+        val host = ensureVideoHost()
+        val video = liveVideoView ?: return
+        val tw = max(t(0), v(0)).toInt().coerceAtLeast(1)
+        val th = max(t(1), v(1)).toInt().coerceAtLeast(1)
+        val cx = clampCx(t(10), tw.toFloat())
+        val cy = t(6)
+        val targetLeft = (cx - tw / 2f).toInt()
+        val targetTop = (cy - th / 2f).toInt()
+        val lp = host.layoutParams as LayoutParams
+        if (lp.width != tw || lp.height != th || lp.leftMargin != targetLeft || lp.topMargin != targetTop) {
+            lp.width = tw
+            lp.height = th
+            lp.leftMargin = targetLeft
+            lp.topMargin = targetTop
+            videoLastW = tw
+            videoLastH = th
+            host.layoutParams = lp
+        }
+        videoDimView?.alpha = picDim
+        video.videoFile = vf
+        video.activePlayback = true
+        if (host.visibility != View.VISIBLE) {
+            host.visibility = View.VISIBLE
+            host.alpha = 0f
+        }
+        updateVideoFrame()
+    }
+
+    private fun updateVideoFrame() {
+        val host = videoHost ?: return
+        if (host.visibility != View.VISIBLE) return
+        val a = v(3).coerceIn(0f, 1f)
+        val grow = growth()
+        val mix = if (mode == Mode.PANEL) 0f else v(11).coerceIn(0f, 1f)
+        val fade = a * grow * (1f - mix * 0.92f)
+        host.alpha = fade.coerceIn(0f, 1f)
+        host.translationY = v(6) - t(6)
+        host.translationX = clampCx(v(10), v(0)) - clampCx(t(10), t(0))
+        liveVideoView?.zoomScale = 1f + 0.055f * (1f - grow)
+        host.invalidateOutline()
+    }
+
     private var islandShader: BitmapShader? = null
     private var panelShader: BitmapShader? = null
     private val picPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -402,6 +579,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         builtKey = null
         refresh()
         updateTouchArea()
+        syncLiveMediaPlayback()
     }
 
     /** Fast live adaptation for settings sliders and visual toggles without tearing down the service state. */
@@ -414,6 +592,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             invalidate()
         }
         updateTouchArea()
+        syncLiveMediaPlayback()
     }
 
     /** Smoothly hands off from the open notification panel directly into the SIPHON island. */
@@ -423,6 +602,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     fun reattachTouch() {
         updateTouchArea()
+        syncLiveMediaPlayback()
     }
 
     /** A touch landed somewhere else on the screen: retract. */
@@ -1349,6 +1529,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         springs[12].to(if (show) 1f else 0f, k * 0.45f, if (show) 0.4f else 0.6f)
         if (before != t(7)) {
             updateTouchArea()
+        syncLiveMediaPlayback()
             startFrames()
         } else {
             invalidate()
@@ -1429,6 +1610,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         springs[8].to(if (show) bubbleD() else bubbleD() * 0.4f, k * 0.9f, 0.36f)
         springs[12].to(if (show) 1f else 0f, k * 0.45f, if (show) 0.4f else 0.6f)
         updateTouchArea()
+        syncLiveMediaPlayback()
 
         if (scale <= 0f || !isAttachedToWindow) {
             for (s in springs) s.snap(s.target)
@@ -1650,25 +1832,58 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return max(byH, byW).coerceIn(0f, 1f)
     }
 
+    private fun paintAnimatedDrawable(canvas: Canvas, dr: android.graphics.drawable.AnimatedImageDrawable, r: Float, alpha: Float, zoom: Float = 1f) {
+        val iw = dr.intrinsicWidth
+        val ih = dr.intrinsicHeight
+        if (iw <= 0 || ih <= 0) return
+        val f = if (shareFrame) picFrame else rect
+        val s = max(f.width() / iw, f.height() / ih) * zoom
+        val dw = iw * s
+        val dh = ih * s
+        val dl = (f.centerX() - dw / 2f).toInt()
+        val dt = (f.centerY() - dh / 2f).toInt()
+        mediaClipPath.reset()
+        mediaClipPath.addRoundRect(rect, r, r, android.graphics.Path.Direction.CW)
+        canvas.save()
+        canvas.clipPath(mediaClipPath)
+        dr.setBounds(dl, dt, (dl + dw).toInt(), (dt + dh).toInt())
+        dr.alpha = (255 * alpha).toInt().coerceIn(0, 255)
+        dr.draw(canvas)
+        canvas.restore()
+    }
+
     private fun drawPicture(canvas: Canvas, r: Float, a: Float) {
         if (mode == Mode.IDLE || mode == Mode.HIDDEN) return
         val grow = growth()
         val f = a * grow
         if (f <= 0.01f) return
+        val settleZoom = 1f + 0.055f * (1f - grow)
         if (mode == Mode.PANEL) {
+            val anim = panelAnim?.takeIf { !lowPower && screenActive }
+            if (anim != null) {
+                paintAnimatedDrawable(canvas, anim, r, f, settleZoom)
+                dim(canvas, r, picDim * f)
+                return
+            }
             val sh = panelShader ?: return
             val bmp = panelPic ?: return
-            paintCropped(canvas, sh, bmp, r, f)
+            paintCropped(canvas, sh, bmp, r, f, settleZoom)
             dim(canvas, r, picDim * f)
             return
         }
-        // Your island picture underneath (or panel picture if the user only set that and Siphon is open)...
+        // Your island picture / animated GIF underneath (or panel media if Siphon is open)...
         val mix = v(11).coerceIn(0f, 1f)
-        val ish = islandShader ?: if (content is Content.Siphon) panelShader else null
-        val ibmp = if (islandShader != null) islandPic else if (content is Content.Siphon) panelPic else null
-        if (ish != null && ibmp != null) {
-            paintCropped(canvas, ish, ibmp, r, f)
+        val activeGif = (islandAnim ?: if (content is Content.Siphon) panelAnim else null)?.takeIf { !lowPower && screenActive }
+        if (activeGif != null) {
+            paintAnimatedDrawable(canvas, activeGif, r, f, settleZoom)
             dim(canvas, r, picDim * f * (1f - mix))
+        } else {
+            val ish = islandShader ?: if (content is Content.Siphon) panelShader else null
+            val ibmp = if (islandShader != null) islandPic else if (content is Content.Siphon) panelPic else null
+            if (ish != null && ibmp != null) {
+                paintCropped(canvas, ish, ibmp, r, f, settleZoom)
+                dim(canvas, r, picDim * f * (1f - mix))
+            }
         }
         // ...and the music cover washing in over it.
         val csh = coverShader
@@ -1701,16 +1916,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         picFrame.union(bubbleX - bubbleD / 2f, cy - bubbleD / 2f, bubbleX + bubbleD / 2f, cy + bubbleD / 2f)
     }
 
-    private fun cropMatrix(bmp: Bitmap) {
+    private fun cropMatrix(bmp: Bitmap, zoom: Float = 1f) {
         val f = if (shareFrame) picFrame else rect
-        val s = max(f.width() / bmp.width, f.height() / bmp.height)
+        val s = max(f.width() / bmp.width, f.height() / bmp.height) * zoom
         picMatrix.reset()
         picMatrix.setScale(s, s)
         picMatrix.postTranslate(f.centerX() - bmp.width * s / 2f, f.centerY() - bmp.height * s / 2f)
     }
 
-    private fun paintCropped(canvas: Canvas, shader: BitmapShader, bmp: Bitmap, r: Float, alpha: Float) {
-        cropMatrix(bmp)
+    private fun paintCropped(canvas: Canvas, shader: BitmapShader, bmp: Bitmap, r: Float, alpha: Float, zoom: Float = 1f) {
+        cropMatrix(bmp, zoom)
         shader.setLocalMatrix(picMatrix)
         picPaint.shader = shader
         picPaint.alpha = (255 * alpha).toInt().coerceIn(0, 255)
@@ -1933,17 +2148,36 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             if (neck != null) canvas.drawPath(neck, bubblePaint)
         }
         canvas.drawCircle(bx, by, d / 2f, bubblePaint)
-        // Your island picture continues into the bubble (the same sheet as the pill).
+        // Your island picture or animated GIF continues into the bubble (the same sheet as the pill).
+        val bubbleGif = islandAnim?.takeIf { !lowPower && screenActive }
         val ish = islandShader
         val ibmp = islandPic
-        if (!b.small && b.image == null && ish != null && ibmp != null && shareFrame) {
-            cropMatrix(ibmp)
-            ish.setLocalMatrix(picMatrix)
-            picPaint.shader = ish
-            picPaint.alpha = (255 * ba).toInt()
-            canvas.drawCircle(bx, by, d / 2f, picPaint)
-            dimPaint.color = Color.argb((255 * picDim * ba).toInt().coerceIn(0, 255), 0, 0, 0)
-            canvas.drawCircle(bx, by, d / 2f, dimPaint)
+        if (!b.small && b.image == null && shareFrame) {
+            if (bubbleGif != null && bubbleGif.intrinsicWidth > 0 && bubbleGif.intrinsicHeight > 0) {
+                val s = max(picFrame.width() / bubbleGif.intrinsicWidth, picFrame.height() / bubbleGif.intrinsicHeight)
+                val dw = bubbleGif.intrinsicWidth * s
+                val dh = bubbleGif.intrinsicHeight * s
+                val dl = (picFrame.centerX() - dw / 2f).toInt()
+                val dt = (picFrame.centerY() - dh / 2f).toInt()
+                mediaClipPath.reset()
+                mediaClipPath.addCircle(bx, by, d / 2f, android.graphics.Path.Direction.CW)
+                canvas.save()
+                canvas.clipPath(mediaClipPath)
+                bubbleGif.setBounds(dl, dt, (dl + dw).toInt(), (dt + dh).toInt())
+                bubbleGif.alpha = (255 * ba).toInt().coerceIn(0, 255)
+                bubbleGif.draw(canvas)
+                canvas.restore()
+                dimPaint.color = Color.argb((255 * picDim * ba).toInt().coerceIn(0, 255), 0, 0, 0)
+                canvas.drawCircle(bx, by, d / 2f, dimPaint)
+            } else if (ish != null && ibmp != null) {
+                cropMatrix(ibmp)
+                ish.setLocalMatrix(picMatrix)
+                picPaint.shader = ish
+                picPaint.alpha = (255 * ba).toInt()
+                canvas.drawCircle(bx, by, d / 2f, picPaint)
+                dimPaint.color = Color.argb((255 * picDim * ba).toInt().coerceIn(0, 255), 0, 0, 0)
+                canvas.drawCircle(bx, by, d / 2f, dimPaint)
+            }
         }
 
         val inner = d / 2f - if (b.small) dpf(4f) else dpf(5f)
@@ -2005,8 +2239,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 outH = old.height.coerceAtLeast(1)
                 outCy = old.top + old.height / 2f + old.translationY
                 old.clipToOutline = false
-                old.getChildAt(0)?.animate()?.translationY(-dpf(5f))?.setDuration(HaloTheme.SWAP_OUT_MS)
-                    ?.setInterpolator(DecelerateInterpolator(1.6f))?.start()
+                old.getChildAt(0)?.animate()?.translationY(-dpf(6f))?.scaleX(0.96f)?.scaleY(0.96f)?.setDuration(HaloTheme.SWAP_OUT_MS)
+                    ?.setInterpolator(DecelerateInterpolator(1.7f))?.start()
                 old.animate().alpha(0f).setDuration(HaloTheme.SWAP_OUT_MS)
                     .setInterpolator(DecelerateInterpolator(1.6f)).withLayer().withEndAction {
                     removeView(old)
@@ -2055,9 +2289,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         s.pivotX = w / 2f
         s.pivotY = if (card) 0f else h / 2f
         // Liquid: it pours in squashed (wide and flat) while its inner content glides softly up into place.
-        s.scaleX = if (card) 0.94f else 0.88f
-        s.scaleY = if (card) 0.80f else 0.64f
-        view.translationY = if (card) dpf(8f) else dpf(3f)
+        s.scaleX = if (card) 0.93f else 0.86f
+        s.scaleY = if (card) 0.78f else 0.62f
+        view.translationY = if (card) dpf(10f) else dpf(4f)
         updateClip()
         if (slide != 0) {
             // Swiped in: the new alert is already exactly where the swipe left it.
@@ -2087,14 +2321,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun reveal() {
         revealed = true
+        val card = mode == Mode.EXPANDED || mode == Mode.PANEL
+        val ease = if (card) android.view.animation.PathInterpolator(0.18f, 0.92f, 0.24f, 1.04f) else android.view.animation.OvershootInterpolator(1.38f)
         slot?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)
-            ?.setInterpolator(android.view.animation.OvershootInterpolator(1.45f))
+            ?.setInterpolator(ease)
             ?.setDuration(HaloTheme.REVEAL_MS)?.withLayer()?.start()
         slot?.getChildAt(0)?.animate()?.translationY(0f)
-            ?.setInterpolator(DecelerateInterpolator(1.8f))
+            ?.setInterpolator(DecelerateInterpolator(1.9f))
             ?.setDuration(HaloTheme.REVEAL_MS)?.start()
         // Opened cards: their parts rise in one after another instead of all at once.
-        if (mode == Mode.EXPANDED || mode == Mode.PANEL) cascade()
+        if (card) cascade()
     }
 
     /** The open card's rows (or parts) rise and fade in, crisp and springy. */
@@ -2107,9 +2343,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val topBar = root.getChildAt(0)
             if (topBar.visibility == View.VISIBLE) {
                 topBar.alpha = 0f
-                topBar.translationY = dpf(6f)
-                topBar.animate().alpha(1f).translationY(0f).setStartDelay(6L).setDuration(190L)
-                    .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)).start()
+                topBar.translationY = dpf(7f)
+                topBar.animate().alpha(1f).translationY(0f).setStartDelay(6L).setDuration(210L)
+                    .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0.92f, 0.25f, 1f)).start()
             }
         }
         val parts = when {
@@ -2122,13 +2358,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val c = parts.getChildAt(i)
             if (c.visibility != View.VISIBLE) continue
             c.alpha = 0f
-            c.translationY = dpf(10f)
+            c.translationY = dpf(12f)
             c.pivotY = 0f
-            c.scaleX = 0.97f
+            c.scaleX = 0.96f
             c.scaleY = 1.03f
             c.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                .setStartDelay(12L + i * HaloTheme.CASCADE_STEP_MS).setDuration(240L)
-                .setInterpolator(android.view.animation.OvershootInterpolator(1.35f)).start()
+                .setStartDelay(12L + i * HaloTheme.CASCADE_STEP_MS).setDuration(265L)
+                .setInterpolator(android.view.animation.PathInterpolator(0.18f, 0.92f, 0.24f, 1.04f)).start()
         }
     }
 
@@ -2200,6 +2436,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val c = getChildAt(i)
             if (c.tag == SLOT_TAG) c.invalidateOutline()
         }
+        updateVideoFrame()
     }
 
     // =====================================================================
@@ -6855,6 +7092,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         animating = false
         removeCallbacks(ticker)
         removeCallbacks(timerTick)
+        islandAnim?.stop()
+        islandAnim?.callback = null
+        panelAnim?.stop()
+        panelAnim?.callback = null
+        liveVideoView?.releasePlayer()
     }
 }
 

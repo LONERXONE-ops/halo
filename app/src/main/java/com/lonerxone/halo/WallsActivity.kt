@@ -426,8 +426,12 @@ class WallsActivity : Activity() {
             state.text = "Setting…"
             io.execute {
                 val ok = try {
+                    Prefs.clearLiveMedia(this, key)
                     Prefs.picFile(this, key).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-                    Prefs.get(this).edit().putLong(key, System.currentTimeMillis()).apply()
+                    Prefs.get(this).edit()
+                        .putLong(key, System.currentTimeMillis())
+                        .putString(Prefs.picKindKey(key), MediaKind.PHOTO.prefValue)
+                        .apply()
                     true
                 } catch (_: Throwable) {
                     false

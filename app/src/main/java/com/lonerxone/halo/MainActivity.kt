@@ -23,6 +23,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -94,6 +95,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         ui.removeCallbacks(liveTick)
+        clearLivePreviews()
     }
 
     // =====================================================================
@@ -144,6 +146,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        clearLivePreviews()
         // Always black: the look Halo started with, refined.
         bgTop = Color.BLACK
         bgBottom = Color.BLACK
@@ -401,7 +404,15 @@ class MainActivity : Activity() {
             .setMessage("Every Halo setting goes back to how it was when you installed it. Your island and notification pictures stay.")
             .setPositiveButton("Reset") { _, _ ->
                 val p = Prefs.get(this)
-                val keep = listOf(Prefs.ISLAND_PIC, Prefs.PANEL_PIC, Prefs.BLOCKED)
+                val keep = listOf(
+                    Prefs.ISLAND_PIC,
+                    Prefs.picKindKey(Prefs.ISLAND_PIC),
+                    Prefs.picPathKey(Prefs.ISLAND_PIC),
+                    Prefs.PANEL_PIC,
+                    Prefs.picKindKey(Prefs.PANEL_PIC),
+                    Prefs.picPathKey(Prefs.PANEL_PIC),
+                    Prefs.BLOCKED,
+                )
                 val saved = keep.associateWith { p.all[it] }
                 val e = p.edit().clear()
                 for ((k, v) in saved) when (v) {
@@ -721,29 +732,46 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------------
 
     private fun picturesPage(col: LinearLayout) {
-        dimPreviews.clear()
-        pageHeader(col, "Pictures", "Make the island yours")
+        clearLivePreviews()
+        pageHeader(col, "Pictures", "Photos, GIFs and live videos")
         col.addView(sectionTitle("Island"))
-        col.addView(pictureCard(Prefs.ISLAND_PIC, "Fills the island. Pick from wallpapers made for its wide shape, or use your own photo.", landscape = true))
+        col.addView(pictureCard(Prefs.ISLAND_PIC, "Fills the island. Pick a wallpaper, or use your own photo, GIF or live video.", landscape = true))
         col.addView(sectionTitle("Notification center"))
-        col.addView(pictureCard(Prefs.PANEL_PIC, "Sits behind your notifications. Pick a tall wallpaper, or use your own photo.", landscape = false))
+        col.addView(pictureCard(Prefs.PANEL_PIC, "Sits behind your notifications. Pick a tall wallpaper, or use your own photo, GIF or live video.", landscape = false))
         col.addView(sectionTitle("Readability"))
         col.addView(group(sliderRow("Dim pictures", Prefs.PIC_DIM, 45, 0, 90, "%")))
-        col.addView(footnote("The camera circle always stays pure black, so it keeps hiding the lens."))
+        col.addView(footnote("The camera circle always stays pure black, so it keeps hiding the lens. Live videos play muted and pause automatically while the island rests."))
     }
 
-    /** The picture previews on the Pictures page, so Dim pictures darkens them live. */
-    private val dimPreviews = ArrayList<android.widget.ImageView>()
+    /** Live preview overlays and players on the Pictures page, cleaned up on re-render or pause. */
+    private val dimOverlays = ArrayList<View>()
+    private val previewVideos = ArrayList<LiveVideoView>()
+    private val previewAnims = ArrayList<android.graphics.drawable.AnimatedImageDrawable>()
+
+    private fun clearLivePreviews() {
+        dimOverlays.clear()
+        previewVideos.forEach { it.releasePlayer() }
+        previewVideos.clear()
+        previewAnims.forEach { it.stop() }
+        previewAnims.clear()
+    }
 
     private fun pictureCard(key: String, hint: String, landscape: Boolean): View {
         val c = card().apply { setPadding(dp(18), dp(18), dp(18), dp(16)) }
+        val prefs = Prefs.get(this)
         val file = Prefs.picFile(this, key)
-        val has = Prefs.get(this).getLong(key, 0L) != 0L && file.exists()
+        val kind = Prefs.picKind(this, key)
+        val mediaName = prefs.getString(Prefs.picPathKey(key), null)
+        val mediaFile = mediaName?.let { java.io.File(filesDir, it) }?.takeIf { it.exists() }
+        val has = prefs.getLong(key, 0L) != 0L && (file.exists() || mediaFile != null)
+        val dimAlpha = prefs.getInt(Prefs.PIC_DIM, 45).coerceIn(0, 90) / 100f
+
         // Preview in the real shape: a wide pill, or a tall card.
-        val pw = if (landscape) dp(260) else dp(150)
-        val ph = if (landscape) dp(76) else dp(230)
-        val preview = android.widget.ImageView(this).apply {
-            scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+        val pw = if (landscape) dp(268) else dp(156)
+        val ph = if (landscape) dp(80) else dp(236)
+        val rad = if (landscape) ph / 2f else dp(26).toFloat()
+
+        val previewFrame = FrameLayout(this).apply {
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(v: View, o: android.graphics.Outline) {
                     o.setRoundRect(0, 0, v.width, v.height, if (landscape) v.height / 2f else dp(26).toFloat())
@@ -753,31 +781,91 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply {
                 setColor(Color.BLACK)
                 setStroke(dp(1), Color.argb(30, 255, 255, 255))
-                cornerRadius = if (landscape) ph / 2f else dp(26).toFloat()
-            }
-            if (has) {
-                try {
-                    setImageBitmap(android.graphics.BitmapFactory.decodeFile(file.absolutePath))
-                    dimPreviews += this
-                    setColorFilter(Color.argb((255 * Prefs.get(this@MainActivity).getInt(Prefs.PIC_DIM, 45) / 100f).toInt(), 0, 0, 0), android.graphics.PorterDuff.Mode.SRC_ATOP)
-                } catch (_: Throwable) {
-                }
-            } else {
-                setImageResource(R.drawable.ic_image)
-                imageTintList = ColorStateList.valueOf(Color.rgb(80, 80, 86))
-                scaleType = android.widget.ImageView.ScaleType.CENTER
+                cornerRadius = rad
             }
         }
+
+        val posterView = android.widget.ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+        }
+        if (has) {
+            if (kind == MediaKind.GIF && mediaFile != null) {
+                val anim = LiveMedia.decodeAnimatedDrawable(mediaFile, maxDim = 720)
+                if (anim != null) {
+                    posterView.setImageDrawable(anim)
+                    anim.start()
+                    previewAnims += anim
+                } else if (file.exists()) {
+                    try {
+                        posterView.setImageBitmap(android.graphics.BitmapFactory.decodeFile(file.absolutePath))
+                    } catch (_: Throwable) {
+                    }
+                }
+            } else if (file.exists()) {
+                try {
+                    posterView.setImageBitmap(android.graphics.BitmapFactory.decodeFile(file.absolutePath))
+                } catch (_: Throwable) {
+                }
+            }
+            previewFrame.addView(posterView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+            if (kind == MediaKind.VIDEO && mediaFile != null) {
+                val lv = LiveVideoView(this).apply {
+                    videoFile = mediaFile
+                    activePlayback = true
+                }
+                previewVideos += lv
+                previewFrame.addView(lv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            }
+
+            val dimView = View(this).apply {
+                setBackgroundColor(Color.BLACK)
+                alpha = dimAlpha
+            }
+            dimOverlays += dimView
+            previewFrame.addView(dimView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+
+            val badge = label(kind.badge, 10f, Color.WHITE, true).apply {
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                background = GradientDrawable().apply {
+                    setColor(Color.argb(165, 0, 0, 0))
+                    cornerRadius = dp(9).toFloat()
+                }
+            }
+            previewFrame.addView(
+                badge,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    if (landscape) (Gravity.CENTER_VERTICAL or Gravity.END) else (Gravity.TOP or Gravity.END),
+                ).apply {
+                    topMargin = if (landscape) 0 else dp(10)
+                    marginEnd = dp(10)
+                },
+            )
+            // Smooth reveal entrance for live preview.
+            previewFrame.alpha = 0f
+            previewFrame.scaleX = 0.96f
+            previewFrame.scaleY = 0.96f
+            previewFrame.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260L)
+                .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
+        } else {
+            posterView.setImageResource(R.drawable.ic_image)
+            posterView.imageTintList = ColorStateList.valueOf(Color.rgb(80, 80, 86))
+            posterView.scaleType = android.widget.ImageView.ScaleType.CENTER
+            previewFrame.addView(posterView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+
         val wrap = LinearLayout(this).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(preview, LinearLayout.LayoutParams(pw, ph))
+            addView(previewFrame, LinearLayout.LayoutParams(pw, ph))
         }
         c.addView(wrap)
         c.addView(label(hint, 13f, text2, false).apply {
             gravity = Gravity.CENTER
             setPadding(dp(6), dp(14), dp(6), dp(14))
         })
-        // Wallpapers (made for this shape) first, your own photo beside it, then Remove.
+        // Wallpapers (made for this shape) first, your own media beside it, then Remove.
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         buttons.addView(actionButton("Wallpapers") { WallsActivity.open(this, key) }, LinearLayout.LayoutParams(0, dp(46), 1f))
         fun ghost(t: String, click: () -> Unit) = label(t, 14f, text1, true).apply {
@@ -789,11 +877,12 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { click() }
         }
-        buttons.addView(ghost("Your photo") { pickPicture(key) }, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(10) })
+        buttons.addView(ghost("Photo / GIF / Video") { pickPicture(key) }, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(10) })
         if (has) {
             c.addView(buttons)
             c.addView(ghost("Remove") {
                 Prefs.get(this@MainActivity).edit().remove(key).apply()
+                Prefs.clearLiveMedia(this@MainActivity, key)
                 file.delete()
                 HaloService.instance?.reloadPrefs()
                 render()
@@ -808,20 +897,25 @@ class MainActivity : Activity() {
 
     private fun pickPicture(key: String) {
         pickingKey = key
-        val intent = if (android.os.Build.VERSION.SDK_INT >= 33) {
-            Intent(android.provider.MediaStore.ACTION_PICK_IMAGES).setType("image/*")
-        } else {
-            Intent(Intent.ACTION_GET_CONTENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE)
+        val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+            addCategory(Intent.CATEGORY_OPENABLE)
         }
         try {
             @Suppress("DEPRECATION")
-            startActivityForResult(intent, REQ_PICTURE)
+            startActivityForResult(Intent.createChooser(intent, "Choose photo, GIF or video"), REQ_PICTURE)
         } catch (_: Exception) {
             try {
+                val fallback = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    Intent(android.provider.MediaStore.ACTION_PICK_IMAGES)
+                } else {
+                    Intent(Intent.ACTION_GET_CONTENT).setType("image/*")
+                }
                 @Suppress("DEPRECATION")
-                startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).setType("image/*"), REQ_PICTURE)
+                startActivityForResult(fallback, REQ_PICTURE)
             } catch (_: Exception) {
-                Toast.makeText(this, "No photo picker found", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "No media picker found", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -833,32 +927,22 @@ class MainActivity : Activity() {
         if (requestCode != REQ_PICTURE || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         val key = pickingKey ?: return
-        // Decode off the main thread, shrink to at most 1600 px, save as JPEG.
+        Toast.makeText(this, "Preparing media...", Toast.LENGTH_SHORT).show()
         Thread {
-            val ok = try {
-                val src = android.graphics.ImageDecoder.createSource(contentResolver, uri)
-                val bmp = android.graphics.ImageDecoder.decodeBitmap(src) { dec, info, _ ->
-                    dec.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
-                    val longest = maxOf(info.size.width, info.size.height)
-                    if (longest > 1600) {
-                        val f = 1600f / longest
-                        dec.setTargetSize((info.size.width * f).toInt(), (info.size.height * f).toInt())
-                    }
-                }
-                Prefs.picFile(this, key).outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it) }
-                Prefs.get(this).edit().putLong(key, System.currentTimeMillis()).apply()
-                true
-            } catch (_: Throwable) {
-                false
-            }
+            val res = LiveMedia.importUri(this, uri, key)
             runOnUiThread {
-                if (ok) {
+                if (res.ok) {
                     HaloService.instance?.reloadPrefs()
                     if (key == Prefs.ISLAND_PIC) {
-                        IslandStore.showPop("Picture", "Set", Colors.INK, R.drawable.ic_image, 2_500L)
+                        val title = when (res.kind) {
+                            MediaKind.VIDEO -> "Live video"
+                            MediaKind.GIF -> "GIF"
+                            MediaKind.PHOTO -> "Picture"
+                        }
+                        IslandStore.showPop(title, "Set", Colors.INK, R.drawable.ic_image, 2_800L)
                     }
                 } else {
-                    Toast.makeText(this, "Couldn't open that picture", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, res.error ?: "Couldn't open that file", Toast.LENGTH_SHORT).show()
                 }
                 render()
             }
@@ -1715,8 +1799,8 @@ class MainActivity : Activity() {
             }
             Prefs.PIC_DIM -> {
                 svc.reloadVisualPrefs(rebuildContent = false)
-                val a = (255 * Prefs.get(this).getInt(Prefs.PIC_DIM, 45) / 100f).toInt()
-                dimPreviews.forEach { it.setColorFilter(Color.argb(a, 0, 0, 0), android.graphics.PorterDuff.Mode.SRC_ATOP) }
+                val a = Prefs.get(this).getInt(Prefs.PIC_DIM, 45).coerceIn(0, 90) / 100f
+                dimOverlays.forEach { it.alpha = a }
                 if (Prefs.get(this).getLong(Prefs.ISLAND_PIC, 0L) != 0L) IslandStore.previewPop(card = false, replay = false)
             }
             else -> svc.reloadPrefs()

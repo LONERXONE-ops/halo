@@ -937,6 +937,32 @@ object Prefs {
 
     fun picFile(c: Context, key: String): java.io.File = java.io.File(c.filesDir, "$key.jpg")
 
+    fun picKindKey(key: String): String = "${key}_kind"
+
+    fun picPathKey(key: String): String = "${key}_path"
+
+    fun mediaFile(c: Context, key: String, ext: String): java.io.File = java.io.File(c.filesDir, "$key.$ext")
+
+    fun picKind(c: Context, key: String): MediaKind =
+        MediaKind.fromPref(get(c).getString(picKindKey(key), null))
+
+    fun clearLiveMedia(c: Context, key: String) {
+        val p = get(c)
+        p.getString(picPathKey(key), null)?.let { name ->
+            try {
+                java.io.File(c.filesDir, name).delete()
+            } catch (_: Throwable) {
+            }
+        }
+        for (ext in listOf("mp4", "gif", "webp")) {
+            try {
+                mediaFile(c, key, ext).delete()
+            } catch (_: Throwable) {
+            }
+        }
+        p.edit().remove(picKindKey(key)).remove(picPathKey(key)).apply()
+    }
+
     /** Banking and OTP apps stay off the island unless the user turns them on. */
     val DEFAULT_BLOCKED = setOf(
         "com.gtbank.gtworldv1",

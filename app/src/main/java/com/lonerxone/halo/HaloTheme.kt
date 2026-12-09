@@ -52,10 +52,10 @@ object HaloTheme {
 
     // ----- Content timing -----
     /** Content appears once the shape is this far open (0..1), so taps feel instant. */
-    const val REVEAL_AT = 0.20f
-    const val REVEAL_MS = 230L
+    const val REVEAL_AT = 0.16f
+    const val REVEAL_MS = 245L
     /** Old content fades out smoothly while shrinking with the morphing shape. */
-    const val SWAP_OUT_MS = 85L
+    const val SWAP_OUT_MS = 95L
     /** Rows of an opened card rise in one after another, crisp and tight. */
-    const val CASCADE_STEP_MS = 22L
+    const val CASCADE_STEP_MS = 24L
 }

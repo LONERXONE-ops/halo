@@ -1,0 +1,519 @@
+package com.lonerxone.halo
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.graphics.drawable.AnimatedImageDrawable
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import android.net.Uri
+import android.view.Surface
+import android.view.TextureView
+import java.io.File
+import kotlin.math.max
+
+/** Media type supported for Halo's Island and Notification Center backdrops. */
+enum class MediaKind(val prefValue: String, val badge: String) {
+    PHOTO("photo", "PHOTO"),
+    GIF("gif", "GIF"),
+    VIDEO("video", "LIVE VIDEO");
+
+    companion object {
+        fun fromPref(raw: String?): MediaKind = when (raw?.lowercase()) {
+            "gif" -> GIF
+            "video" -> VIDEO
+            else -> PHOTO
+        }
+    }
+}
+
+/** Loaded backdrop asset ready for IslandView and preview cards. */
+data class LoadedBackdrop(
+    val stamp: Long,
+    val kind: MediaKind,
+    val poster: Bitmap?,
+    val animatedDrawable: AnimatedImageDrawable?,
+    val videoFile: File?,
+)
+
+/**
+ * Handles importing, detecting, storing, and decoding photos, animated GIFs/WebPs,
+ * and live looping videos for Halo's island and notification center.
+ */
+object LiveMedia {
+    private const val MAX_GIF_BYTES = 25L * 1024L * 1024L
+    private const val MAX_VIDEO_BYTES = 50L * 1024L * 1024L
+
+    data class ImportResult(
+        val ok: Boolean,
+        val kind: MediaKind = MediaKind.PHOTO,
+        val error: String? = null,
+    )
+
+    fun importUri(context: Context, uri: Uri, key: String): ImportResult {
+        return try {
+            val cr = context.contentResolver
+            val mime = cr.getType(uri)?.lowercase().orEmpty()
+            val header = readHeaderBytes(context, uri)
+            val isVideo = mime.startsWith("video/") || looksLikeVideo(header)
+            val isGifOrAnimWebp = !isVideo && (
+                mime == "image/gif" ||
+                    looksLikeGif(header) ||
+                    (mime == "image/webp" && looksLikeAnimatedWebp(header))
+                )
+
+            when {
+                isVideo -> importVideo(context, uri, key)
+                isGifOrAnimWebp -> importAnimatedImage(context, uri, key, mime, header)
+                else -> importPhoto(context, uri, key)
+            }
+        } catch (_: Throwable) {
+            ImportResult(ok = false, error = "Couldn't open that file")
+        }
+    }
+
+    private fun importVideo(context: Context, uri: Uri, key: String): ImportResult {
+        val dst = Prefs.mediaFile(context, key, "mp4")
+        val tmp = File(context.filesDir, "$key.tmp.mp4")
+        try {
+            var total = 0L
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_VIDEO_BYTES) {
+                            tmp.delete()
+                            return ImportResult(ok = false, error = "Video is too large (max 50 MB)")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            } ?: return ImportResult(ok = false, error = "Couldn't read that video")
+            if (total <= 0L) {
+                tmp.delete()
+                return ImportResult(ok = false, error = "Empty video file")
+            }
+
+            // Extract a sharp first-frame poster for instant display, thumbnails, and low-power mode.
+            val poster = extractVideoPoster(tmp)
+                ?: return ImportResult(ok = false, error = "Unsupported video format").also { tmp.delete() }
+
+            Prefs.clearLiveMedia(context, key)
+            if (dst.exists()) dst.delete()
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+                tmp.delete()
+            }
+            Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            val stamp = System.currentTimeMillis()
+            Prefs.get(context).edit()
+                .putLong(key, stamp)
+                .putString(Prefs.picKindKey(key), MediaKind.VIDEO.prefValue)
+                .putString(Prefs.picPathKey(key), dst.name)
+                .apply()
+            return ImportResult(ok = true, kind = MediaKind.VIDEO)
+        } catch (_: Throwable) {
+            tmp.delete()
+            return ImportResult(ok = false, error = "Couldn't import that video")
+        }
+    }
+
+    private fun importAnimatedImage(
+        context: Context,
+        uri: Uri,
+        key: String,
+        mime: String,
+        header: ByteArray,
+    ): ImportResult {
+        val ext = if (mime == "image/webp" || (!looksLikeGif(header) && looksLikeAnimatedWebp(header))) "webp" else "gif"
+        val dst = Prefs.mediaFile(context, key, ext)
+        val tmp = File(context.filesDir, "$key.tmp.$ext")
+        try {
+            var total = 0L
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_GIF_BYTES) {
+                            tmp.delete()
+                            return ImportResult(ok = false, error = "GIF is too large (max 25 MB)")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            } ?: return ImportResult(ok = false, error = "Couldn't read that GIF")
+            if (total <= 0L) {
+                tmp.delete()
+                return ImportResult(ok = false, error = "Empty GIF file")
+            }
+
+            // Verify decodability and grab a crisp poster frame.
+            val poster = decodePosterFromFile(tmp)
+                ?: return ImportResult(ok = false, error = "Unsupported GIF format").also { tmp.delete() }
+
+            // If it isn't actually animated (single-frame GIF), save as a normal photo cleanly.
+            val isActuallyAnimated = try {
+                ImageDecoder.decodeDrawable(ImageDecoder.createSource(tmp)) is AnimatedImageDrawable
+            } catch (_: Throwable) {
+                false
+            }
+            if (!isActuallyAnimated) {
+                tmp.delete()
+                Prefs.clearLiveMedia(context, key)
+                Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                Prefs.get(context).edit()
+                    .putLong(key, System.currentTimeMillis())
+                    .putString(Prefs.picKindKey(key), MediaKind.PHOTO.prefValue)
+                    .remove(Prefs.picPathKey(key))
+                    .apply()
+                return ImportResult(ok = true, kind = MediaKind.PHOTO)
+            }
+
+            Prefs.clearLiveMedia(context, key)
+            if (dst.exists()) dst.delete()
+            if (!tmp.renameTo(dst)) {
+                tmp.copyTo(dst, overwrite = true)
+                tmp.delete()
+            }
+            Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            val stamp = System.currentTimeMillis()
+            Prefs.get(context).edit()
+                .putLong(key, stamp)
+                .putString(Prefs.picKindKey(key), MediaKind.GIF.prefValue)
+                .putString(Prefs.picPathKey(key), dst.name)
+                .apply()
+            return ImportResult(ok = true, kind = MediaKind.GIF)
+        } catch (_: Throwable) {
+            tmp.delete()
+            return ImportResult(ok = false, error = "Couldn't import that GIF")
+        }
+    }
+
+    private fun importPhoto(context: Context, uri: Uri, key: String): ImportResult {
+        val src = ImageDecoder.createSource(context.contentResolver, uri)
+        val bmp = ImageDecoder.decodeBitmap(src) { dec, info, _ ->
+            dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > 1600) {
+                val f = 1600f / longest
+                dec.setTargetSize((info.size.width * f).toInt().coerceAtLeast(1), (info.size.height * f).toInt().coerceAtLeast(1))
+            }
+        }
+        Prefs.clearLiveMedia(context, key)
+        Prefs.picFile(context, key).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        Prefs.get(context).edit()
+            .putLong(key, System.currentTimeMillis())
+            .putString(Prefs.picKindKey(key), MediaKind.PHOTO.prefValue)
+            .remove(Prefs.picPathKey(key))
+            .apply()
+        return ImportResult(ok = true, kind = MediaKind.PHOTO)
+    }
+
+    fun loadBackdrop(context: Context, prefs: SharedPreferences, key: String): LoadedBackdrop? {
+        val stamp = prefs.getLong(key, 0L)
+        if (stamp == 0L) return null
+        val posterFile = Prefs.picFile(context, key)
+        val poster = if (posterFile.exists()) {
+            try {
+                BitmapFactory.decodeFile(posterFile.absolutePath)
+            } catch (_: Throwable) {
+                null
+            }
+        } else null
+
+        val kind = MediaKind.fromPref(prefs.getString(Prefs.picKindKey(key), null))
+        val mediaName = prefs.getString(Prefs.picPathKey(key), null)
+        val mediaFile = mediaName?.let { File(context.filesDir, it) }?.takeIf { it.exists() }
+
+        return when (kind) {
+            MediaKind.GIF -> {
+                val anim = mediaFile?.let { decodeAnimatedDrawable(it) }
+                if (anim != null) {
+                    LoadedBackdrop(stamp, MediaKind.GIF, poster, anim, null)
+                } else if (poster != null) {
+                    LoadedBackdrop(stamp, MediaKind.PHOTO, poster, null, null)
+                } else null
+            }
+            MediaKind.VIDEO -> {
+                if (mediaFile != null) {
+                    LoadedBackdrop(stamp, MediaKind.VIDEO, poster, null, mediaFile)
+                } else if (poster != null) {
+                    LoadedBackdrop(stamp, MediaKind.PHOTO, poster, null, null)
+                } else null
+            }
+            MediaKind.PHOTO -> {
+                if (poster != null) LoadedBackdrop(stamp, MediaKind.PHOTO, poster, null, null) else null
+            }
+        }
+    }
+
+    fun decodeAnimatedDrawable(file: File, maxDim: Int = 960): AnimatedImageDrawable? = try {
+        val src = ImageDecoder.createSource(file)
+        val dr = ImageDecoder.decodeDrawable(src) { dec, info, _ ->
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > maxDim) {
+                val f = maxDim.toFloat() / longest
+                dec.setTargetSize((info.size.width * f).toInt().coerceAtLeast(1), (info.size.height * f).toInt().coerceAtLeast(1))
+            }
+        }
+        (dr as? AnimatedImageDrawable)?.apply {
+            repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun decodePosterFromFile(file: File): Bitmap? = try {
+        val src = ImageDecoder.createSource(file)
+        ImageDecoder.decodeBitmap(src) { dec, info, _ ->
+            dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val longest = maxOf(info.size.width, info.size.height)
+            if (longest > 1400) {
+                val f = 1400f / longest
+                dec.setTargetSize((info.size.width * f).toInt().coerceAtLeast(1), (info.size.height * f).toInt().coerceAtLeast(1))
+            }
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun extractVideoPoster(file: File): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.frameAtTime
+                ?: return null
+            val longest = maxOf(raw.width, raw.height)
+            if (longest > 1400) {
+                val f = 1400f / longest
+                val scaled = Bitmap.createScaledBitmap(raw, (raw.width * f).toInt().coerceAtLeast(1), (raw.height * f).toInt().coerceAtLeast(1), true)
+                if (scaled !== raw) raw.recycle()
+                scaled
+            } else {
+                raw
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun readHeaderBytes(context: Context, uri: Uri): ByteArray = try {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(64)
+            val n = input.read(buf)
+            if (n > 0) buf.copyOf(n) else ByteArray(0)
+        } ?: ByteArray(0)
+    } catch (_: Throwable) {
+        ByteArray(0)
+    }
+
+    private fun looksLikeGif(h: ByteArray): Boolean =
+        h.size >= 6 && h[0] == 'G'.code.toByte() && h[1] == 'I'.code.toByte() && h[2] == 'F'.code.toByte() && h[3] == '8'.code.toByte()
+
+    private fun looksLikeAnimatedWebp(h: ByteArray): Boolean {
+        if (h.size < 16) return false
+        val riff = h[0] == 'R'.code.toByte() && h[1] == 'I'.code.toByte() && h[2] == 'F'.code.toByte() && h[3] == 'F'.code.toByte()
+        val webp = h[8] == 'W'.code.toByte() && h[9] == 'E'.code.toByte() && h[10] == 'B'.code.toByte() && h[11] == 'P'.code.toByte()
+        if (!riff || !webp) return false
+        val ascii = String(h, Charsets.ISO_8859_1)
+        return ascii.contains("ANIM") || ascii.contains("VP8X")
+    }
+
+    private fun looksLikeVideo(h: ByteArray): Boolean {
+        if (h.size < 12) return false
+        // MP4 / MOV / 3GP: "ftyp" at offset 4
+        if (h[4] == 'f'.code.toByte() && h[5] == 't'.code.toByte() && h[6] == 'y'.code.toByte() && h[7] == 'p'.code.toByte()) return true
+        // WebM / MKV: EBML header 0x1A 0x45 0xDF 0xA3
+        if (h[0] == 0x1A.toByte() && h[1] == 0x45.toByte() && h[2] == 0xDF.toByte() && h[3] == 0xA3.toByte()) return true
+        return false
+    }
+}
+
+/**
+ * Hardware-accelerated, muted, looping TextureView video player designed for both
+ * Halo's live island overlay and the Pictures settings preview cards.
+ * Plays completely silently (never requests audio focus or interrupts user music),
+ * applies crisp center-crop transforms with optional breathing zoom, and pauses
+ * automatically whenever hidden or off-screen.
+ */
+class LiveVideoView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener {
+    private var player: MediaPlayer? = null
+    private var surface: Surface? = null
+    private var prepared = false
+    private var videoW = 0
+    private var videoH = 0
+    private val cropMatrix = Matrix()
+    private var currentPath: String? = null
+
+    /** Subtle scale multiplier (e.g. 1.06 -> 1.0) during liquid open transitions. */
+    var zoomScale: Float = 1f
+        set(v) {
+            if (field == v) return
+            field = v
+            applyTransform()
+        }
+
+    var activePlayback: Boolean = false
+        set(v) {
+            if (field == v) return
+            field = v
+            syncPlayback()
+        }
+
+    var videoFile: File? = null
+        set(v) {
+            val nextPath = v?.absolutePath
+            if (nextPath == currentPath && player != null) {
+                field = v
+                syncPlayback()
+                return
+            }
+            field = v
+            currentPath = nextPath
+            releasePlayer()
+            if (v != null && isAvailable) {
+                startPrepare(surfaceTexture)
+            }
+        }
+
+    init {
+        isOpaque = false
+        surfaceTextureListener = this
+    }
+
+    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+        if (videoFile != null) startPrepare(st)
+    }
+
+    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+        applyTransform()
+    }
+
+    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+        releasePlayer()
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+
+    override fun onDetachedFromWindow() {
+        releasePlayer()
+        super.onDetachedFromWindow()
+    }
+
+    private fun startPrepare(st: SurfaceTexture?) {
+        val file = videoFile ?: return
+        if (st == null || !file.exists()) return
+        releasePlayer()
+        try {
+            val s = Surface(st)
+            surface = s
+            val mp = MediaPlayer().apply {
+                setSurface(s)
+                setDataSource(file.absolutePath)
+                isLooping = true
+                setVolume(0f, 0f)
+                setOnVideoSizeChangedListener { _, w, h ->
+                    videoW = w
+                    videoH = h
+                    applyTransform()
+                }
+                setOnPreparedListener { p ->
+                    prepared = true
+                    videoW = p.videoWidth
+                    videoH = p.videoHeight
+                    applyTransform()
+                    p.setVolume(0f, 0f)
+                    if (activePlayback) {
+                        try {
+                            p.start()
+                        } catch (_: Throwable) {
+                        }
+                    } else {
+                        // Seek to frame 0 so the first frame is rendered cleanly when revealed.
+                        try {
+                            p.seekTo(1)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                setOnErrorListener { _, _, _ ->
+                    prepared = false
+                    true
+                }
+                prepareAsync()
+            }
+            player = mp
+        } catch (_: Throwable) {
+            releasePlayer()
+        }
+    }
+
+    private fun syncPlayback() {
+        val p = player ?: run {
+            if (videoFile != null && isAvailable && activePlayback) startPrepare(surfaceTexture)
+            return
+        }
+        if (!prepared) return
+        try {
+            if (activePlayback) {
+                if (!p.isPlaying) {
+                    p.setVolume(0f, 0f)
+                    p.start()
+                }
+            } else {
+                if (p.isPlaying) p.pause()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun applyTransform() {
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 1f || vh <= 1f || videoW <= 0 || videoH <= 0) return
+        val sx = vw / videoW.toFloat()
+        val sy = vh / videoH.toFloat()
+        val fill = max(sx, sy) * zoomScale
+        val scaleX = (videoW * fill) / vw
+        val scaleY = (videoH * fill) / vh
+        cropMatrix.reset()
+        cropMatrix.setScale(scaleX, scaleY, vw / 2f, vh / 2f)
+        setTransform(cropMatrix)
+    }
+
+    fun releasePlayer() {
+        prepared = false
+        try {
+            player?.setSurface(null)
+            player?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            player?.release()
+        } catch (_: Throwable) {
+        }
+        player = null
+        try {
+            surface?.release()
+        } catch (_: Throwable) {
+        }
+        surface = null
+    }
+}
