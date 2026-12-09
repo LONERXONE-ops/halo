@@ -941,7 +941,8 @@ object Prefs {
 
     fun picPathKey(key: String): String = "${key}_path"
 
-    fun mediaFile(c: Context, key: String, ext: String): java.io.File = java.io.File(c.filesDir, "$key.$ext")
+    fun mediaFile(c: Context, key: String, ext: String, stamp: Long = 0L): java.io.File =
+        if (stamp > 0L) java.io.File(c.filesDir, "${key}_${stamp}.$ext") else java.io.File(c.filesDir, "$key.$ext")
 
     fun picKind(c: Context, key: String): MediaKind =
         MediaKind.fromPref(get(c).getString(picKindKey(key), null))
@@ -953,6 +954,15 @@ object Prefs {
                 java.io.File(c.filesDir, name).delete()
             } catch (_: Throwable) {
             }
+        }
+        try {
+            c.filesDir.listFiles()?.forEach { f ->
+                val n = f.name
+                if (n.startsWith("${key}_") && (n.endsWith(".mp4") || n.endsWith(".gif") || n.endsWith(".webp"))) {
+                    f.delete()
+                }
+            }
+        } catch (_: Throwable) {
         }
         for (ext in listOf("mp4", "gif", "webp")) {
             try {

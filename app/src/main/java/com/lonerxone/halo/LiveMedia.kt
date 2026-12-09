@@ -77,8 +77,9 @@ object LiveMedia {
     }
 
     private fun importVideo(context: Context, uri: Uri, key: String): ImportResult {
-        val dst = Prefs.mediaFile(context, key, "mp4")
-        val tmp = File(context.filesDir, "$key.tmp.mp4")
+        val stamp = System.currentTimeMillis()
+        val dst = Prefs.mediaFile(context, key, "mp4", stamp)
+        val tmp = File(context.filesDir, "${key}_tmp_${stamp}.mp4")
         try {
             var total = 0L
             context.contentResolver.openInputStream(uri)?.use { input ->
@@ -112,7 +113,6 @@ object LiveMedia {
                 tmp.delete()
             }
             Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-            val stamp = System.currentTimeMillis()
             Prefs.get(context).edit()
                 .putLong(key, stamp)
                 .putString(Prefs.picKindKey(key), MediaKind.VIDEO.prefValue)
@@ -132,9 +132,10 @@ object LiveMedia {
         mime: String,
         header: ByteArray,
     ): ImportResult {
+        val stamp = System.currentTimeMillis()
         val ext = if (mime == "image/webp" || (!looksLikeGif(header) && looksLikeAnimatedWebp(header))) "webp" else "gif"
-        val dst = Prefs.mediaFile(context, key, ext)
-        val tmp = File(context.filesDir, "$key.tmp.$ext")
+        val dst = Prefs.mediaFile(context, key, ext, stamp)
+        val tmp = File(context.filesDir, "${key}_tmp_${stamp}.$ext")
         try {
             var total = 0L
             context.contentResolver.openInputStream(uri)?.use { input ->
@@ -172,7 +173,7 @@ object LiveMedia {
                 Prefs.clearLiveMedia(context, key)
                 Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
                 Prefs.get(context).edit()
-                    .putLong(key, System.currentTimeMillis())
+                    .putLong(key, stamp)
                     .putString(Prefs.picKindKey(key), MediaKind.PHOTO.prefValue)
                     .remove(Prefs.picPathKey(key))
                     .apply()
@@ -186,7 +187,6 @@ object LiveMedia {
                 tmp.delete()
             }
             Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-            val stamp = System.currentTimeMillis()
             Prefs.get(context).edit()
                 .putLong(key, stamp)
                 .putString(Prefs.picKindKey(key), MediaKind.GIF.prefValue)
@@ -360,6 +360,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     private var videoH = 0
     private val cropMatrix = Matrix()
     private var currentPath: String? = null
+    private var currentStamp: Long = -1L
 
     /** Subtle scale multiplier (e.g. 1.06 -> 1.0) during liquid open transitions. */
     var zoomScale: Float = 1f
@@ -377,20 +378,24 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         }
 
     var videoFile: File? = null
-        set(v) {
-            val nextPath = v?.absolutePath
-            if (nextPath == currentPath && player != null) {
-                field = v
-                syncPlayback()
-                return
-            }
-            field = v
-            currentPath = nextPath
-            releasePlayer()
-            if (v != null && isAvailable) {
-                startPrepare(surfaceTexture)
-            }
+        private set
+
+    fun setVideo(file: File?, stamp: Long = file?.lastModified() ?: 0L) {
+        val nextPath = file?.absolutePath
+        val effectiveStamp = if (stamp > 0L) stamp else (file?.lastModified() ?: 0L)
+        if (nextPath == currentPath && effectiveStamp == currentStamp && player != null) {
+            videoFile = file
+            syncPlayback()
+            return
         }
+        videoFile = file
+        currentPath = nextPath
+        currentStamp = effectiveStamp
+        releasePlayer()
+        if (file != null && isAvailable) {
+            startPrepare(surfaceTexture)
+        }
+    }
 
     init {
         isOpaque = false
@@ -424,6 +429,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         try {
             val s = Surface(st)
             surface = s
+            alpha = 0f
             val mp = MediaPlayer().apply {
                 setSurface(s)
                 setDataSource(file.absolutePath)
@@ -446,12 +452,13 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                         } catch (_: Throwable) {
                         }
                     } else {
-                        // Seek to frame 0 so the first frame is rendered cleanly when revealed.
                         try {
                             p.seekTo(1)
                         } catch (_: Throwable) {
                         }
                     }
+                    animate().cancel()
+                    animate().alpha(1f).setDuration(220L).start()
                 }
                 setOnErrorListener { _, _, _ ->
                     prepared = false

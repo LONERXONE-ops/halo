@@ -219,6 +219,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var panelAnim: android.graphics.drawable.AnimatedImageDrawable? = null
     private var islandVideo: java.io.File? = null
     private var panelVideo: java.io.File? = null
+    private var islandVideoStamp: Long = 0L
+    private var panelVideoStamp: Long = 0L
     private var videoHost: FrameLayout? = null
     private var liveVideoView: LiveVideoView? = null
     private var videoDimView: View? = null
@@ -265,16 +267,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         islandVideo = island?.videoFile
         panelVideo = panel?.videoFile
+        islandVideoStamp = island?.stamp ?: 0L
+        panelVideoStamp = panel?.stamp ?: 0L
+        if (islandVideo == null && panelVideo == null) {
+            liveVideoView?.setVideo(null, 0L)
+        }
         syncLiveMediaPlayback()
         invalidate()
     }
 
-    private fun activeVideoFile(): java.io.File? {
+    private fun activeVideo(): Pair<java.io.File, Long>? {
         if (mode == Mode.IDLE || mode == Mode.HIDDEN || lowPower || !screenActive) return null
         return when {
-            mode == Mode.PANEL -> panelVideo
-            islandVideo != null -> islandVideo
-            content is Content.Siphon -> panelVideo
+            mode == Mode.PANEL -> panelVideo?.let { it to panelVideoStamp }
+            islandVideo != null -> islandVideo?.let { it to islandVideoStamp }
+            content is Content.Siphon -> panelVideo?.let { it to panelVideoStamp }
             else -> null
         }
     }
@@ -338,12 +345,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
 
-        val vf = activeVideoFile()
-        if (vf == null) {
+        val active = activeVideo()
+        if (active == null) {
             liveVideoView?.activePlayback = false
             videoHost?.visibility = View.GONE
             return
         }
+        val (vf, vStamp) = active
         val host = ensureVideoHost()
         val video = liveVideoView ?: return
         val tw = max(t(0), v(0)).toInt().coerceAtLeast(1)
@@ -363,7 +371,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             host.layoutParams = lp
         }
         videoDimView?.alpha = picDim
-        video.videoFile = vf
+        video.setVideo(vf, vStamp)
         video.activePlayback = true
         if (host.visibility != View.VISIBLE) {
             host.visibility = View.VISIBLE

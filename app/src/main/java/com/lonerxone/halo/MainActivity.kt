@@ -733,14 +733,23 @@ class MainActivity : Activity() {
 
     private fun picturesPage(col: LinearLayout) {
         clearLivePreviews()
-        pageHeader(col, "Pictures", "Photos, GIFs and live videos")
-        col.addView(sectionTitle("Island"))
-        col.addView(pictureCard(Prefs.ISLAND_PIC, "Fills the island. Pick a wallpaper, or use your own photo, GIF or live video.", landscape = true))
-        col.addView(sectionTitle("Notification center"))
-        col.addView(pictureCard(Prefs.PANEL_PIC, "Sits behind your notifications. Pick a tall wallpaper, or use your own photo, GIF or live video.", landscape = false))
+        pageHeader(col, "Pictures", "Photos, animated GIFs and live videos")
+        col.addView(pictureCard(
+            key = Prefs.ISLAND_PIC,
+            title = "Island",
+            hint = "Fills the dynamic pill and expanded cards",
+            landscape = true,
+        ))
+        col.addView(View(this), LinearLayout.LayoutParams(1, dp(14)))
+        col.addView(pictureCard(
+            key = Prefs.PANEL_PIC,
+            title = "Notification center",
+            hint = "Sits behind your notifications and quick controls",
+            landscape = false,
+        ))
         col.addView(sectionTitle("Readability"))
         col.addView(group(sliderRow("Dim pictures", Prefs.PIC_DIM, 45, 0, 90, "%")))
-        col.addView(footnote("The camera circle always stays pure black, so it keeps hiding the lens. Live videos play muted and pause automatically while the island rests."))
+        col.addView(footnote("The camera circle stays pure black to hide the lens. Live videos play muted and pause automatically whenever the island rests or the screen turns off."))
     }
 
     /** Live preview overlays and players on the Pictures page, cleaned up on re-render or pause. */
@@ -756,32 +765,72 @@ class MainActivity : Activity() {
         previewAnims.clear()
     }
 
-    private fun pictureCard(key: String, hint: String, landscape: Boolean): View {
+    private fun pictureCard(key: String, title: String, hint: String, landscape: Boolean): View {
         val c = card().apply { setPadding(dp(18), dp(18), dp(18), dp(16)) }
         val prefs = Prefs.get(this)
         val file = Prefs.picFile(this, key)
         val kind = Prefs.picKind(this, key)
+        val stamp = prefs.getLong(key, 0L)
         val mediaName = prefs.getString(Prefs.picPathKey(key), null)
         val mediaFile = mediaName?.let { java.io.File(filesDir, it) }?.takeIf { it.exists() }
-        val has = prefs.getLong(key, 0L) != 0L && (file.exists() || mediaFile != null)
+        val has = stamp != 0L && (file.exists() || mediaFile != null)
         val dimAlpha = prefs.getInt(Prefs.PIC_DIM, 45).coerceIn(0, 90) / 100f
 
-        // Preview in the real shape: a wide pill, or a tall card.
-        val pw = if (landscape) dp(268) else dp(156)
-        val ph = if (landscape) dp(80) else dp(236)
-        val rad = if (landscape) ph / 2f else dp(26).toFloat()
+        // Clean card header: title + subtitle on the left, live media kind status on the right.
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(14))
+        }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(label(title, 17f, text1, true))
+        titleCol.addView(label(hint, 12.5f, text2, false).apply { setPadding(0, dp(2), 0, 0) })
+        head.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val statusLabel = when {
+            !has -> "None"
+            kind == MediaKind.VIDEO -> "Live video"
+            kind == MediaKind.GIF -> "Animated GIF"
+            else -> "Photo"
+        }
+        head.addView(label(statusLabel, 12f, if (has) text1 else text2, true).apply {
+            setPadding(dp(10), 0, 0, 0)
+        })
+        c.addView(head)
+
+        // Recessed pure-black preview stage framing the actual island pill or notification card shape.
+        val stage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(14), dp(18), dp(14), dp(18))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(8, 8, 10))
+                cornerRadius = dp(22).toFloat()
+            }
+        }
+
+        val pw = if (landscape) dp(276) else dp(186)
+        val ph = if (landscape) dp(64) else dp(238)
+        val rad = if (landscape) ph / 2f else dp(28).toFloat()
 
         val previewFrame = FrameLayout(this).apply {
             outlineProvider = object : android.view.ViewOutlineProvider() {
                 override fun getOutline(v: View, o: android.graphics.Outline) {
-                    o.setRoundRect(0, 0, v.width, v.height, if (landscape) v.height / 2f else dp(26).toFloat())
+                    o.setRoundRect(0, 0, v.width, v.height, if (landscape) v.height / 2f else dp(28).toFloat())
                 }
             }
             clipToOutline = true
             background = GradientDrawable().apply {
                 setColor(Color.BLACK)
-                setStroke(dp(1), Color.argb(30, 255, 255, 255))
+                setStroke(dp(1), Color.argb(38, 255, 255, 255))
                 cornerRadius = rad
+            }
+            isClickable = true
+            setOnClickListener {
+                if (has && landscape && HaloService.instance != null) {
+                    IslandStore.previewPop(card = false, replay = true)
+                } else {
+                    pickPicture(key)
+                }
             }
         }
 
@@ -811,7 +860,7 @@ class MainActivity : Activity() {
 
             if (kind == MediaKind.VIDEO && mediaFile != null) {
                 val lv = LiveVideoView(this).apply {
-                    videoFile = mediaFile
+                    setVideo(mediaFile, stamp)
                     activePlayback = true
                 }
                 previewVideos += lv
@@ -825,24 +874,84 @@ class MainActivity : Activity() {
             dimOverlays += dimView
             previewFrame.addView(dimView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-            val badge = label(kind.badge, 10f, Color.WHITE, true).apply {
-                setPadding(dp(8), dp(3), dp(8), dp(3))
-                background = GradientDrawable().apply {
-                    setColor(Color.argb(165, 0, 0, 0))
-                    cornerRadius = dp(9).toFloat()
+            // Realistic minimal island / panel silhouette overlaid so readability is obvious live.
+            if (landscape) {
+                val overlay = FrameLayout(this).apply { setPadding(dp(18), 0, dp(18), 0) }
+                // Left mini media mark
+                overlay.addView(android.widget.ImageView(this).apply {
+                    setImageResource(R.drawable.ic_note)
+                    imageTintList = ColorStateList.valueOf(Color.WHITE)
+                    alpha = 0.92f
+                }, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.START or Gravity.CENTER_VERTICAL))
+                // Centered pure-black camera lens dot
+                overlay.addView(View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.BLACK)
+                        setStroke(dp(1), Color.argb(45, 255, 255, 255))
+                    }
+                }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+                // Right subtle waveform bars
+                val bars = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                 }
+                for (bh in listOf(dp(10), dp(16), dp(12))) {
+                    bars.addView(View(this).apply {
+                        background = GradientDrawable().apply {
+                            setColor(Color.WHITE)
+                            cornerRadius = dp(2).toFloat()
+                        }
+                    }, LinearLayout.LayoutParams(dp(3), bh).apply { marginStart = dp(3) })
+                }
+                overlay.addView(bars, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
+                previewFrame.addView(overlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            } else {
+                val panelMock = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(16), dp(16), dp(16), dp(12))
+                }
+                panelMock.addView(label("12:45", 26f, Color.WHITE, true).apply {
+                    letterSpacing = -0.02f
+                })
+                panelMock.addView(label("2 notifications", 10.5f, Color.argb(190, 255, 255, 255), false).apply {
+                    setPadding(0, dp(1), 0, dp(14))
+                })
+                repeat(2) { idx ->
+                    val stub = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(11), dp(9), dp(11), dp(9))
+                        background = GradientDrawable().apply {
+                            setColor(Color.argb(115, 0, 0, 0))
+                            cornerRadius = dp(13).toFloat()
+                        }
+                    }
+                    stub.addView(View(this).apply {
+                        background = GradientDrawable().apply {
+                            setColor(Color.argb(200, 255, 255, 255))
+                            cornerRadius = dp(3).toFloat()
+                        }
+                    }, LinearLayout.LayoutParams(if (idx == 0) dp(64) else dp(52), dp(6)))
+                    stub.addView(View(this).apply {
+                        background = GradientDrawable().apply {
+                            setColor(Color.argb(110, 255, 255, 255))
+                            cornerRadius = dp(3).toFloat()
+                        }
+                    }, LinearLayout.LayoutParams(if (idx == 0) dp(104) else dp(86), dp(5)).apply { topMargin = dp(6) })
+                    panelMock.addView(stub, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        if (idx > 0) topMargin = dp(8)
+                    })
+                }
+                panelMock.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+                panelMock.addView(View(this).apply {
+                    background = GradientDrawable().apply {
+                        setColor(Color.argb(140, 255, 255, 255))
+                        cornerRadius = dp(2).toFloat()
+                    }
+                }, LinearLayout.LayoutParams(dp(34), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+                previewFrame.addView(panelMock, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
             }
-            previewFrame.addView(
-                badge,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    if (landscape) (Gravity.CENTER_VERTICAL or Gravity.END) else (Gravity.TOP or Gravity.END),
-                ).apply {
-                    topMargin = if (landscape) 0 else dp(10)
-                    marginEnd = dp(10)
-                },
-            )
+
             // Smooth reveal entrance for live preview.
             previewFrame.alpha = 0f
             previewFrame.scaleX = 0.96f
@@ -850,46 +959,94 @@ class MainActivity : Activity() {
             previewFrame.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260L)
                 .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
         } else {
-            posterView.setImageResource(R.drawable.ic_image)
-            posterView.imageTintList = ColorStateList.valueOf(Color.rgb(80, 80, 86))
-            posterView.scaleType = android.widget.ImageView.ScaleType.CENTER
-            previewFrame.addView(posterView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            val empty = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            empty.addView(android.widget.ImageView(this).apply {
+                setImageResource(R.drawable.ic_image)
+                imageTintList = ColorStateList.valueOf(Color.rgb(110, 110, 118))
+            }, LinearLayout.LayoutParams(dp(18), dp(18)))
+            empty.addView(label("Tap to add media", 12.5f, text2, true).apply {
+                setPadding(dp(8), 0, 0, 0)
+            })
+            previewFrame.addView(empty, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         }
 
-        val wrap = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(previewFrame, LinearLayout.LayoutParams(pw, ph))
-        }
-        c.addView(wrap)
-        c.addView(label(hint, 13f, text2, false).apply {
+        stage.addView(previewFrame, LinearLayout.LayoutParams(pw, ph))
+        stage.addView(label("Supports photos, animated GIFs and live videos", 11.5f, text2, false).apply {
             gravity = Gravity.CENTER
-            setPadding(dp(6), dp(14), dp(6), dp(14))
+            setPadding(dp(4), dp(12), dp(4), 0)
         })
-        // Wallpapers (made for this shape) first, your own media beside it, then Remove.
-        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        buttons.addView(actionButton("Wallpapers") { WallsActivity.open(this, key) }, LinearLayout.LayoutParams(0, dp(46), 1f))
-        fun ghost(t: String, click: () -> Unit) = label(t, 14f, text1, true).apply {
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                setColor(Colors.GRAPHITE)
-                cornerRadius = dp(24).toFloat()
+        c.addView(stage)
+
+        // Balanced side-by-side action buttons with crisp icons and zero wrapping.
+        fun pillAction(iconRes: Int, labelText: String, primary: Boolean, click: () -> Unit): View {
+            val fg = if (primary) Color.BLACK else text1
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(dp(12), 0, dp(12), 0)
+                background = GradientDrawable().apply {
+                    setColor(if (primary) Colors.INK else Colors.GRAPHITE)
+                    cornerRadius = dp(23).toFloat()
+                }
+                addView(android.widget.ImageView(this@MainActivity).apply {
+                    setImageResource(iconRes)
+                    imageTintList = ColorStateList.valueOf(fg)
+                }, LinearLayout.LayoutParams(dp(16), dp(16)))
+                addView(label(labelText, 13.5f, fg, true).apply {
+                    maxLines = 1
+                    setPadding(dp(7), 0, 0, 0)
+                })
+                isClickable = true
+                setOnClickListener { click() }
             }
-            isClickable = true
-            setOnClickListener { click() }
         }
-        buttons.addView(ghost("Photo / GIF / Video") { pickPicture(key) }, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(10) })
-        if (has) {
-            c.addView(buttons)
-            c.addView(ghost("Remove") {
-                Prefs.get(this@MainActivity).edit().remove(key).apply()
-                Prefs.clearLiveMedia(this@MainActivity, key)
-                file.delete()
-                HaloService.instance?.reloadPrefs()
-                render()
-            }.apply { setTextColor(Colors.RED) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)).apply { topMargin = dp(10) })
-            return c
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(14), 0, 0)
         }
+        buttons.addView(pillAction(R.drawable.ic_palette, "Wallpapers", primary = true) { WallsActivity.open(this, key) }, LinearLayout.LayoutParams(0, dp(46), 1f))
+        buttons.addView(pillAction(R.drawable.ic_image, "Choose media", primary = false) { pickPicture(key) }, LinearLayout.LayoutParams(0, dp(46), 1f).apply { marginStart = dp(10) })
         c.addView(buttons)
+
+        if (has) {
+            val footer = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(12), dp(4), 0)
+            }
+            if (landscape && HaloService.instance != null) {
+                footer.addView(label("Preview on island", 13f, text2, true).apply {
+                    setPadding(dp(4), dp(6), dp(8), dp(4))
+                    isClickable = true
+                    setOnClickListener { IslandStore.previewPop(card = false, replay = true) }
+                })
+            }
+            footer.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            val removeRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(6), dp(4), dp(4))
+                addView(android.widget.ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_delete)
+                    imageTintList = ColorStateList.valueOf(Colors.RED)
+                }, LinearLayout.LayoutParams(dp(14), dp(14)))
+                addView(label("Remove", 13f, Colors.RED, true).apply { setPadding(dp(5), 0, 0, 0) })
+                isClickable = true
+                setOnClickListener {
+                    Prefs.get(this@MainActivity).edit().remove(key).apply()
+                    Prefs.clearLiveMedia(this@MainActivity, key)
+                    file.delete()
+                    HaloService.instance?.reloadPrefs()
+                    render()
+                }
+            }
+            footer.addView(removeRow)
+            c.addView(footer)
+        }
         return c
     }
 
