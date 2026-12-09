@@ -10,7 +10,9 @@ import android.graphics.SurfaceTexture
 import android.graphics.drawable.AnimatedImageDrawable
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
+import android.media.ThumbnailUtils
 import android.net.Uri
+import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import java.io.File
@@ -59,10 +61,13 @@ object LiveMedia {
             val cr = context.contentResolver
             val mime = cr.getType(uri)?.lowercase().orEmpty()
             val header = readHeaderBytes(context, uri)
-            val isVideo = mime.startsWith("video/") || looksLikeVideo(header)
+            val uriLower = uri.toString().lowercase()
+            val isVideo = mime.startsWith("video/") || looksLikeVideo(header) ||
+                uriLower.endsWith(".mp4") || uriLower.endsWith(".webm") || uriLower.endsWith(".mov") || uriLower.endsWith(".mkv")
             val isGifOrAnimWebp = !isVideo && (
                 mime == "image/gif" ||
                     looksLikeGif(header) ||
+                    uriLower.endsWith(".gif") ||
                     (mime == "image/webp" && looksLikeAnimatedWebp(header))
                 )
 
@@ -76,10 +81,26 @@ object LiveMedia {
         }
     }
 
+    private fun savePosterAtomic(context: Context, key: String, stamp: Long, poster: Bitmap) {
+        val posterDst = Prefs.picFile(context, key)
+        val posterTmp = File(context.filesDir, "staging_poster_${key}_${stamp}.jpg")
+        try {
+            posterTmp.outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            if (posterDst.exists()) posterDst.delete()
+            if (!posterTmp.renameTo(posterDst)) {
+                posterTmp.copyTo(posterDst, overwrite = true)
+                posterTmp.delete()
+            }
+        } finally {
+            if (posterTmp.exists()) posterTmp.delete()
+        }
+    }
+
     private fun importVideo(context: Context, uri: Uri, key: String): ImportResult {
         val stamp = System.currentTimeMillis()
         val dst = Prefs.mediaFile(context, key, "mp4", stamp)
-        val tmp = File(context.filesDir, "${key}_tmp_${stamp}.mp4")
+        // Use a "staging_" prefix so it can never match clearLiveMedia's "${key}_" cleanup scan.
+        val tmp = File(context.filesDir, "staging_${key}_${stamp}.mp4")
         try {
             var total = 0L
             context.contentResolver.openInputStream(uri)?.use { input ->
@@ -102,22 +123,25 @@ object LiveMedia {
                 return ImportResult(ok = false, error = "Empty video file")
             }
 
-            // Extract a sharp first-frame poster for instant display, thumbnails, and low-power mode.
+            // Extract a sharp poster frame for instant display, thumbnails, and low-power mode.
             val poster = extractVideoPoster(tmp)
                 ?: return ImportResult(ok = false, error = "Unsupported video format").also { tmp.delete() }
 
-            Prefs.clearLiveMedia(context, key)
             if (dst.exists()) dst.delete()
             if (!tmp.renameTo(dst)) {
                 tmp.copyTo(dst, overwrite = true)
                 tmp.delete()
             }
-            Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            if (!dst.exists() || dst.length() <= 0L) {
+                return ImportResult(ok = false, error = "Couldn't save video file")
+            }
+            savePosterAtomic(context, key, stamp, poster)
             Prefs.get(context).edit()
                 .putLong(key, stamp)
                 .putString(Prefs.picKindKey(key), MediaKind.VIDEO.prefValue)
                 .putString(Prefs.picPathKey(key), dst.name)
-                .apply()
+                .commit()
+            Prefs.clearLiveMedia(context, key, keepName = dst.name)
             return ImportResult(ok = true, kind = MediaKind.VIDEO)
         } catch (_: Throwable) {
             tmp.delete()
@@ -135,7 +159,8 @@ object LiveMedia {
         val stamp = System.currentTimeMillis()
         val ext = if (mime == "image/webp" || (!looksLikeGif(header) && looksLikeAnimatedWebp(header))) "webp" else "gif"
         val dst = Prefs.mediaFile(context, key, ext, stamp)
-        val tmp = File(context.filesDir, "${key}_tmp_${stamp}.$ext")
+        // Use a "staging_" prefix so it can never match clearLiveMedia's "${key}_" cleanup scan.
+        val tmp = File(context.filesDir, "staging_${key}_${stamp}.$ext")
         try {
             var total = 0L
             context.contentResolver.openInputStream(uri)?.use { input ->
@@ -158,40 +183,38 @@ object LiveMedia {
                 return ImportResult(ok = false, error = "Empty GIF file")
             }
 
-            // Verify decodability and grab a crisp poster frame.
-            val poster = decodePosterFromFile(tmp)
+            // Decode poster frame AND check animation flag in a single pass.
+            var isActuallyAnimated = false
+            val poster = decodePosterFromFile(tmp) { animated -> isActuallyAnimated = animated }
                 ?: return ImportResult(ok = false, error = "Unsupported GIF format").also { tmp.delete() }
 
-            // If it isn't actually animated (single-frame GIF), save as a normal photo cleanly.
-            val isActuallyAnimated = try {
-                ImageDecoder.decodeDrawable(ImageDecoder.createSource(tmp)) is AnimatedImageDrawable
-            } catch (_: Throwable) {
-                false
-            }
             if (!isActuallyAnimated) {
                 tmp.delete()
                 Prefs.clearLiveMedia(context, key)
-                Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+                savePosterAtomic(context, key, stamp, poster)
                 Prefs.get(context).edit()
                     .putLong(key, stamp)
                     .putString(Prefs.picKindKey(key), MediaKind.PHOTO.prefValue)
                     .remove(Prefs.picPathKey(key))
-                    .apply()
+                    .commit()
                 return ImportResult(ok = true, kind = MediaKind.PHOTO)
             }
 
-            Prefs.clearLiveMedia(context, key)
             if (dst.exists()) dst.delete()
             if (!tmp.renameTo(dst)) {
                 tmp.copyTo(dst, overwrite = true)
                 tmp.delete()
             }
-            Prefs.picFile(context, key).outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            if (!dst.exists() || dst.length() <= 0L) {
+                return ImportResult(ok = false, error = "Couldn't save GIF file")
+            }
+            savePosterAtomic(context, key, stamp, poster)
             Prefs.get(context).edit()
                 .putLong(key, stamp)
                 .putString(Prefs.picKindKey(key), MediaKind.GIF.prefValue)
                 .putString(Prefs.picPathKey(key), dst.name)
-                .apply()
+                .commit()
+            Prefs.clearLiveMedia(context, key, keepName = dst.name)
             return ImportResult(ok = true, kind = MediaKind.GIF)
         } catch (_: Throwable) {
             tmp.delete()
@@ -200,6 +223,7 @@ object LiveMedia {
     }
 
     private fun importPhoto(context: Context, uri: Uri, key: String): ImportResult {
+        val stamp = System.currentTimeMillis()
         val src = ImageDecoder.createSource(context.contentResolver, uri)
         val bmp = ImageDecoder.decodeBitmap(src) { dec, info, _ ->
             dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -210,12 +234,12 @@ object LiveMedia {
             }
         }
         Prefs.clearLiveMedia(context, key)
-        Prefs.picFile(context, key).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        savePosterAtomic(context, key, stamp, bmp)
         Prefs.get(context).edit()
-            .putLong(key, System.currentTimeMillis())
+            .putLong(key, stamp)
             .putString(Prefs.picKindKey(key), MediaKind.PHOTO.prefValue)
             .remove(Prefs.picPathKey(key))
-            .apply()
+            .commit()
         return ImportResult(ok = true, kind = MediaKind.PHOTO)
     }
 
@@ -273,9 +297,10 @@ object LiveMedia {
         null
     }
 
-    private fun decodePosterFromFile(file: File): Bitmap? = try {
+    private fun decodePosterFromFile(file: File, onAnimated: ((Boolean) -> Unit)? = null): Bitmap? = try {
         val src = ImageDecoder.createSource(file)
         ImageDecoder.decodeBitmap(src) { dec, info, _ ->
+            onAnimated?.invoke(info.isAnimated)
             dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             val longest = maxOf(info.size.width, info.size.height)
             if (longest > 1400) {
@@ -289,20 +314,12 @@ object LiveMedia {
 
     private fun extractVideoPoster(file: File): Bitmap? {
         val retriever = MediaMetadataRetriever()
-        return try {
+        val raw = try {
             retriever.setDataSource(file.absolutePath)
-            val raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(-1L)
                 ?: retriever.frameAtTime
-                ?: return null
-            val longest = maxOf(raw.width, raw.height)
-            if (longest > 1400) {
-                val f = 1400f / longest
-                val scaled = Bitmap.createScaledBitmap(raw, (raw.width * f).toInt().coerceAtLeast(1), (raw.height * f).toInt().coerceAtLeast(1), true)
-                if (scaled !== raw) raw.recycle()
-                scaled
-            } else {
-                raw
-            }
         } catch (_: Throwable) {
             null
         } finally {
@@ -310,6 +327,20 @@ object LiveMedia {
                 retriever.release()
             } catch (_: Throwable) {
             }
+        } ?: try {
+            ThumbnailUtils.createVideoThumbnail(file, Size(960, 960), null)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+
+        val longest = maxOf(raw.width, raw.height)
+        return if (longest > 1400) {
+            val f = 1400f / longest
+            val scaled = Bitmap.createScaledBitmap(raw, (raw.width * f).toInt().coerceAtLeast(1), (raw.height * f).toInt().coerceAtLeast(1), true)
+            if (scaled !== raw) raw.recycle()
+            scaled
+        } else {
+            raw
         }
     }
 
@@ -379,6 +410,8 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
 
     var videoFile: File? = null
         private set
+
+    fun currentVideoStamp(): Long = currentStamp
 
     fun setVideo(file: File?, stamp: Long = file?.lastModified() ?: 0L) {
         val nextPath = file?.absolutePath
@@ -458,7 +491,11 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                         }
                     }
                     animate().cancel()
-                    animate().alpha(1f).setDuration(220L).start()
+                    if (isAttachedToWindow && visibility == VISIBLE) {
+                        animate().alpha(1f).setDuration(180L).start()
+                    } else {
+                        alpha = 1f
+                    }
                 }
                 setOnErrorListener { _, _, _ ->
                     prepared = false
@@ -483,6 +520,10 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                 if (!p.isPlaying) {
                     p.setVolume(0f, 0f)
                     p.start()
+                }
+                if (alpha < 0.99f) {
+                    animate().cancel()
+                    alpha = 1f
                 }
             } else {
                 if (p.isPlaying) p.pause()

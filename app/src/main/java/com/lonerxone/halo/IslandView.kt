@@ -265,11 +265,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             panelAnim = nextPanelAnim
             panelAnim?.callback = animCallback
         }
+        val videoChanged = islandVideo?.absolutePath != island?.videoFile?.absolutePath ||
+            islandVideoStamp != (island?.stamp ?: 0L) ||
+            panelVideo?.absolutePath != panel?.videoFile?.absolutePath ||
+            panelVideoStamp != (panel?.stamp ?: 0L)
         islandVideo = island?.videoFile
         panelVideo = panel?.videoFile
         islandVideoStamp = island?.stamp ?: 0L
         panelVideoStamp = panel?.stamp ?: 0L
-        if (islandVideo == null && panelVideo == null) {
+        if (videoChanged) {
             liveVideoView?.setVideo(null, 0L)
         }
         syncLiveMediaPlayback()
@@ -371,12 +375,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             host.layoutParams = lp
         }
         videoDimView?.alpha = picDim
-        video.setVideo(vf, vStamp)
-        video.activePlayback = true
         if (host.visibility != View.VISIBLE) {
             host.visibility = View.VISIBLE
             host.alpha = 0f
         }
+        video.setVideo(vf, vStamp)
+        video.activePlayback = true
         updateVideoFrame()
     }
 

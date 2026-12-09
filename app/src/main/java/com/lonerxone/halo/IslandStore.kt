@@ -947,30 +947,37 @@ object Prefs {
     fun picKind(c: Context, key: String): MediaKind =
         MediaKind.fromPref(get(c).getString(picKindKey(key), null))
 
-    fun clearLiveMedia(c: Context, key: String) {
+    fun clearLiveMedia(c: Context, key: String, keepName: String? = null) {
         val p = get(c)
         p.getString(picPathKey(key), null)?.let { name ->
-            try {
-                java.io.File(c.filesDir, name).delete()
-            } catch (_: Throwable) {
+            if (name != keepName) {
+                try {
+                    java.io.File(c.filesDir, name).delete()
+                } catch (_: Throwable) {
+                }
             }
         }
         try {
             c.filesDir.listFiles()?.forEach { f ->
                 val n = f.name
-                if (n.startsWith("${key}_") && (n.endsWith(".mp4") || n.endsWith(".gif") || n.endsWith(".webp"))) {
+                if (n != keepName && n.startsWith("${key}_") && (n.endsWith(".mp4") || n.endsWith(".gif") || n.endsWith(".webp"))) {
                     f.delete()
                 }
             }
         } catch (_: Throwable) {
         }
         for (ext in listOf("mp4", "gif", "webp")) {
-            try {
-                mediaFile(c, key, ext).delete()
-            } catch (_: Throwable) {
+            val legacy = mediaFile(c, key, ext)
+            if (legacy.name != keepName) {
+                try {
+                    legacy.delete()
+                } catch (_: Throwable) {
+                }
             }
         }
-        p.edit().remove(picKindKey(key)).remove(picPathKey(key)).apply()
+        if (keepName == null) {
+            p.edit().remove(picKindKey(key)).remove(picPathKey(key)).apply()
+        }
     }
 
     /** Banking and OTP apps stay off the island unless the user turns them on. */
