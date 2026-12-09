@@ -48,7 +48,7 @@ data class LoadedBackdrop(
  */
 object LiveMedia {
     private const val MAX_GIF_BYTES = 25L * 1024L * 1024L
-    private const val MAX_VIDEO_BYTES = 50L * 1024L * 1024L
+    private const val MAX_VIDEO_BYTES = 150L * 1024L * 1024L
 
     data class ImportResult(
         val ok: Boolean,
@@ -85,7 +85,7 @@ object LiveMedia {
         val posterDst = Prefs.picFile(context, key)
         val posterTmp = File(context.filesDir, "staging_poster_${key}_${stamp}.jpg")
         try {
-            posterTmp.outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            posterTmp.outputStream().use { poster.compress(Bitmap.CompressFormat.JPEG, 95, it) }
             if (posterDst.exists()) posterDst.delete()
             if (!posterTmp.renameTo(posterDst)) {
                 posterTmp.copyTo(posterDst, overwrite = true)
@@ -112,7 +112,7 @@ object LiveMedia {
                         total += n
                         if (total > MAX_VIDEO_BYTES) {
                             tmp.delete()
-                            return ImportResult(ok = false, error = "Video is too large (max 50 MB)")
+                            return ImportResult(ok = false, error = "Video is too large (max 150 MB)")
                         }
                         out.write(buf, 0, n)
                     }
@@ -163,7 +163,7 @@ object LiveMedia {
             return ImportResult(ok = false, error = "Live wallpaper file missing")
         }
         if (sourceFile.length() > MAX_VIDEO_BYTES) {
-            return ImportResult(ok = false, error = "Video is too large (max 50 MB)")
+            return ImportResult(ok = false, error = "Video is too large (max 150 MB)")
         }
         val stamp = System.currentTimeMillis()
         val dst = Prefs.mediaFile(context, key, "mp4", stamp)
@@ -399,8 +399,8 @@ object LiveMedia {
         } ?: return null
 
         val longest = maxOf(raw.width, raw.height)
-        return if (longest > 1400) {
-            val f = 1400f / longest
+        return if (longest > 2160) {
+            val f = 2160f / longest
             val scaled = Bitmap.createScaledBitmap(raw, (raw.width * f).toInt().coerceAtLeast(1), (raw.height * f).toInt().coerceAtLeast(1), true)
             if (scaled !== raw) raw.recycle()
             scaled
