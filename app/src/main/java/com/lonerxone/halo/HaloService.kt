@@ -98,6 +98,43 @@ class HaloService : AccessibilityService(), IslandView.Host {
     private var locked = false
     private var landscape = false
     private var fullscreen = false
+    private var lastRotation = -1
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val rot = currentRotation()
+            if (rot == lastRotation) return
+            lastRotation = rot
+            main.post { updateOrientationLayout() }
+        }
+    }
+
+    private fun currentRotation(): Int = try {
+        getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: -1
+    } catch (_: Throwable) {
+        -1
+    }
+
+    private fun updateOrientationLayout() {
+        val v = island ?: return
+        val g = geometry()
+        landscape = g.isLandscape
+        if (v.geometry == g) return
+        v.geometry = g
+        drawLp?.let { p ->
+            p.width = g.screenW
+            p.height = drawHeight(g)
+            try {
+                wm?.updateViewLayout(v, p)
+            } catch (_: Exception) {
+            }
+        }
+        v.rebuild()
+        push()
+    }
 
     private val storeListener: () -> Unit = { push() }
 
@@ -259,6 +296,11 @@ class HaloService : AccessibilityService(), IslandView.Host {
         }
         watchTorch()
         watchWifi()
+        lastRotation = currentRotation()
+        try {
+            getSystemService(DisplayManager::class.java)?.registerDisplayListener(displayListener, main)
+        } catch (_: Exception) {
+        }
         PopupControl.sync(this)
         main.postDelayed(listenerWatch, 60_000L)
         // Commands from Halo Launcher (signature-protected).
@@ -565,6 +607,10 @@ class HaloService : AccessibilityService(), IslandView.Host {
         PopupControl.release(this)
         main.removeCallbacks(settle)
         main.removeCallbacks(siphonSyncTick)
+        try {
+            getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayListener)
+        } catch (_: Exception) {
+        }
         IslandStore.removeListener(storeListener)
         try {
             unregisterReceiver(receiver)
@@ -605,11 +651,13 @@ class HaloService : AccessibilityService(), IslandView.Host {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        lastRotation = currentRotation()
         val v = island ?: return
-        v.geometry = geometry()
+        val g = geometry()
+        v.geometry = g
         drawLp?.let { p ->
-            p.width = v.geometry.screenW
-            p.height = drawHeight(v.geometry)
+            p.width = g.screenW
+            p.height = drawHeight(g)
             try {
                 wm?.updateViewLayout(v, p)
             } catch (_: Exception) {
@@ -617,6 +665,8 @@ class HaloService : AccessibilityService(), IslandView.Host {
         }
         v.rebuild()
         push()
+        // Re-check once after Android finishes updating display cutouts & insets on rotation.
+        main.postDelayed({ updateOrientationLayout() }, 180L)
     }
 
     // ---------------------------------------------------------------------
@@ -638,8 +688,11 @@ class HaloService : AccessibilityService(), IslandView.Host {
         y = 0
     }
 
-    private fun drawHeight(g: IslandView.Geometry): Int =
+    private fun drawHeight(g: IslandView.Geometry): Int = if (g.isLandscape) {
+        (g.screenH * 0.94f).toInt().coerceAtLeast(g.screenH - (16 * resources.displayMetrics.density).toInt())
+    } else {
         (g.screenH * 0.6f + g.statusBarH + 64 * resources.displayMetrics.density).toInt()
+    }
 
     private fun attach() {
         val w = wm ?: return
@@ -662,6 +715,16 @@ class HaloService : AccessibilityService(), IslandView.Host {
             if (fs != fullscreen) {
                 fullscreen = fs
                 v.post { push() }
+            }
+            // Keep landscape safe insets (cutouts & nav bars) in sync as insets settle on rotation.
+            val cutIn = insets.displayCutout
+            val navIn = insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
+            val sL = maxOf(cutIn?.safeInsetLeft ?: 0, navIn.left)
+            val sT = cutIn?.safeInsetTop ?: 0
+            val sR = maxOf(cutIn?.safeInsetRight ?: 0, navIn.right)
+            val sB = maxOf(cutIn?.safeInsetBottom ?: 0, navIn.bottom)
+            if (v.geometry.isLandscape && (v.geometry.safeLeft != sL || v.geometry.safeTop != sT || v.geometry.safeRight != sR || v.geometry.safeBottom != sB)) {
+                v.post { updateOrientationLayout() }
             }
             insets
         }
@@ -1403,15 +1466,29 @@ class HaloService : AccessibilityService(), IslandView.Host {
         }
         val found = CameraFinder.find(cut, screenW, screenH, sb, dm.density)
         cameraHow = found.how
-        // The user's fine-tuning from Settings → Camera fit.
+        // The user's fine-tuning from Settings → Camera fit (portrait / top-cutout only).
         val p = Prefs.get(this)
-        val nx = (p.getInt(Prefs.CAM_X, 0) * dm.density).toInt()
-        val ny = (p.getInt(Prefs.CAM_Y, 0) * dm.density).toInt()
-        val grow = (p.getInt(Prefs.CAM_SIZE, 0) * dm.density / 2f).toInt()
+        val nx = if (land) 0 else (p.getInt(Prefs.CAM_X, 0) * dm.density).toInt()
+        val ny = if (land) 0 else (p.getInt(Prefs.CAM_Y, 0) * dm.density).toInt()
+        val grow = if (land) 0 else (p.getInt(Prefs.CAM_SIZE, 0) * dm.density / 2f).toInt()
         val notch = found.rect?.let { r ->
             Rect(r.left + nx - grow, r.top + ny - grow, r.right + nx + grow, r.bottom + ny + grow).takeIf { it.width() > 0 && it.height() > 0 }
         }
-        return IslandView.Geometry(notch, screenW, screenH, sb)
+        val winInsets = try {
+            island?.rootWindowInsets
+        } catch (_: Throwable) {
+            null
+        }
+        val navIn = try {
+            winInsets?.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars())
+        } catch (_: Throwable) {
+            null
+        }
+        val safeLeft = maxOf(cut?.safeInsetLeft ?: 0, navIn?.left ?: 0)
+        val safeTop = cut?.safeInsetTop ?: 0
+        val safeRight = maxOf(cut?.safeInsetRight ?: 0, navIn?.right ?: 0)
+        val safeBottom = maxOf(cut?.safeInsetBottom ?: 0, navIn?.bottom ?: 0)
+        return IslandView.Geometry(notch, screenW, screenH, sb, safeLeft, safeTop, safeRight, safeBottom)
     }
 
     /** How the camera was found, for the Camera fit card. */

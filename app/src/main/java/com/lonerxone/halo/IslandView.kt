@@ -162,7 +162,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     /** Where the bubble was (centre x, size) when it was tapped: the new pill grows out of it. */
     private var swapFrom: FloatArray? = null
 
-    data class Geometry(val notch: Rect?, val screenW: Int, val screenH: Int, val statusBarH: Int)
+    data class Geometry(
+        val notch: Rect?,
+        val screenW: Int,
+        val screenH: Int,
+        val statusBarH: Int,
+        val safeLeft: Int = 0,
+        val safeTop: Int = 0,
+        val safeRight: Int = 0,
+        val safeBottom: Int = 0,
+    ) {
+        val isLandscape: Boolean get() = screenW > screenH
+    }
 
     // ---------- settings pushed in by the service ----------
     var idleEnabled = true
@@ -438,7 +449,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun notchCx(): Float = geometry.notch?.exactCenterX() ?: (geometry.screenW / 2f)
     private fun notchW(): Int = geometry.notch?.width() ?: 0
     private fun notchH(): Int = geometry.notch?.height() ?: 0
-    private fun anchorY(): Float = geometry.notch?.exactCenterY() ?: (geometry.statusBarH / 2f)
+    private fun anchorY(): Float = when {
+        geometry.notch != null -> geometry.notch!!.exactCenterY()
+        geometry.isLandscape -> max(geometry.safeTop + dpf(6f) + compactH() / 2f, max(dpf(20f), geometry.statusBarH * 0.65f))
+        else -> geometry.statusBarH / 2f
+    }
+
+    private fun safeMarginLeft(): Float =
+        if (geometry.isLandscape) max(dpf(8f), geometry.safeLeft + dpf(8f)) else dpf(8f)
+
+    private fun safeMarginRight(): Float =
+        if (geometry.isLandscape) max(dpf(8f), geometry.safeRight + dpf(8f)) else dpf(8f)
+
+    private fun safeUsableW(): Float =
+        (geometry.screenW - safeMarginLeft() - safeMarginRight()).coerceAtLeast(dpf(220f))
 
     /**
      * True when the camera is near the middle of the top edge, so the pill can
@@ -457,8 +481,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     /** Where a pill in mode [m] wants its centre, before it is kept on screen. */
     private fun anchorXFor(m: Mode): Float = when {
-        idleLike(m) -> notchCx()
+        idleLike(m) -> if (geometry.isLandscape && geometry.notch == null) {
+            (safeMarginLeft() + (geometry.screenW - safeMarginRight())) / 2f
+        } else {
+            notchCx()
+        }
         wraps() -> notchCx() + offsetX
+        geometry.isLandscape -> {
+            val safeCenter = (safeMarginLeft() + (geometry.screenW - safeMarginRight())) / 2f
+            val clampedOff = offsetX.coerceIn(-safeUsableW() * 0.25f, safeUsableW() * 0.25f)
+            safeCenter + clampedOff
+        }
         else -> geometry.screenW / 2f + offsetX
     }
 
@@ -466,13 +499,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun bubbleExtra(): Float =
         if (bubble != null && mode == Mode.COMPACT) (if (bubble?.small == true) dpf(5f) else dpf(6f)) + bubbleD() else 0f
 
-    /** Keeps a [w]-wide pill (and its bubble) fully on screen, 8dp from the edges. */
+    /** Keeps a [w]-wide pill (and its bubble) fully on screen, inside side cutouts and edges. */
     private fun clampCx(anchor: Float, w: Float): Float {
-        val m = if (idleLike(mode)) 0f else dpf(8f)
+        val mLeft = if (idleLike(mode) && !geometry.isLandscape) 0f else safeMarginLeft()
+        val mRight = if (idleLike(mode) && !geometry.isLandscape) 0f else safeMarginRight()
         val extra = bubbleExtra()
-        val lo = m + w / 2f
-        val hi = geometry.screenW - m - w / 2f - extra
-        return if (lo > hi) (geometry.screenW - extra) / 2f else anchor.coerceIn(lo, hi)
+        val lo = mLeft + w / 2f
+        val hi = geometry.screenW - mRight - w / 2f - extra
+        return if (lo > hi) (mLeft + geometry.screenW - mRight - extra) / 2f else anchor.coerceIn(lo, hi)
     }
 
     /** Camera outline preview from Settings → Camera fit. */
@@ -486,16 +520,43 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun idleD(): Float = if (geometry.notch != null) max(min(notchW(), notchH()).toFloat(), dpf(20f)) else dpf(22f)
-    private fun compactH(): Float = dpf(HaloTheme.COMPACT_H) * sizeScale * capH
+    private fun compactH(): Float {
+        val base = dpf(HaloTheme.COMPACT_H) * sizeScale * capH
+        return if (geometry.isLandscape) max(dpf(28f), base * 0.90f) else base
+    }
     // As small as it can be (like DroidBubble and iOS): the camera, plus room for one small thing each side.
     private fun baseCompactW(): Float = max(dpf(HaloTheme.COMPACT_MIN_W) * sizeScale * capW, wrapW() + dpf(HaloTheme.COMPACT_CAMERA_ROOM) * capW)
-    private fun expandedW(): Float = min(min(dpf(HaloTheme.CARD_MAX_W), geometry.screenW - dpf(HaloTheme.CARD_EDGE * 2)) * min(sizeScale, 1.05f) * cardW, geometry.screenW - dpf(12f))
-    private fun panelMaxH(): Float = geometry.screenH * 0.62f
-    private fun gapTop(): Float = dpf(6f)
+    private fun expandedW(forMode: Mode = mode): Float {
+        if (!geometry.isLandscape) {
+            return min(min(dpf(HaloTheme.CARD_MAX_W), geometry.screenW - dpf(HaloTheme.CARD_EDGE * 2)) * min(sizeScale, 1.05f) * cardW, geometry.screenW - dpf(12f))
+        }
+        val usable = safeUsableW()
+        val maxCap = if (forMode == Mode.PANEL) dpf(540f) else dpf(408f)
+        return min(min(maxCap, usable) * min(sizeScale, 1.05f) * cardW, usable)
+    }
+    private fun panelMaxH(): Float {
+        if (!geometry.isLandscape) return geometry.screenH * 0.62f
+        val topPad = max(geometry.safeTop.toFloat(), dpf(6f))
+        val botPad = max(geometry.safeBottom.toFloat(), dpf(14f))
+        return ((geometry.screenH - topPad - botPad) * 0.88f).coerceAtLeast(dpf(210f))
+    }
+    private fun gapTop(): Float = if (geometry.isLandscape) max(geometry.safeTop + dpf(4f), dpf(6f)) else dpf(6f)
+
+    private fun effectiveOffsetY(): Float =
+        if (geometry.isLandscape) offsetY.coerceIn(-dpf(4f), dpf(22f)) else offsetY
 
     private fun cyFor(m: Mode, h: Float): Float = when (m) {
         Mode.IDLE, Mode.HIDDEN -> anchorY()
-        else -> max(anchorY(), gapTop() + h / 2f) + offsetY
+        else -> {
+            val raw = max(anchorY(), gapTop() + h / 2f) + effectiveOffsetY()
+            if (geometry.isLandscape) {
+                val minCy = gapTop() + h / 2f
+                val maxCy = (geometry.screenH - max(geometry.safeBottom.toFloat(), dpf(10f)) - h / 2f).coerceAtLeast(minCy)
+                raw.coerceIn(minCy, maxCy)
+            } else {
+                raw
+            }
+        }
     }
 
     private fun pillRect(w: Float, h: Float, cy: Float, out: RectF, anchor: Float = v(10)) {
@@ -713,8 +774,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 if (content is Content.Note && (content as Content.Note).note.silent.not() && previous != Mode.EXPANDED) haptic()
             }
             Mode.EXPANDED, Mode.PANEL -> {
-                val w = expandedW()
-                val top = gapTop() + offsetY
+                val w = expandedW(m)
+                val top = gapTop() + effectiveOffsetY()
                 // Rebuilding the open panel (a group fanned out, a card cleared):
                 // swap instantly and keep your place, no fade-out/fade-in blink.
                 panelQuiet = previous == Mode.PANEL && m == Mode.PANEL
@@ -722,7 +783,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     savedPanelY = panelScrollView?.scrollY ?: 0
                     pendingSlide = 1
                 }
-                val view = if (m == Mode.PANEL) {
+                val rawView = if (m == Mode.PANEL) {
                     buildPanel(w.toInt(), top)
                 } else {
                     when (val c = content) {
@@ -741,12 +802,26 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         else -> View(context)
                     }
                 }
-                view.measure(
+                rawView.measure(
                     MeasureSpec.makeMeasureSpec(w.toInt(), MeasureSpec.EXACTLY),
                     MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
                 )
-                val h = min(view.measuredHeight.toFloat(), panelMaxH())
-                val r = min(dpf(32f), h / 2f)
+                val maxH = panelMaxH()
+                // In landscape on short screens, automatically wrap tall expanded cards in a ScrollView
+                // so buttons and content are never cut off and users can scroll cleanly.
+                val view: View = if (m == Mode.EXPANDED && geometry.isLandscape && rawView.measuredHeight > maxH.toInt() + dp(4)) {
+                    ScrollView(context).apply {
+                        isVerticalScrollBarEnabled = false
+                        overScrollMode = View.OVER_SCROLL_NEVER
+                        isVerticalFadingEdgeEnabled = true
+                        setFadingEdgeLength(dp(18))
+                        addView(rawView, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                    }
+                } else {
+                    rawView
+                }
+                val h = min(rawView.measuredHeight.toFloat(), maxH)
+                val r = min(dpf(if (geometry.isLandscape) 26f else 32f), h / 2f)
                 val cy = cyFor(m, h)
                 swapContent(view, w.toInt(), h.toInt(), r, cy)
                 val cardGrowing = if (previous == Mode.PANEL && m == Mode.EXPANDED) h >= v(1) else true
@@ -1186,13 +1261,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
     }
 
+    private var panelLandscapeCols = false
+
     /** The list changed size: the island grows or shrinks to fit (up to its limit), smoothly. */
     private fun resizePanel() {
         if (mode != Mode.PANEL) return
+        if (panelLandscapeCols) return
         val list = panelList ?: return
         val scroll = panelScrollView ?: return
         val s = slot ?: return
-        val w = expandedW()
+        val w = expandedW(Mode.PANEL)
         list.measure(MeasureSpec.makeMeasureSpec(w.toInt(), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
         val sh = min(list.measuredHeight, panelRoom)
         val h = (panelChromeH + sh).toFloat()
@@ -1205,7 +1283,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             height = h.toInt()
             topMargin = (cy - h / 2f).toInt()
         }
-        val r = min(dpf(32f), h / 2f)
+        val r = min(dpf(if (geometry.isLandscape) 26f else 32f), h / 2f)
         animateTo(w, h, r, 1f, glassStrength, if (lowPower) 0f else 1f, 1f, cy, grow = growing)
     }
 
@@ -1424,17 +1502,23 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         // Comfortable fingertip touch margins on Android so tapping the camera circle or swiping music/alerts is effortless.
         val extra = when {
             mode == Mode.IDLE -> dpf(12f)
-            content is Content.Note -> dpf(14f)
+            content is Content.Note -> dpf(16f)
             content is Content.Music && mode == Mode.COMPACT -> dpf(18f)
-            mode == Mode.COMPACT -> dpf(8f)
+            mode == Mode.COMPACT -> dpf(10f)
+            geometry.isLandscape -> dpf(6f)
             else -> dpf(2f)
+        }
+        val bottomExtra = if (geometry.isLandscape && (mode == Mode.COMPACT || mode == Mode.PANEL || mode == Mode.EXPANDED)) {
+            max(extra, dpf(12f))
+        } else {
+            extra
         }
         host.setTouchArea(
             Rect(
                 max(0f, touchRect.left - extra).toInt(),
                 max(0f, touchRect.top - extra).toInt(),
                 min(geometry.screenW.toFloat(), touchRect.right + extra).toInt(),
-                (touchRect.bottom + extra).toInt(),
+                min(geometry.screenH.toFloat(), touchRect.bottom + bottomExtra).toInt(),
             ),
         )
     }
@@ -2052,6 +2136,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var downX = 0f
     private var downY = 0f
     private var stretchTicked = false
+    private var compactUpTicked = false
 
     /** Soft resistance: moves freely at first, then harder and harder (rubber band). */
     private fun rubber(d: Float, limit: Float): Float {
@@ -2064,9 +2149,26 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (mode != Mode.COMPACT && mode != Mode.IDLE) return
         val dx = ev.x - downX
         val dy = ev.y - downY
-        val pull = rubber(dy.coerceAtLeast(0f), dpf(46f))
         val side = rubber(dx, dpf(26f))
         val h = v(1).coerceAtLeast(1f)
+        if (dy < 0f && (content is Content.Note || content is Content.Popup || content is Content.Siphon)) {
+            // Pulling up on a notification / popup pill: lifts smoothly with the finger so slow drags dismiss too.
+            val lift = rubber(dy, dpf(28f))
+            scaleX = 1f - abs(lift) / h * 0.08f
+            scaleY = 1f - abs(lift) / h * 0.12f
+            translationY = lift * 0.65f
+            translationX = side * 0.4f
+            val readyUp = dy < -dpf(20f)
+            if (readyUp && !compactUpTicked) {
+                compactUpTicked = true
+                haptic()
+            } else if (!readyUp) {
+                compactUpTicked = false
+            }
+            return
+        }
+        compactUpTicked = false
+        val pull = rubber(dy.coerceAtLeast(0f), dpf(46f))
         // Pulled down: taller and a little wider, reaching toward your finger.
         scaleY = 1f + pull / h * 0.9f
         scaleX = 1f + pull / h * 0.18f
@@ -2203,8 +2305,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      */
     private fun cameraRow(left: View?, right: View?, w: Int, top: Float): View {
         val n = geometry.notch
-        val centre = if (n != null) max(n.exactCenterY() - top, dpf(12f)) else dpf(14f)
-        val h = max((centre * 2f).toInt(), dp(26))
+        val centre = if (n != null) max(n.exactCenterY() - top, dpf(12f)) else dpf(if (geometry.isLandscape) 11f else 14f)
+        val h = max((centre * 2f).toInt(), dp(if (geometry.isLandscape && n == null) 22 else 26))
         var startM = dp(18)
         var endM = dp(18)
         var sideMax = ((w - wrapW()) / 2 - dp(26)).coerceAtLeast(dp(60))
@@ -5235,7 +5337,246 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      */
     private fun buildPanel(w: Int, top: Float): View {
         val items = host.panelItems()
+        val useTwoCols = geometry.isLandscape && w >= dp(420)
+        panelLandscapeCols = useTwoCols
         val col = card()
+
+        if (useTwoCols) {
+            val totalMaxH = panelMaxH().toInt().coerceAtLeast(dp(200))
+            val handleH = dp(22)
+            val contentH = (totalMaxH - handleH).coerceAtLeast(dp(160))
+
+            val split = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val leftW = (w * 0.41f).toInt().coerceIn(dp(170), dp(225))
+            val rightW = (w - leftW).coerceAtLeast(dp(210))
+
+            // Left column: compact date + battery, clock, compact quick controls, active chips
+            val leftCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(12), dp(10), dp(8))
+            }
+            val topMeta = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topMeta.addView(text(11.5f, white70, true).apply {
+                text = DateFormat.format("EEE, d MMM", Date())
+                maxLines = 1
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val batt = hRow()
+            batt.addView(icon(R.drawable.ic_battery_full, Color.WHITE).apply { tag = "batt" }, LinearLayout.LayoutParams(dp(14), dp(14)))
+            val battText = text(11.5f, Color.WHITE, true).apply { fontFeatureSettings = "tnum" }
+            batt.addView(spaced(battText, 4))
+            batteryText = battText
+            topMeta.addView(batt)
+            leftCol.addView(topMeta)
+
+            val clockRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM
+                setPadding(0, dp(4), 0, dp(6))
+            }
+            val clock = text(28f, Color.WHITE, true).apply {
+                fontFeatureSettings = "tnum"
+                includeFontPadding = false
+                letterSpacing = -0.02f
+            }
+            clockText = clock
+            clockRow.addView(clock)
+            clockRow.addView(text(11.5f, white55, false).apply {
+                text = when (items.size) {
+                    0 -> "Caught up"
+                    1 -> "1 alert"
+                    else -> "${items.size} alerts"
+                }
+                setPadding(dp(8), 0, 0, dp(4))
+            })
+            leftCol.addView(clockRow)
+
+            val controls = host.controlStates()
+            if (controls.isNotEmpty()) {
+                val ctrlWrap = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, dp(4), 0, dp(4))
+                }
+                val perRow = if (controls.size <= 3) controls.size else 2
+                var i = 0
+                while (i < controls.size) {
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                    }
+                    for (j in 0 until perRow) {
+                        val st = controls.getOrNull(i + j)
+                        if (st != null) {
+                            val on = st.on == true
+                            val tile = LinearLayout(context).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                setPadding(dp(8), dp(7), dp(8), dp(7))
+                                background = HaloButtons.background(if (on) BtnStyle.MAIN else BtnStyle.CLEAR, dpf(14f))
+                            }
+                            tile.addView(icon(st.def.icon, if (on) Color.BLACK else Color.WHITE), LinearLayout.LayoutParams(dp(16), dp(16)))
+                            tile.addView(spaced(text(10.5f, if (on) Color.BLACK else Color.WHITE, true).apply {
+                                text = st.def.label
+                                maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                            }, 5), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                            HaloButtons.react(tile, null, { hapticsEnabled }, depth = 0.92f)
+                            tile.setOnClickListener {
+                                if (st.def.id == "screenshot" || st.def.id == "record" || st.def.tile.isNotEmpty()) closePanel()
+                                host.controlTap(st.def.id)
+                            }
+                            row.addView(tile, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (j > 0) marginStart = dp(6) })
+                        } else {
+                            row.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(6) })
+                        }
+                    }
+                    ctrlWrap.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (i > 0) topMargin = dp(6) })
+                    i += perRow
+                }
+                leftCol.addView(ctrlWrap)
+            }
+
+            val quick = host.quickStates()
+            if (quick.isNotEmpty()) {
+                val chips = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, 0)
+                }
+                quick.forEachIndexed { idx, q ->
+                    chips.addView(chip(q.icon, q.label, active = true) {
+                        haptic()
+                        host.quickAction(q.id)
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (idx > 0) marginStart = dp(6) })
+                }
+                leftCol.addView(android.widget.HorizontalScrollView(context).apply {
+                    isHorizontalScrollBarEnabled = false
+                    overScrollMode = View.OVER_SCROLL_NEVER
+                    addView(chips)
+                })
+            }
+
+            val leftScroll = ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                addView(leftCol, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            split.addView(leftScroll, LinearLayout.LayoutParams(leftW, contentH))
+
+            // Subtle vertical divider between controls column and notifications column
+            split.addView(View(context).apply {
+                setBackgroundColor(Color.argb(26, 255, 255, 255))
+            }, LinearLayout.LayoutParams(dp(1), contentH).apply {
+                topMargin = dp(12)
+                bottomMargin = dp(8)
+            })
+
+            // Right column: Notifications header + full-height scrollable notification cards
+            val rightCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            var listRef: LinearLayout? = null
+            val header = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(12), dp(14), dp(4))
+            }
+            header.addView(text(14f, Color.WHITE, true).apply { text = "Notifications" })
+            if (items.isNotEmpty()) {
+                header.addView(text(10.5f, Color.WHITE, true).apply {
+                    countText = this
+                    text = items.size.toString()
+                    gravity = Gravity.CENTER
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = HaloButtons.background(BtnStyle.CLEAR, dpf(9f))
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(7) })
+            }
+            header.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+            if (items.size > 1) {
+                header.addView(text(11.5f, Color.WHITE, true).apply {
+                    text = "Clear all"
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    background = HaloButtons.background(BtnStyle.CLEAR, dpf(13f))
+                    HaloButtons.react(this, BtnStyle.CLEAR, { hapticsEnabled })
+                    setOnClickListener { listRef?.let { clearAllCards(it) } }
+                })
+            }
+            rightCol.addView(header)
+
+            val list = EdgeFadeLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(4), dp(12), dp(10))
+            }
+            listRef = list
+            IslandStore.music?.let { list.addView(miniPlayer(it)) }
+            if (items.isEmpty()) {
+                val empty = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(24), 0, dp(16))
+                }
+                val bell = icon(R.drawable.ic_bell, white55)
+                empty.addView(bell, LinearLayout.LayoutParams(dp(24), dp(24)))
+                empty.addView(text(13f, white55, false).apply {
+                    text = "You're all caught up"
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(0, dp(6), 0, 0)
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                list.addView(empty, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                wobble(bell, 14f)
+            }
+            val groups = LinkedHashMap<String, MutableList<PanelItem>>()
+            ghosts.clear()
+            for (item in items) groups.getOrPut(item.packageName) { ArrayList() }.add(item)
+            panelGroups = groups
+            panelList = list
+            val entries = groups.entries.toList()
+            val now = entries.take(FIRST_GROUPS)
+            val later = entries.drop(FIRST_GROUPS)
+            for ((pkg, group) in now) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
+            if (later.isNotEmpty()) postDelayed({
+                if (panelList !== list) return@postDelayed
+                for ((pkg, group) in later) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
+            }, 320L)
+
+            header.measure(MeasureSpec.makeMeasureSpec(rightW, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+            val rightScrollH = (contentH - header.measuredHeight).coerceAtLeast(dp(100))
+            val scroll = ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+                isFillViewport = true
+                isVerticalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(22))
+                addView(list)
+            }
+            panelScrollView = scroll
+            if (panelQuiet) {
+                val y = savedPanelY
+                scroll.post { scroll.scrollTo(0, y) }
+            }
+            panelChromeH = header.measuredHeight + handleH
+            panelRoom = rightScrollH
+            rightCol.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rightScrollH))
+            split.addView(rightCol, LinearLayout.LayoutParams(rightW - dp(1), contentH))
+            col.addView(split, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, contentH))
+
+            // Always-visible bottom handle: tap or swipe up anywhere to tuck the landscape center away.
+            col.addView(FrameLayout(context).apply {
+                setPadding(0, dp(2), 0, dp(8))
+                addView(View(context).apply {
+                    background = HaloButtons.background(BtnStyle.CLEAR, dpf(2.5f))
+                }, LayoutParams(dp(42), dp(4), Gravity.CENTER))
+                setOnClickListener {
+                    haptic()
+                    closePanel()
+                }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, handleH))
+            return col
+        }
 
         // ----- Top: date and battery beside the camera, then a big clock -----
         val date = text(13f, white70, true).apply { text = DateFormat.format("EEEE, d MMMM", Date()) }
@@ -6170,6 +6511,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 downX = ev.x
                 downY = ev.y
                 stretchTicked = false
+                compactUpTicked = false
                 if (!siphonInput) {
                     // A squeeze, then a springy release (bigger cards give a little less).
                     val sq = if (mode == Mode.COMPACT || mode == Mode.IDLE) 0.93f else 0.98f
@@ -6185,6 +6527,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val draggedUpCompact = ev.actionMasked == MotionEvent.ACTION_UP && mode == Mode.COMPACT && compactUpTicked && (ev.y - downY) < -dpf(20f)
+                compactUpTicked = false
+                if (draggedUpCompact) {
+                    flingVy = -dpf(320f)
+                    when (content) {
+                        is Content.Note -> IslandStore.dismissNotif()
+                        is Content.Popup -> IslandStore.dismissPop()
+                        is Content.Siphon -> host.siphonClose()
+                        else -> {}
+                    }
+                }
                 // Let go: snaps back with a wobble (the morph to the new shape carries on from here).
                 if (!siphonInput) {
                     animate().scaleX(1f).scaleY(1f).translationX(0f).translationY(0f).setDuration(560L).setInterpolator(android.view.animation.OvershootInterpolator(3.8f)).start()
@@ -6214,6 +6567,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private var pendingSlide = 0
     private var noteSwiping = false
+    private var upSwiping = false
+    private var upTicked = false
     private var swipeX = 0f
     private var swipeY = 0f
     private var swipeVt: android.view.VelocityTracker? = null
@@ -6225,13 +6580,83 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var crossed = false
     private var stripAnim: android.animation.ValueAnimator? = null
 
+    /** True when a scrollable child under (x, y) can still scroll further down (so dragging up should scroll it, not close the sheet). */
+    private fun canChildScrollDown(parentView: View?, x: Float, y: Float): Boolean {
+        val vg = parentView as? ViewGroup ?: return false
+        for (i in vg.childCount - 1 downTo 0) {
+            val child = vg.getChildAt(i)
+            if (child.visibility != View.VISIBLE) continue
+            val cx = x - child.left + vg.scrollX - child.translationX
+            val cy = y - child.top + vg.scrollY - child.translationY
+            if (cx < 0f || cy < 0f || cx > child.width || cy > child.height) continue
+            if (child.canScrollVertically(1)) return true
+            if (canChildScrollDown(child, cx, cy)) return true
+        }
+        return false
+    }
+
+    private fun dismissUpward(vy: Float = -dpf(360f)) {
+        haptic()
+        if (mode != Mode.PANEL && (content is Content.Note || content is Content.Popup)) {
+            flingVy = (vy * 0.22f).coerceIn(-dpf(600f), -dpf(220f))
+        }
+        when {
+            mode == Mode.PANEL -> closePanel()
+            content is Content.Siphon -> host.siphonClose()
+            content is Content.Note -> IslandStore.dismissNotif()
+            content is Content.Popup -> IslandStore.dismissPop()
+            mode == Mode.EXPANDED -> {
+                expanded = false
+                refresh()
+            }
+        }
+    }
+
+    private fun handleUpSwipe(e: MotionEvent) {
+        swipeVt?.addMovement(e)
+        val dy = e.rawY - swipeY
+        when (e.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                val lift = rubber(dy.coerceAtMost(0f), dpf(48f))
+                translationY = lift * 0.72f
+                val ready = dy < -dpf(28f)
+                if (ready && !upTicked) {
+                    upTicked = true
+                    haptic()
+                } else if (!ready) {
+                    upTicked = false
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                swipeVt?.computeCurrentVelocity(1000)
+                val vy = swipeVt?.yVelocity ?: 0f
+                swipeVt?.recycle()
+                swipeVt = null
+                val shouldClose = e.actionMasked == MotionEvent.ACTION_UP &&
+                    (dy < -dpf(28f) || (vy < -420f && dy < -dpf(10f)))
+                upSwiping = false
+                upTicked = false
+                if (shouldClose) {
+                    dismissUpward(vy)
+                }
+                animate().translationY(0f).scaleX(1f).scaleY(1f).setDuration(320L)
+                    .setInterpolator(android.view.animation.OvershootInterpolator(2.2f)).start()
+            }
+        }
+    }
+
     override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
-        if (content !is Content.Note || mode != Mode.EXPANDED) return false
+        val siphonInput = (content as? Content.Siphon)?.info?.stage == SiphonStage.INPUT
+        val allowUpDismiss = (mode == Mode.PANEL || mode == Mode.EXPANDED) && !siphonInput && progress?.dragging != true
+        val allowNotePaging = content is Content.Note && mode == Mode.EXPANDED
+        if (!allowUpDismiss && !allowNotePaging) return false
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 swipeX = e.rawX
                 swipeY = e.rawY
                 noteSwiping = false
+                upSwiping = false
+                upTicked = false
                 swipeVt?.recycle()
                 swipeVt = android.view.VelocityTracker.obtain()
                 swipeVt?.addMovement(e)
@@ -6240,17 +6665,35 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 swipeVt?.addMovement(e)
                 val dx = e.rawX - swipeX
                 val dy = e.rawY - swipeY
-                if (!noteSwiping && abs(dx) > swipeSlop * 0.7f && abs(dx) > abs(dy) && IslandStore.notePosition().second > 1) {
+                if (allowNotePaging && !noteSwiping && !upSwiping && abs(dx) > swipeSlop * 0.7f && abs(dx) > abs(dy) && IslandStore.notePosition().second > 1) {
                     noteSwiping = true
                     parent?.requestDisallowInterceptTouchEvent(true)
                     swipeX = e.rawX
                     stripAnim?.cancel()
                     startH = v(1)
                     crossed = false
+                } else if (allowUpDismiss && !noteSwiping && !upSwiping && dy < -swipeSlop * 1.15f && abs(dy) > abs(dx) * 1.35f) {
+                    // Only intercept upward drag when no scrollable list under the finger can scroll further down.
+                    val s = slot
+                    val canScroll = if (s != null) {
+                        canChildScrollDown(s, e.x - s.left - s.translationX, e.y - s.top - s.translationY)
+                    } else false
+                    if (!canScroll) {
+                        upSwiping = true
+                        upTicked = false
+                        swipeY = e.rawY
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!noteSwiping && !upSwiping) {
+                    swipeVt?.recycle()
+                    swipeVt = null
                 }
             }
         }
-        return noteSwiping
+        return noteSwiping || upSwiping
     }
 
     /** The alert on the side we're dragging towards, built and placed beside this one. */
@@ -6262,7 +6705,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (j !in 0 until count) return null
         val note = IslandStore.recentNotes.getOrNull(j) ?: return null
         val s = slot ?: return null
-        val view = buildNote(note, w, gapTop() + offsetY)
+        val view = buildNote(note, w, gapTop() + effectiveOffsetY())
         view.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
         neighbourH = min(view.measuredHeight.toFloat(), panelMaxH())
         // Tall enough for whichever is taller (the island's shape does the clipping).
@@ -6394,6 +6837,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (upSwiping) {
+            handleUpSwipe(event)
+            return true
+        }
         if (noteSwiping) {
             noteSwipe(event)
             return true

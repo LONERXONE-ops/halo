@@ -23,13 +23,35 @@ object CameraFinder {
 
     fun find(cut: DisplayCutout?, screenW: Int, screenH: Int, statusBarH: Int, density: Float): Result {
         if (cut == null) return Result(null, "no cutout (bezel phone): invisible tap zone at the top")
+        val landscape = screenW > screenH
         val topBand = maxOf(statusBarH * 2, (screenH * 0.12f).toInt())
         val maxW = screenW * 0.45f
+
+        // 0. On Android 10+, boundingRectTop explicitly isolates only the top-edge cutout
+        //    so side punch-holes / notches rotated into landscape are never mistaken for a top camera.
+        val topRect = try {
+            cut.boundingRectTop
+        } catch (_: Throwable) {
+            Rect()
+        }
+        if (!topRect.isEmpty && topRect.width() < maxW) {
+            val sideEdge = landscape && (topRect.left <= screenW * 0.04f || topRect.right >= screenW * 0.96f)
+            if (!sideEdge) {
+                return Result(Rect(topRect), describe(topRect, screenW, "top cutout"))
+            }
+        }
+        // In landscape, if Android reports only left/right cutouts and no top cutout, do not hunt side edges.
+        if (landscape && topRect.isEmpty && (cut.safeInsetLeft > 0 || cut.safeInsetRight > 0) && cut.safeInsetTop == 0) {
+            return Result(null, "side cutout in landscape: centred safely between edges")
+        }
 
         // 1. The boxes the phone reports along the top edge. With several, the
         //    camera is the one nearest the middle. A tight box is used as is.
         val boxes = try {
-            cut.boundingRects.filter { !it.isEmpty && it.top < topBand }
+            cut.boundingRects.filter { r ->
+                !r.isEmpty && r.top < topBand &&
+                    (!landscape || (r.left > screenW * 0.06f && r.right < screenW * 0.94f))
+            }
         } catch (_: Throwable) {
             emptyList()
         }
