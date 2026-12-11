@@ -281,8 +281,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         invalidate()
     }
 
-    private fun activeVideo(): Pair<java.io.File, Long>? {
-        if (mode == Mode.IDLE || mode == Mode.HIDDEN || lowPower || !screenActive) return null
+    private fun activeVideo(allowClosingFade: Boolean = false): Pair<java.io.File, Long>? {
+        if (lowPower || !screenActive) return null
+        val closing = (mode == Mode.IDLE || mode == Mode.HIDDEN)
+        if (closing && !allowClosingFade) return null
         return when {
             mode == Mode.PANEL -> panelVideo?.let { it to panelVideoStamp }
             islandVideo != null -> islandVideo?.let { it to islandVideoStamp }
@@ -326,7 +328,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return host
     }
 
-    private fun syncLiveMediaPlayback(settled: Boolean = false) {
+    private fun syncLiveMediaPlayback(settled: Boolean = false, animatingNow: Boolean = animating) {
         val visible = mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower && screenActive
         val wantPanelGif = visible && mode == Mode.PANEL && panelAnim != null
         val wantIslandGif = visible && mode != Mode.PANEL && (islandAnim != null || (content is Content.Siphon && panelAnim != null))
@@ -350,7 +352,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
 
-        val active = activeVideo()
+        // While animating toward IDLE/HIDDEN, keep the live video visible so it smoothly scales
+        // down and fades out with the contracting capsule instead of snapping to black on frame 0.
+        val keepWhileClosing = !settled && animatingNow && videoHost?.visibility == View.VISIBLE && v(3) > 0.02f
+        val active = activeVideo(allowClosingFade = keepWhileClosing)
         if (active == null) {
             liveVideoView?.activePlayback = false
             liveVideoView?.clearViewport()
@@ -362,7 +367,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val host = ensureVideoHost()
         val video = liveVideoView ?: return
         // While animating, size the host to encompass both current and target bounds so there is no
-        // per-frame relayout; once settled, shrink/snap cleanly to the exact target size.
+        // per-frame relayout; once settled, shrink/snap cleanly to the exact target size (skipping
+        // tiny sub-4dp jitter so timer ticks in capsules never churn the SurfaceTexture).
         val tw = (if (settled) t(0) else max(t(0), v(0))).roundToInt().coerceAtLeast(1)
         val th = (if (settled) t(1) else max(t(1), v(1))).roundToInt().coerceAtLeast(1)
         val cx = clampCx(t(10), tw.toFloat())
@@ -370,7 +376,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val targetLeft = (cx - tw / 2f).roundToInt()
         val targetTop = (cy - th / 2f).roundToInt()
         val lp = host.layoutParams as LayoutParams
-        if (lp.width != tw || lp.height != th || lp.leftMargin != targetLeft || lp.topMargin != targetTop) {
+        val needResize = if (settled) {
+            abs(lp.width - tw) > dp(2) || abs(lp.height - th) > dp(2) ||
+                abs(lp.leftMargin - targetLeft) > dp(2) || abs(lp.topMargin - targetTop) > dp(2)
+        } else {
+            lp.width < tw || lp.height < th || lp.leftMargin != targetLeft || lp.topMargin != targetTop
+        }
+        if (needResize) {
             lp.width = tw
             lp.height = th
             lp.leftMargin = targetLeft
@@ -387,7 +399,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         videoDimView?.alpha = picDim
         if (host.visibility != View.VISIBLE) {
             host.visibility = View.VISIBLE
-            host.alpha = 0f
         }
         video.setVideo(vf, vStamp)
         video.activePlayback = true
@@ -1603,34 +1614,28 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             springs[0].kick(w * 1.5f)
             springs[1].kick(-h * 1.25f)
         }
-        // Opening: width leads height. Closing: height leads width. Both read as one organic motion.
-        // Tucking back into the camera, the width mustn't dip below the height
-        // (a thin upright sliver): it settles with less swing; the height keeps its bounce.
-        springs[0].to(w, if (grow) k * 1.15f else k, if (idleLike(mode)) max(zeta, 0.78f) else zeta)
-        // Closing a big card, the height and centre mustn't swing past the pill (a thin
-        // sliver rising above the camera): they settle firmly; the liquid wobble stays.
-        springs[1].to(h, if (grow) k else k * 1.2f, if (grow) zeta else max(zeta, 0.7f))
-        springs[2].to(r, k, zeta)
-        springs[3].to(a, k * 1.8f, 0.9f)
+        // Opening: width leads height gently. Closing: height leads width smoothly into the camera.
+        springs[0].to(w, if (grow) k * 1.12f else k * 0.96f, if (idleLike(mode)) max(zeta, 0.88f) else zeta)
+        springs[1].to(h, if (grow) k else k * 1.15f, if (grow) zeta else max(zeta, 0.86f))
+        springs[2].to(r, k, if (grow) zeta else max(zeta, 0.86f))
+        // Appearing: brisk solid fade-in as it emerges; disappearing: smooth fade synchronized
+        // with contraction so the capsule tucks back into the camera instead of ghosting mid-air.
+        val alphaStiff = if (a >= v(3)) k * 1.65f else k * 0.85f
+        springs[3].to(a, alphaStiff, 0.96f)
         springs[4].to(glass, k, 1f)
-        springs[5].to(shadow, k * 0.8f, 1f)
-        springs[6].to(cy, k, if (grow) zeta else max(zeta, 0.7f))
-        springs[10].to(anchorXFor(mode), k, zeta)
+        springs[5].to(shadow, k * 0.85f, 1f)
+        springs[6].to(cy, k, if (grow) zeta else max(zeta, 0.86f))
+        springs[10].to(anchorXFor(mode), k, if (grow) zeta else max(zeta, 0.86f))
         if (scale > 0f) {
-            // Swiped away: it carries the flick up into the camera.
+            // Swiped away: carries the flick smoothly up into the camera.
             if (flingVy != 0f) {
                 springs[6].kick(flingVy)
-                springs[1].kick(-v(1) * 1.6f)
+                springs[1].kick(-v(1) * 1.1f)
                 flingVy = 0f
             } else if (grow && idleLike(prevMode) && mode == Mode.COMPACT) {
-                // Arriving: it drops out of the camera and stretches, then settles.
-                springs[6].kick(dpf(150f))
-                springs[1].kick(h * 2.2f)
-            } else if (!grow && idleLike(mode) && prevMode == Mode.COMPACT) {
-                // Leaving: a quick bulge, then it tucks back into the lens.
-                springs[0].kick(v(0) * 1.6f)
+                // Subtle horizontal emergence out of the camera lens (no harsh vertical yank).
+                springs[0].kick(w * 0.35f)
             }
-            // One kick per change (later resizes don't repeat it).
             prevMode = mode
         }
         // Smooth, responsive cover cross-fade (no bounce), blending cleanly over your wallpaper.
@@ -1640,10 +1645,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         springs[7].to(if (show) 1f else 0f, k * 0.9f, 0.7f)
         springs[8].to(if (show) bubbleD() else bubbleD() * 0.4f, k * 0.9f, 0.36f)
         springs[12].to(if (show) 1f else 0f, k * 0.45f, if (show) 0.4f else 0.6f)
+        val willAnimate = scale > 0f && isAttachedToWindow
         updateTouchArea()
-        syncLiveMediaPlayback()
+        syncLiveMediaPlayback(settled = !willAnimate, animatingNow = willAnimate)
 
-        if (scale <= 0f || !isAttachedToWindow) {
+        if (!willAnimate) {
             for (s in springs) s.snap(s.target)
             computeLiquid()
             liquidContent()
@@ -1784,7 +1790,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             )
             rect.inset(0.5f, 0.5f)
             val ir = (r - 0.5f).coerceAtLeast(0f)
-            if (liquidBent()) canvas.drawPath(liquidPath(rect, ir), fillPaint) else canvas.drawRoundRect(rect, ir, ir, fillPaint)
+            canvas.drawRoundRect(rect, ir, ir, fillPaint)
             frameFor(v(8), bubbleCenterX(w, v(8)), v(6))
             drawPicture(canvas, ir, a)
             rect.inset(-0.5f, -0.5f)
@@ -1807,12 +1813,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     override fun dispatchDraw(canvas: Canvas) {
         val vh = videoHost
-        val hasLiveVideo = vh != null &&
+        val vhReady = vh != null &&
             vh.visibility == View.VISIBLE &&
-            vh.alpha > 0.01f &&
             !liveRect.isEmpty &&
             v(3) > 0.01f
-        if (hasLiveVideo && vh != null) {
+        val hasLiveVideo = vhReady && vh!!.alpha > 0.01f
+        // Draw vh whenever visible & non-empty (even on the first frame as alpha ramps up) so
+        // TextureView always attaches its SurfaceTexture promptly.
+        if (vhReady && vh != null) {
             drawChild(canvas, vh, drawingTime)
         }
         drawForegroundChrome(canvas, hasLiveVideo)
@@ -1927,8 +1935,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      */
     private fun growth(): Float {
         val d = idleD()
-        val byH = (rect.height() - d) / max(dpf(6f), compactH() - d)
-        val byW = (rect.width() - d) / dpf(36f)
+        val curW = if (v(0) >= 1f) v(0) * lqW else rect.width()
+        val curH = if (v(1) >= 1f) v(1) * lqH else rect.height()
+        val byH = (curH - d) / max(dpf(6f), compactH() - d)
+        val byW = (curW - d) / dpf(36f)
         return max(byH, byW).coerceIn(0f, 1f)
     }
 
@@ -1953,7 +1963,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun drawPicture(canvas: Canvas, r: Float, a: Float) {
-        if (mode == Mode.IDLE || mode == Mode.HIDDEN) return
+        if ((mode == Mode.IDLE || mode == Mode.HIDDEN) && !animating) return
         val grow = growth()
         val f = a * grow
         if (f <= 0.01f) return
@@ -2117,19 +2127,19 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             return
         }
         val small = h < dpf(90f)
-        val gain = if (small) 1f else 0.45f
-        val lim = if (small) 0.22f else 0.08f
+        val gain = if (small) 0.42f else 0.22f
+        val lim = if (small) 0.06f else 0.03f
         val rw = springs[0].velocity / max(w, dpf(30f))
         val rh = springs[1].velocity / max(h, dpf(30f))
-        lqH = 1f - (rw * 0.05f * gain).coerceIn(-lim, lim)
+        lqH = 1f - (rw * 0.045f * gain).coerceIn(-lim, lim)
         lqW = 1f - (rh * 0.025f * gain).coerceIn(-lim * 0.6f, lim * 0.6f)
-        val cap = min(h * 0.12f, dpf(8f))
-        val capS = min(w * 0.12f, dpf(8f))
-        val tb = (-springs[0].velocity * 0.012f * gain).coerceIn(-cap, cap)
-        val drop = (springs[6].velocity * 0.02f).coerceIn(-dpf(6f), dpf(6f))
+        val cap = min(h * 0.05f, dpf(3.5f))
+        val capS = min(w * 0.05f, dpf(3.5f))
+        val tb = (-springs[0].velocity * 0.006f * gain).coerceIn(-cap, cap)
+        val drop = (springs[6].velocity * 0.01f).coerceIn(-dpf(3f), dpf(3f))
         bowTop = tb - drop
         bowBottom = tb + drop
-        bowSide = (-springs[1].velocity * 0.012f * gain).coerceIn(-capS, capS)
+        bowSide = (-springs[1].velocity * 0.006f * gain).coerceIn(-capS, capS)
     }
 
     private fun liquidBent() = abs(bowTop) > 0.4f || abs(bowBottom) > 0.4f || abs(bowSide) > 0.4f
@@ -2388,10 +2398,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val card = mode == Mode.EXPANDED || mode == Mode.PANEL
         s.pivotX = w / 2f
         s.pivotY = if (card) 0f else h / 2f
-        // Liquid: it pours in squashed (wide and flat) while its inner content glides softly up into place.
-        s.scaleX = if (card) 0.93f else 0.86f
-        s.scaleY = if (card) 0.78f else 0.62f
-        view.translationY = if (card) dpf(10f) else dpf(4f)
+        // Clean, smooth emergence without harsh squash or jitter.
+        s.scaleX = if (card) 0.95f else 0.92f
+        s.scaleY = if (card) 0.90f else 0.90f
+        view.translationY = if (card) dpf(8f) else dpf(3f)
         updateClip()
         if (slide != 0) {
             // Swiped in: the new alert is already exactly where the swipe left it.
@@ -2422,12 +2432,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun reveal() {
         revealed = true
         val card = mode == Mode.EXPANDED || mode == Mode.PANEL
-        val ease = if (card) android.view.animation.PathInterpolator(0.18f, 0.92f, 0.24f, 1.04f) else android.view.animation.OvershootInterpolator(1.38f)
+        val ease = android.view.animation.PathInterpolator(0.22f, 1f, 0.36f, 1f)
         slot?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)
             ?.setInterpolator(ease)
             ?.setDuration(HaloTheme.REVEAL_MS)?.withLayer()?.start()
         slot?.getChildAt(0)?.animate()?.translationY(0f)
-            ?.setInterpolator(DecelerateInterpolator(1.9f))
+            ?.setInterpolator(DecelerateInterpolator(2.0f))
             ?.setDuration(HaloTheme.REVEAL_MS)?.start()
         // Opened cards: their parts rise in one after another instead of all at once.
         if (card) cascade()

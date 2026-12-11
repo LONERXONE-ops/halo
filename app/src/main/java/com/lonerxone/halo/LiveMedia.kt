@@ -548,6 +548,12 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     private var viewportH = 0f
     private var viewportCx = -1f
     private var viewportCy = -1f
+    private var errorRetries = 0
+    private val retryPrepare = Runnable {
+        if (activePlayback && isAttachedToWindow && isAvailable && player == null && videoFile != null) {
+            startPrepare(surfaceTexture)
+        }
+    }
 
     /** Subtle scale multiplier (e.g. 1.06 -> 1.0) during liquid open transitions. */
     var zoomScale: Float = 1f
@@ -577,6 +583,8 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
             syncPlayback()
             return
         }
+        removeCallbacks(retryPrepare)
+        errorRetries = 0
         videoFile = file
         currentPath = nextPath
         currentStamp = effectiveStamp
@@ -626,9 +634,24 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
 
     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
         applyTransform()
+        if (activePlayback && videoFile != null) {
+            if (player == null) {
+                startPrepare(st)
+            } else {
+                syncPlayback()
+            }
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: android.view.View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && activePlayback && videoFile != null) {
+            syncPlayback()
+        }
     }
 
     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+        removeCallbacks(retryPrepare)
         releasePlayer()
         return true
     }
@@ -636,6 +659,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(retryPrepare)
         releasePlayer()
         super.onDetachedFromWindow()
     }
@@ -660,6 +684,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                 }
                 setOnPreparedListener { p ->
                     prepared = true
+                    errorRetries = 0
                     videoW = p.videoWidth
                     videoH = p.videoHeight
                     applyTransform()
@@ -683,7 +708,14 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                     }
                 }
                 setOnErrorListener { _, _, _ ->
+                    // Recover automatically from transient hardware codec/encoder contention
+                    // (e.g. starting screen recording) or SurfaceTexture resize resets.
                     releasePlayer()
+                    if (activePlayback && isAttachedToWindow && errorRetries < 4 && videoFile != null) {
+                        errorRetries++
+                        removeCallbacks(retryPrepare)
+                        postDelayed(retryPrepare, 280L * errorRetries)
+                    }
                     true
                 }
                 prepareAsync()
@@ -714,6 +746,10 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                 if (p.isPlaying) p.pause()
             }
         } catch (_: Throwable) {
+            releasePlayer()
+            if (activePlayback && isAvailable && videoFile != null) {
+                startPrepare(surfaceTexture)
+            }
         }
     }
 
