@@ -42,6 +42,7 @@ import java.util.Date
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * The island: a black shape that morphs between a hidden circle on the camera,
@@ -302,10 +303,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     }
                     val ox = v.left + v.translationX
                     val oy = v.top + v.translationY
-                    val l = (liveRect.left - ox).toInt().coerceIn(0, v.width)
-                    val t = (liveRect.top - oy).toInt().coerceIn(0, v.height)
-                    val r = (liveRect.right - ox).toInt().coerceIn(l, v.width)
-                    val b = (liveRect.bottom - oy).toInt().coerceIn(t, v.height)
+                    val l = (liveRect.left - ox).roundToInt().coerceIn(0, v.width)
+                    val t = (liveRect.top - oy).roundToInt().coerceIn(0, v.height)
+                    val r = (liveRect.right - ox).roundToInt().coerceIn(l, v.width)
+                    val b = (liveRect.bottom - oy).roundToInt().coerceIn(t, v.height)
                     outline.setRoundRect(l, t, r, b, liveR.coerceAtMost(minOf(r - l, b - t) / 2f))
                 }
             }
@@ -325,7 +326,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return host
     }
 
-    private fun syncLiveMediaPlayback() {
+    private fun syncLiveMediaPlayback(settled: Boolean = false) {
         val visible = mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower && screenActive
         val wantPanelGif = visible && mode == Mode.PANEL && panelAnim != null
         val wantIslandGif = visible && mode != Mode.PANEL && (islandAnim != null || (content is Content.Siphon && panelAnim != null))
@@ -352,18 +353,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val active = activeVideo()
         if (active == null) {
             liveVideoView?.activePlayback = false
+            liveVideoView?.clearViewport()
             videoHost?.visibility = View.GONE
             return
         }
         val (vf, vStamp) = active
         val host = ensureVideoHost()
         val video = liveVideoView ?: return
-        val tw = max(t(0), v(0)).toInt().coerceAtLeast(1)
-        val th = max(t(1), v(1)).toInt().coerceAtLeast(1)
+        // While animating, size the host to encompass both current and target bounds so there is no
+        // per-frame relayout; once settled, shrink/snap cleanly to the exact target size.
+        val tw = (if (settled) t(0) else max(t(0), v(0))).roundToInt().coerceAtLeast(1)
+        val th = (if (settled) t(1) else max(t(1), v(1))).roundToInt().coerceAtLeast(1)
         val cx = clampCx(t(10), tw.toFloat())
         val cy = t(6)
-        val targetLeft = (cx - tw / 2f).toInt()
-        val targetTop = (cy - th / 2f).toInt()
+        val targetLeft = (cx - tw / 2f).roundToInt()
+        val targetTop = (cy - th / 2f).roundToInt()
         val lp = host.layoutParams as LayoutParams
         if (lp.width != tw || lp.height != th || lp.leftMargin != targetLeft || lp.topMargin != targetTop) {
             lp.width = tw
@@ -373,6 +377,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             videoLastW = tw
             videoLastH = th
             host.layoutParams = lp
+        }
+        if (settled) {
+            host.translationX = 0f
+            host.translationY = 0f
+            video.clearViewport()
         }
         videoDimView?.alpha = picDim
         if (host.visibility != View.VISIBLE) {
@@ -395,6 +404,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         host.translationY = v(6) - t(6)
         host.translationX = clampCx(v(10), v(0)) - clampCx(t(10), t(0))
         liveVideoView?.zoomScale = 1f + 0.055f * (1f - grow)
+        // Continuously adapt the live video crop to the current animated pill/card dimensions so
+        // expanding and collapsing back to a capsule scales the live wallpaper smoothly in lockstep.
+        if (!liveRect.isEmpty) {
+            val ox = host.left + host.translationX
+            val oy = host.top + host.translationY
+            val cx = liveRect.centerX() - ox
+            val cy = liveRect.centerY() - oy
+            liveVideoView?.setViewport(cx, cy, liveRect.width(), liveRect.height())
+        }
         host.invalidateOutline()
     }
 
@@ -1006,7 +1024,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         isVerticalScrollBarEnabled = false
                         overScrollMode = View.OVER_SCROLL_NEVER
                         isVerticalFadingEdgeEnabled = true
-                        setFadingEdgeLength(dp(18))
+                        setFadingEdgeLength(dp(26))
                         addView(rawView, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                     }
                 } else {
@@ -1678,6 +1696,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun onSettled() {
         updateClip()
+        syncLiveMediaPlayback(settled = true)
         if (!revealed) reveal()
     }
 
@@ -1752,19 +1771,84 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         val fillAlpha = 255 - (80 * glass).toInt()
         fillPaint.color = Color.argb((fillAlpha * a).toInt(), (16 * glass).toInt(), (16 * glass).toInt(), (20 * glass).toInt())
-        if (liquidBent()) canvas.drawPath(liquidPath(rect, r), fillPaint) else canvas.drawRoundRect(rect, r, r, fillPaint)
-        frameFor(v(8), bubbleCenterX(w, v(8)), v(6))
-        drawPicture(canvas, r, a)
+        val hasLiveVideo = videoHost?.let { it.visibility == View.VISIBLE && it.alpha > 0.01f } == true
+        if (hasLiveVideo) {
+            // Pixel-align the backdrop rect with videoHost's rounded outline and inset by 0.5px
+            // so neither black fill nor poster pixels can peek out as a hairline seam around live video.
+            rect.set(
+                rect.left.roundToInt().toFloat(),
+                rect.top.roundToInt().toFloat(),
+                rect.right.roundToInt().toFloat(),
+                rect.bottom.roundToInt().toFloat(),
+            )
+            rect.inset(0.5f, 0.5f)
+            val ir = (r - 0.5f).coerceAtLeast(0f)
+            if (liquidBent()) canvas.drawPath(liquidPath(rect, ir), fillPaint) else canvas.drawRoundRect(rect, ir, ir, fillPaint)
+            frameFor(v(8), bubbleCenterX(w, v(8)), v(6))
+            drawPicture(canvas, ir, a)
+            rect.inset(-0.5f, -0.5f)
+        } else {
+            if (liquidBent()) canvas.drawPath(liquidPath(rect, r), fillPaint) else canvas.drawRoundRect(rect, r, r, fillPaint)
+            frameFor(v(8), bubbleCenterX(w, v(8)), v(6))
+            drawPicture(canvas, r, a)
+        }
+        drawBubble(canvas, w, a)
+    }
 
-        // Liquid Glass shine: a soft sheen across the top and a rim that
-        // catches the light top-left (stronger on open cards, gentle on the
-        // pill; the idle circle over the camera stays pure black).
+    private fun hasActiveMediaBackdrop(hasLiveVideo: Boolean): Boolean {
+        if (hasLiveVideo) return true
+        return if (mode == Mode.PANEL) {
+            panelPic != null || panelAnim != null
+        } else {
+            islandPic != null || islandAnim != null || (content is Content.Siphon && (panelPic != null || panelAnim != null))
+        }
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        val vh = videoHost
+        val hasLiveVideo = vh != null && vh.visibility == View.VISIBLE && vh.alpha > 0.01f
+        if (vh != null) {
+            drawChild(canvas, vh, drawingTime)
+        }
+        drawForegroundChrome(canvas, hasLiveVideo)
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            if (child !== vh) {
+                drawChild(canvas, child, drawingTime)
+            }
+        }
+    }
+
+    /**
+     * Draws Liquid Glass rim, subtle glow, and camera preview outline cleanly OVER the live video
+     * surface (and beneath interactive UI slots), eliminating the hairline edge seam caused by
+     * integer video clipping over an underlying border stroke.
+     */
+    private fun drawForegroundChrome(canvas: Canvas, hasLiveVideo: Boolean) {
+        val a = v(3).coerceIn(0f, 1f)
+        if (a <= 0.01f || v(0) < 1f || v(1) < 1f) return
+        val w = v(0) * lqW
+        val h = v(1) * lqH
+        pillRect(w, h, v(6), rect)
+        if (hasLiveVideo) {
+            rect.set(
+                rect.left.roundToInt().toFloat(),
+                rect.top.roundToInt().toFloat(),
+                rect.right.roundToInt().toFloat(),
+                rect.bottom.roundToInt().toFloat(),
+            )
+        }
+        val r = min(max(v(2), 0f), rect.height() / 2f)
         val edge = v(9).coerceIn(0f, 1f)
+        val mediaActive = hasActiveMediaBackdrop(hasLiveVideo)
+
         if (mode != Mode.IDLE && mode != Mode.HIDDEN) {
             val grow = growth()
-            // The glass light (rim and sheen) comes with the Glass setting; at 0 the island
-            // is clean black with no border.
-            val shine = a * grow * v(4).coerceIn(0f, 1f) * (0.6f + 0.4f * edge)
+            val glassAmt = v(4).coerceIn(0f, 1f)
+            // On live wallpapers / rich backdrops, keep the glass rim whisper-soft so no stark
+            // white wireframe line frames the video; dark islands keep their full Liquid Glass rim.
+            val mediaAtten = if (hasLiveVideo) 0.22f else if (mediaActive) 0.45f else 1f
+            val shine = a * grow * glassAmt * (0.6f + 0.4f * edge) * mediaAtten
             if (shine > 0.02f) drawShine(canvas, r, shine)
         } else if (edge > 0.02f) {
             edgePaint.color = Color.argb((26 * edge * a).toInt(), 255, 255, 255)
@@ -1774,11 +1858,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             rect.inset(-inset, -inset)
         }
 
-        if (glow > 0.01f && glowColor != 0) {
+        if (glow > 0.01f && glowColor != 0 && !hasLiveVideo) {
             glowPaint.color = Color.argb((100 * glow * a).toInt(), Color.red(glowColor), Color.green(glowColor), Color.blue(glowColor))
             val inset = glowPaint.strokeWidth / 2f
             rect.inset(inset, inset)
             canvas.drawRoundRect(rect, r - inset, r - inset, glowPaint)
+            rect.inset(-inset, -inset)
         }
 
         if (mode == Mode.IDLE && previewing()) {
@@ -1786,8 +1871,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val inset = previewPaint.strokeWidth / 2f
             canvas.drawCircle(rect.centerX(), rect.centerY(), min(rect.width(), rect.height()) / 2f + inset, previewPaint)
         }
-
-        drawBubble(canvas, w, a)
     }
 
     // Shine shaders are made once in unit space and stretched to the shape each frame.
@@ -2278,10 +2361,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     }
                     val ox = v.left + v.translationX
                     val oy = v.top + v.translationY
-                    val l = (liveRect.left - ox).toInt().coerceIn(0, v.width)
-                    val t = (liveRect.top - oy).toInt().coerceIn(0, v.height)
-                    val r = (liveRect.right - ox).toInt().coerceIn(l, v.width)
-                    val b = (liveRect.bottom - oy).toInt().coerceIn(t, v.height)
+                    val l = (liveRect.left - ox).roundToInt().coerceIn(0, v.width)
+                    val t = (liveRect.top - oy).roundToInt().coerceIn(0, v.height)
+                    val r = (liveRect.right - ox).roundToInt().coerceIn(l, v.width)
+                    val b = (liveRect.bottom - oy).roundToInt().coerceIn(t, v.height)
                     outline.setRoundRect(l, t, r, b, liveR.coerceAtMost(minOf(r - l, b - t) / 2f))
                 }
             }
@@ -2554,11 +2637,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      */
     private fun cameraRow(left: View?, right: View?, w: Int, top: Float): View {
         val n = geometry.notch
-        val centre = if (n != null) max(n.exactCenterY() - top, dpf(12f)) else dpf(if (geometry.isLandscape) 11f else 14f)
-        val h = max((centre * 2f).toInt(), dp(if (geometry.isLandscape && n == null) 22 else 26))
-        var startM = dp(18)
-        var endM = dp(18)
-        var sideMax = ((w - wrapW()) / 2 - dp(26)).coerceAtLeast(dp(60))
+        val centre = if (n != null) max(n.exactCenterY() - top, dpf(16f)) else dpf(if (geometry.isLandscape) 14f else 18f)
+        val h = max((centre * 2f).toInt(), dp(if (geometry.isLandscape && n == null) 28 else 34))
+        // Keep comfortable horizontal clearance from the card's large top corner radius so
+        // left icons and right status labels are never clipped by the curve.
+        var startM = dp(24)
+        var endM = dp(24)
+        var sideMax = ((w - wrapW()) / 2 - dp(30)).coerceAtLeast(dp(64))
         if (n != null && !wraps()) {
             // A camera off to one side: push that side's content past the lens.
             val cardLeft = clampCx(anchorXFor(Mode.EXPANDED), w.toFloat()) - w / 2f
@@ -2568,9 +2653,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 if (n.exactCenterX() - cardLeft < w / 2f) startM = max(startM, (camR + dpf(10f)).toInt())
                 else endM = max(endM, (w - camL + dpf(10f)).toInt())
             }
-            sideMax = (w / 2 - max(startM, endM) - dp(8)).coerceAtLeast(dp(60))
+            sideMax = (w / 2 - max(startM, endM) - dp(8)).coerceAtLeast(dp(64))
         }
-        val row = FrameLayout(context)
+        val row = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
         if (left != null) {
             if (left is TextView) left.maxWidth = sideMax
             row.addView(left, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply { marginStart = startM })
@@ -2585,11 +2673,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun card(): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
+        clipChildren = false
+        clipToPadding = false
     }
 
     private fun body(): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(18), dp(10), dp(18), dp(18))
+        clipChildren = false
+        clipToPadding = false
+        setPadding(dp(20), dp(10), dp(20), dp(20))
     }
 
     /** A button in Halo's one look (see [BtnStyle]), lively to the touch. */
@@ -4007,19 +4099,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val timer = text(12.5f, Colors.GREEN, true).apply { if (c.ringing) text = "Incoming" }
         if (!c.ringing) timerText = timer
         col.addView(cameraRow(tag, timer, w, top))
-        val b = body().apply { setPadding(dp(18), dp(6), dp(18), dp(18)) }
+        val b = body().apply { setPadding(dp(20), dp(8), dp(20), dp(20)) }
 
-        val row = hRow()
-        val photo = FrameLayout(context)
+        val row = hRow().apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val photo = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
         photo.addView(PulseView(context).apply {
             color = if (c.ringing) Colors.GREEN else Color.WHITE
             strength = if (c.ringing) 1f else 0.35f
-        }, LayoutParams(dp(70), dp(70), Gravity.CENTER))
+        }, LayoutParams(dp(64), dp(64), Gravity.CENTER))
         photo.addView(roundImage(c.avatar, dpf(25f), Colors.GRAPHITE, R.drawable.ic_call), LayoutParams(dp(50), dp(50), Gravity.CENTER))
-        row.addView(photo, LinearLayout.LayoutParams(dp(70), dp(70)).apply { marginStart = -dp(10) })
+        row.addView(photo, LinearLayout.LayoutParams(dp(64), dp(64)))
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), 0, dp(4), 0)
+            setPadding(dp(10), 0, dp(4), 0)
         }
         texts.addView(text(19f, Color.WHITE, true).apply { text = c.name })
         texts.addView(text(13f, white70, false).apply {
@@ -4032,6 +4130,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (c.ringing) {
             val buttons = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
+                clipChildren = false
+                clipToPadding = false
                 setPadding(0, dp(14), 0, 0)
             }
             fun big(iconRes: Int, label: String, color: Int, action: () -> Unit) = LinearLayout(context).apply {
@@ -4066,6 +4166,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         } else {
             val controls = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
+                clipChildren = false
+                clipToPadding = false
                 setPadding(0, dp(14), 0, 0)
             }
             fun ctl(iconRes: Int, label: String, bg: Int, fg: Int, action: (ImageView, TextView) -> Unit): LinearLayout {
@@ -4901,6 +5003,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val rowsScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
             addView(rowsCol, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         b.addView(rowsScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowsScrollH).apply {
@@ -5411,6 +5515,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val formatsScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(24))
             addView(formatsGrid, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         b.addView(formatsScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollH))
@@ -5598,13 +5704,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val split = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
-            val leftW = (w * 0.41f).toInt().coerceIn(dp(170), dp(225))
+            val leftW = (w * 0.42f).toInt().coerceIn(dp(186), dp(244))
             val rightW = (w - leftW).coerceAtLeast(dp(210))
 
-            // Left column: compact date + battery, clock, compact quick controls, active chips
+            // Left column: generous corner clearance, clean header, 2-column vertical-stack quick
+            // tiles (never truncated), and full-width active mode rows (never horizontally cut off).
             val leftCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(12), dp(10), dp(8))
+                setPadding(dp(18), dp(14), dp(12), dp(14))
             }
             val topMeta = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -5614,9 +5721,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 text = DateFormat.format("EEE, d MMM", Date())
                 maxLines = 1
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            val batt = hRow()
-            batt.addView(icon(R.drawable.ic_battery_full, Color.WHITE).apply { tag = "batt" }, LinearLayout.LayoutParams(dp(14), dp(14)))
-            val battText = text(11.5f, Color.WHITE, true).apply { fontFeatureSettings = "tnum" }
+            val batt = hRow().apply {
+                setPadding(dp(7), dp(3), dp(8), dp(3))
+                background = HaloButtons.background(BtnStyle.CLEAR, dpf(10f))
+            }
+            batt.addView(icon(R.drawable.ic_battery_full, Color.WHITE).apply { tag = "batt" }, LinearLayout.LayoutParams(dp(13), dp(13)))
+            val battText = text(11f, Color.WHITE, true).apply { fontFeatureSettings = "tnum" }
             batt.addView(spaced(battText, 4))
             batteryText = battText
             topMeta.addView(batt)
@@ -5625,32 +5735,44 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val clockRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.BOTTOM
-                setPadding(0, dp(4), 0, dp(6))
+                setPadding(0, dp(6), 0, dp(10))
             }
-            val clock = text(28f, Color.WHITE, true).apply {
+            val clock = text(30f, Color.WHITE, true).apply {
                 fontFeatureSettings = "tnum"
                 includeFontPadding = false
                 letterSpacing = -0.02f
             }
             clockText = clock
             clockRow.addView(clock)
-            clockRow.addView(text(11.5f, white55, false).apply {
+            clockRow.addView(text(11f, white70, true).apply {
                 text = when (items.size) {
                     0 -> "Caught up"
                     1 -> "1 alert"
                     else -> "${items.size} alerts"
                 }
-                setPadding(dp(8), 0, 0, dp(4))
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+                background = HaloButtons.background(BtnStyle.CLEAR, dpf(10f))
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+                bottomMargin = dp(3)
             })
             leftCol.addView(clockRow)
 
             val controls = host.controlStates()
             if (controls.isNotEmpty()) {
+                fun compactTileLabel(def: Controls.Def): String = when (def.id) {
+                    "record" -> "Screen rec"
+                    "airplane" -> "Airplane"
+                    "dnd" -> "DND"
+                    "rotate" -> "Rotate"
+                    "wifi" -> "WiFi"
+                    "siphon" -> "Downloads"
+                    else -> def.label
+                }
                 val ctrlWrap = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(0, dp(4), 0, dp(4))
                 }
-                val perRow = if (controls.size <= 3) controls.size else 2
+                val perRow = 2
                 var i = 0
                 while (i < controls.size) {
                     val row = LinearLayout(context).apply {
@@ -5661,28 +5783,36 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         if (st != null) {
                             val on = st.on == true
                             val tile = LinearLayout(context).apply {
-                                orientation = LinearLayout.HORIZONTAL
-                                gravity = Gravity.CENTER_VERTICAL
-                                setPadding(dp(8), dp(7), dp(8), dp(7))
-                                background = HaloButtons.background(if (on) BtnStyle.MAIN else BtnStyle.CLEAR, dpf(14f))
+                                orientation = LinearLayout.VERTICAL
+                                gravity = Gravity.CENTER_HORIZONTAL
+                                setPadding(dp(8), dp(10), dp(8), dp(9))
+                                background = HaloButtons.background(if (on) BtnStyle.MAIN else BtnStyle.CLEAR, dpf(16f))
                             }
-                            tile.addView(icon(st.def.icon, if (on) Color.BLACK else Color.WHITE), LinearLayout.LayoutParams(dp(16), dp(16)))
-                            tile.addView(spaced(text(10.5f, if (on) Color.BLACK else Color.WHITE, true).apply {
-                                text = st.def.label
-                                maxLines = 1
-                                ellipsize = android.text.TextUtils.TruncateAt.END
-                            }, 5), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                            tile.addView(
+                                icon(st.def.icon, if (on) Color.BLACK else Color.WHITE),
+                                LinearLayout.LayoutParams(dp(19), dp(19)),
+                            )
+                            tile.addView(
+                                text(11f, if (on) Color.BLACK else Color.WHITE, true).apply {
+                                    text = compactTileLabel(st.def)
+                                    gravity = Gravity.CENTER
+                                    maxLines = 1
+                                    ellipsize = TextUtils.TruncateAt.END
+                                    setPadding(0, dp(6), 0, 0)
+                                },
+                                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+                            )
                             HaloButtons.react(tile, null, { hapticsEnabled }, depth = 0.92f)
                             tile.setOnClickListener {
                                 if (st.def.id == "screenshot" || st.def.id == "record" || st.def.tile.isNotEmpty()) closePanel()
                                 host.controlTap(st.def.id)
                             }
-                            row.addView(tile, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (j > 0) marginStart = dp(6) })
+                            row.addView(tile, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { if (j > 0) marginStart = dp(7) })
                         } else {
-                            row.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(6) })
+                            row.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(7) })
                         }
                     }
-                    ctrlWrap.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (i > 0) topMargin = dp(6) })
+                    ctrlWrap.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (i > 0) topMargin = dp(7) })
                     i += perRow
                 }
                 leftCol.addView(ctrlWrap)
@@ -5690,37 +5820,64 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
             val quick = host.quickStates()
             if (quick.isNotEmpty()) {
-                val chips = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(4), 0, 0)
+                leftCol.addView(text(10.5f, white55, true).apply {
+                    text = "ACTIVE"
+                    letterSpacing = 0.08f
+                    setPadding(dp(2), dp(12), 0, dp(6))
+                })
+                val quickCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
                 }
                 quick.forEachIndexed { idx, q ->
-                    chips.addView(chip(q.icon, q.label, active = true) {
+                    val pill = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(11), dp(8), dp(10), dp(8))
+                        background = HaloButtons.background(BtnStyle.MAIN, dpf(14f))
+                    }
+                    pill.addView(sized(icon(q.icon, Color.BLACK), dp(14)))
+                    pill.addView(
+                        text(11.5f, Color.BLACK, true).apply {
+                            text = q.label
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        },
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = dp(7)
+                            marginEnd = dp(6)
+                        },
+                    )
+                    pill.addView(sized(icon(R.drawable.ic_close, Color.argb(150, 0, 0, 0)), dp(12)))
+                    HaloButtons.react(pill, BtnStyle.MAIN, { hapticsEnabled }, depth = 0.94f)
+                    pill.setOnClickListener {
                         haptic()
                         host.quickAction(q.id)
-                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (idx > 0) marginStart = dp(6) })
+                    }
+                    quickCol.addView(pill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        if (idx > 0) topMargin = dp(6)
+                    })
                 }
-                leftCol.addView(android.widget.HorizontalScrollView(context).apply {
-                    isHorizontalScrollBarEnabled = false
-                    overScrollMode = View.OVER_SCROLL_NEVER
-                    addView(chips)
-                })
+                leftCol.addView(quickCol)
             }
 
             val leftScroll = ScrollView(context).apply {
                 isVerticalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
+                isVerticalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(26))
                 addView(leftCol, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             }
             split.addView(leftScroll, LinearLayout.LayoutParams(leftW, contentH))
 
-            // Subtle vertical divider between controls column and notifications column
+            // Soft faded vertical divider between controls column and notifications column.
             split.addView(View(context).apply {
-                setBackgroundColor(Color.argb(26, 255, 255, 255))
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(Color.TRANSPARENT, Color.argb(34, 255, 255, 255), Color.TRANSPARENT),
+                )
             }, LinearLayout.LayoutParams(dp(1), contentH).apply {
-                topMargin = dp(12)
-                bottomMargin = dp(8)
+                topMargin = dp(16)
+                bottomMargin = dp(12)
             })
 
             // Right column: Notifications header + full-height scrollable notification cards
@@ -5731,7 +5888,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val header = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(12), dp(14), dp(4))
+                setPadding(dp(12), dp(14), dp(18), dp(6))
             }
             header.addView(text(14f, Color.WHITE, true).apply { text = "Notifications" })
             if (items.isNotEmpty()) {
@@ -5799,7 +5956,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 overScrollMode = View.OVER_SCROLL_NEVER
                 isFillViewport = true
                 isVerticalFadingEdgeEnabled = true
-                setFadingEdgeLength(dp(22))
+                setFadingEdgeLength(dp(28))
                 addView(list)
             }
             panelScrollView = scroll
@@ -5904,7 +6061,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val chips = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(14), dp(10), dp(14), dp(2))
+                setPadding(dp(18), dp(10), dp(18), dp(2))
             }
             quick.forEachIndexed { i, q ->
                 chips.addView(chip(q.icon, q.label, active = true) {
@@ -5914,7 +6071,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             col.addView(android.widget.HorizontalScrollView(context).apply {
                 isHorizontalFadingEdgeEnabled = true
-                setFadingEdgeLength((24 * resources.displayMetrics.density).toInt())
+                setFadingEdgeLength(dp(28))
                 isHorizontalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
                 addView(chips)

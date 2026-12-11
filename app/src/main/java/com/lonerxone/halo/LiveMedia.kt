@@ -544,6 +544,10 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     private val cropMatrix = Matrix()
     private var currentPath: String? = null
     private var currentStamp: Long = -1L
+    private var viewportW = 0f
+    private var viewportH = 0f
+    private var viewportCx = -1f
+    private var viewportCy = -1f
 
     /** Subtle scale multiplier (e.g. 1.06 -> 1.0) during liquid open transitions. */
     var zoomScale: Float = 1f
@@ -585,6 +589,35 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     init {
         isOpaque = false
         surfaceTextureListener = this
+    }
+
+    fun setViewport(cx: Float, cy: Float, vw: Float, vh: Float) {
+        if (kotlin.math.abs(viewportCx - cx) < 0.25f &&
+            kotlin.math.abs(viewportCy - cy) < 0.25f &&
+            kotlin.math.abs(viewportW - vw) < 0.25f &&
+            kotlin.math.abs(viewportH - vh) < 0.25f
+        ) {
+            return
+        }
+        viewportCx = cx
+        viewportCy = cy
+        viewportW = vw
+        viewportH = vh
+        applyTransform()
+    }
+
+    fun clearViewport() {
+        if (viewportW == 0f && viewportH == 0f && viewportCx < 0f && viewportCy < 0f) return
+        viewportW = 0f
+        viewportH = 0f
+        viewportCx = -1f
+        viewportCy = -1f
+        applyTransform()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        applyTransform()
     }
 
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
@@ -685,16 +718,21 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     }
 
     fun applyTransform() {
-        val vw = width.toFloat()
-        val vh = height.toFloat()
-        if (vw <= 1f || vh <= 1f || videoW <= 0 || videoH <= 0) return
-        val sx = vw / videoW.toFloat()
-        val sy = vh / videoH.toFloat()
+        val tw = width.toFloat()
+        val th = height.toFloat()
+        if (tw <= 1f || th <= 1f || videoW <= 0 || videoH <= 0) return
+        val targetW = if (viewportW > 1f) viewportW else tw
+        val targetH = if (viewportH > 1f) viewportH else th
+        val cx = if (viewportCx >= 0f) viewportCx else tw / 2f
+        val cy = if (viewportCy >= 0f) viewportCy else th / 2f
+        val sx = targetW / videoW.toFloat()
+        val sy = targetH / videoH.toFloat()
         val fill = max(sx, sy) * zoomScale
-        val scaleX = (videoW * fill) / vw
-        val scaleY = (videoH * fill) / vh
+        val scaleX = (videoW * fill) / tw
+        val scaleY = (videoH * fill) / th
         cropMatrix.reset()
-        cropMatrix.setScale(scaleX, scaleY, vw / 2f, vh / 2f)
+        cropMatrix.setScale(scaleX, scaleY, tw / 2f, th / 2f)
+        cropMatrix.postTranslate(cx - tw / 2f, cy - th / 2f)
         setTransform(cropMatrix)
     }
 
