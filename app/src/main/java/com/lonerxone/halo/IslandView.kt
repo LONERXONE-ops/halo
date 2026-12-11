@@ -298,7 +298,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(v: View, outline: Outline) {
                     if (liveRect.isEmpty) {
-                        outline.setRoundRect(0, 0, v.width, v.height, liveR)
+                        outline.setRect(0, 0, 0, 0)
                         return
                     }
                     val ox = v.left + v.translationX
@@ -354,6 +354,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (active == null) {
             liveVideoView?.activePlayback = false
             liveVideoView?.clearViewport()
+            videoHost?.alpha = 0f
             videoHost?.visibility = View.GONE
             return
         }
@@ -1806,14 +1807,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     override fun dispatchDraw(canvas: Canvas) {
         val vh = videoHost
-        val hasLiveVideo = vh != null && vh.visibility == View.VISIBLE && vh.alpha > 0.01f
-        if (vh != null) {
+        val hasLiveVideo = vh != null &&
+            vh.visibility == View.VISIBLE &&
+            vh.alpha > 0.01f &&
+            !liveRect.isEmpty &&
+            v(3) > 0.01f
+        if (hasLiveVideo && vh != null) {
             drawChild(canvas, vh, drawingTime)
         }
         drawForegroundChrome(canvas, hasLiveVideo)
         for (i in 0 until childCount) {
             val child = getChildAt(i)
-            if (child !== vh) {
+            if (child !== vh && (child.visibility == View.VISIBLE || child.animation != null)) {
                 drawChild(canvas, child, drawingTime)
             }
         }
