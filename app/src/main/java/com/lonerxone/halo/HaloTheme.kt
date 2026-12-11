@@ -27,35 +27,35 @@ object HaloTheme {
     const val PAD = 18f
     const val GAP = 8f
 
-    // ----- Motion (silky, weighty liquid springs) -----
+    // ----- Motion (high-speed liquid springs, responsive and crisp) -----
     /** Stiffness for opening, closing and resizing. */
-    const val STIFF = 560f
-    /** Slightly brisker for quick system moments. */
-    const val STIFF_MOMENT = 680f
-    /** Damping while growing (gentle organic overshoot) and shrinking (smooth critically-damped tuck). */
-    const val DAMP_GROW = 0.72f
-    const val DAMP_SHRINK = 0.88f
+    const val STIFF = 1120f
+    /** A little stiffer for quick moments, so they flick out and tuck back in instantly. */
+    const val STIFF_MOMENT = 1320f
+    /** Damping while growing (lively, snappy overshoot) and shrinking (clean fast settle). */
+    const val DAMP_GROW = 0.48f
+    const val DAMP_SHRINK = 0.62f
 
     /** The user's Motion speed: Relaxed, Normal, Quick (stiffness multiplier). */
     fun speed(choice: Int) = when (choice) {
-        0 -> 0.72f
-        2 -> 1.42f
+        0 -> 0.68f
+        2 -> 1.48f
         else -> 1f
     }
 
     /** The user's Bounce: Subtle, Normal, Bouncy (added to the damping; lower = bouncier). */
     fun bounce(choice: Int) = when (choice) {
-        0 -> 0.14f
-        2 -> -0.14f
+        0 -> 0.16f
+        2 -> -0.12f
         else -> 0f
     }
 
     // ----- Content timing -----
-    /** Content appears once the shape is smoothly opening (0..1). */
-    const val REVEAL_AT = 0.24f
-    const val REVEAL_MS = 230L
+    /** Content appears once the shape is this far open (0..1), so taps feel instant. */
+    const val REVEAL_AT = 0.16f
+    const val REVEAL_MS = 245L
     /** Old content fades out smoothly while shrinking with the morphing shape. */
-    const val SWAP_OUT_MS = 140L
+    const val SWAP_OUT_MS = 95L
     /** Rows of an opened card rise in one after another, crisp and tight. */
     const val CASCADE_STEP_MS = 24L
 }
