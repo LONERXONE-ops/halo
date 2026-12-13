@@ -543,9 +543,37 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     // 11 = how much of the music cover shows (0 = your island picture, 1 = the cover).
     // 12 = how far the side bubble has split off the pill (0 inside it, 1 apart), for the droplet neck.
     private val springs = Array(13) { i -> Spring(0f, if (i in setOf(0, 1, 2, 6, 8, 10)) 0.4f else 0.002f) }
+    private val morphSpring = Spring(1f, 0.002f)
+    private var morphPeak = 1f
     private fun v(i: Int) = springs[i].value
     private fun t(i: Int) = springs[i].target
     private val startW = FloatArray(2)
+    private var shadowFrom = 0f
+    private var shadowTo = 0f
+    private var shadowCur = 0f
+    private var glassFrom = 0f
+    private var glassTo = 0f
+    private var glassCur = 0f
+    private var edgeFrom = 0f
+    private var edgeTo = 0f
+    private var edgeCur = 0f
+    private var morphFromIdle = false
+    private var morphHasOutgoing = false
+    private var contentMorphActive = false
+    private var outgoingStartAlpha = 1f
+    private val cascadeViews = ArrayList<View>(10)
+    // Close-first choreography driven directly inside onFrame(): outgoing content clears
+    // first, then the pill snaps back into the camera without decoupled timers or layout churn.
+    private var pendingClose = false
+    private var closeSnapFired = false
+    private var closeFast = false
+    private var closeExit = 0f
+    private var closeW = 0f
+    private var closeH = 0f
+    private var closeR = 0f
+    private var closeA = 0f
+    private var closeCy = 0f
+    private var closePrevMode = Mode.IDLE
     private var animating = false
     private var lastFrameNanos = 0L
     private val frameCallback = Choreographer.FrameCallback { onFrame(it) }
@@ -1658,22 +1686,62 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun bubbleOnly() {
         val show = bubble != null && mode == Mode.COMPACT
         val before = t(7)
-        springs[7].to(if (show) 1f else 0f, k * 0.9f, 0.7f)
-        springs[8].to(if (show) bubbleD() else bubbleD() * 0.4f, k * 0.9f, 0.36f)
-        springs[12].to(if (show) 1f else 0f, k * 0.45f, if (show) 0.4f else 0.6f)
+        val bZeta = ((if (show) HaloTheme.DAMP_GROW else HaloTheme.DAMP_SHRINK) + motionBounce).coerceIn(0.32f, 0.85f)
+        springs[7].to(if (show) 1f else 0f, k, 0.82f)
+        springs[8].to(if (show) bubbleD() else bubbleD() * 0.45f, k, bZeta)
+        springs[12].to(if (show) 1f else 0f, k, bZeta)
         if (before != t(7)) {
             updateTouchArea()
-        syncLiveMediaPlayback()
+            syncLiveMediaPlayback()
             startFrames()
         } else {
             invalidate()
         }
     }
 
+    /** Engages the shape, bubble, and chrome springs to snap back into the camera circle. */
+    private fun fireCloseSnap(useFling: Boolean) {
+        val scale = animScale()
+        startW[0] = v(0)
+        startW[1] = v(1)
+        shadowFrom = shadowCur
+        shadowTo = 0f
+        glassFrom = glassCur
+        glassTo = 0f
+        edgeFrom = edgeCur
+        edgeTo = 0f
+        morphSpring.snap(0f)
+        morphPeak = 0f
+        morphSpring.to(1f, k, zeta)
+        springs[0].to(closeW, k, max(zeta, 0.78f))
+        springs[1].to(closeH, k * 1.2f, max(zeta, 0.7f))
+        springs[2].to(closeR, k, zeta)
+        springs[3].to(closeA, k, 0.92f)
+        springs[6].to(closeCy, k, max(zeta, 0.7f))
+        springs[10].to(anchorXFor(mode), k, zeta)
+        springs[11].to(0f, k * 0.5f, 1f)
+        val bZeta = (HaloTheme.DAMP_SHRINK + motionBounce).coerceIn(0.36f, 0.88f)
+        springs[7].to(0f, k, 0.82f)
+        springs[8].to(bubbleD() * 0.45f, k, bZeta)
+        springs[12].to(0f, k, bZeta)
+        if (scale > 0f) {
+            if (useFling && flingVy != 0f) {
+                springs[6].kick(flingVy)
+                springs[1].kick(-v(1) * 1.6f)
+                flingVy = 0f
+            } else if (closePrevMode == Mode.COMPACT) {
+                // Leaving: a quick lively bulge, then it tucks cleanly back into the lens.
+                springs[0].kick(v(0) * 1.6f)
+            }
+        }
+        prevMode = mode
+        updateTouchArea()
+    }
+
     /**
-     * Opening: damping 0.8 (a small, lively overshoot). Closing: 0.92 (settles
-     * without bounce). Stiffness 460, scaled by the system animation speed.
-     * Width leads height a little for the organic stretch.
+     * Drives shape, video, content, shadow, glass, and bubble from the same spring system.
+     * Preserves Halo's bouncy high-energy springs while sequencing open (shape first, content
+     * right after) and close (content exits first, then pill snaps back into the camera).
      */
     private fun animateTo(w: Float, h: Float, r: Float, a: Float, glass: Float, shadow: Float, edge: Float, cy: Float, grow: Boolean) {
         val scale = animScale()
@@ -1683,7 +1751,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val base = (if (content is Content.Popup && mode == Mode.COMPACT) HaloTheme.STIFF_MOMENT else HaloTheme.STIFF) * motionSpeed
         k = if (scale <= 0f) base else base / (scale * scale)
         zeta = ((if (grow) HaloTheme.DAMP_GROW else HaloTheme.DAMP_SHRINK) + motionBounce).coerceIn(0.28f, 0.95f)
-        // First appearance grows out of the camera.
+        val willAnimate = scale > 0f && isAttachedToWindow
+        val d = idleD()
+        // First-ever appearance grows out of the exact camera circle (never 0x0).
+        // Mid-animation events NEVER snap: they continue from current position and velocity.
+        if (springs[0].value == 0f && springs[1].value == 0f && swapFrom == null) {
+            springs[0].snap(d)
+            springs[1].snap(d)
+            springs[2].snap(d / 2f)
+        }
         if (springs[6].value == 0f) springs[6].snap(anchorY())
         // Swapping with the bubble: the new pill (or card) starts as the bubble,
         // right where it was, and springs out; the new bubble pops up from small.
@@ -1697,8 +1773,54 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             springs[8].snap(sf[1] * 0.3f)
         }
         if (springs[10].value == 0f) springs[10].snap(notchCx())
+
+        // On close (active pill/card -> IDLE/HIDDEN): let outgoing content leave FIRST,
+        // then snap the pill back into the camera circle. If the user swiped up (flingVy),
+        // launch immediately while clearing content over the first couple of frames.
+        if (idleLike(mode) && willAnimate && outgoing != null && outgoing?.visibility == View.VISIBLE && outgoingStartAlpha > 0.01f && !idleLike(prevMode)) {
+            closeW = w
+            closeH = h
+            closeR = r
+            closeA = a
+            closeCy = cy
+            if (!pendingClose) {
+                closePrevMode = prevMode
+                closeExit = 0f
+                pendingClose = true
+                if (flingVy != 0f) {
+                    closeSnapFired = true
+                    closeFast = true
+                    fireCloseSnap(useFling = true)
+                } else {
+                    closeSnapFired = false
+                    closeFast = false
+                }
+            } else if (closeSnapFired) {
+                fireCloseSnap(useFling = false)
+            }
+            updateTouchArea()
+            updateClip()
+            syncLiveMediaPlayback(settled = false, animatingNow = true)
+            startFrames()
+            return
+        }
+
+        // Any active transition (or close without visible outgoing content) cancels close lead.
+        pendingClose = false
+        closeSnapFired = false
+        closeFast = false
+
         startW[0] = v(0)
         startW[1] = v(1)
+        shadowFrom = shadowCur
+        shadowTo = shadow
+        glassFrom = glassCur
+        glassTo = glass
+        edgeFrom = edgeCur
+        edgeTo = edge
+        val nearCamera = v(0) <= d + dpf(12f) && v(1) <= d + dpf(12f)
+        morphFromIdle = (idleLike(prevMode) || nearCamera) && !idleLike(mode) && !morphHasOutgoing
+
         // Same size, new content (a new song, the next notification): a little
         // jelly squish so the change is felt, then it settles back.
         val sameSize = abs(w - t(0)) < dpf(4f) && abs(h - t(1)) < dpf(4f) && w > dpf(60f)
@@ -1714,12 +1836,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         // sliver rising above the camera): they settle firmly; the liquid wobble stays.
         springs[1].to(h, if (grow) k else k * 1.2f, if (grow) zeta else max(zeta, 0.7f))
         springs[2].to(r, k, zeta)
-        // Brisk appear fade-in; smooth disappear fade-out synced with the pill tucking back in.
-        springs[3].to(a, if (a >= v(3)) k * 1.8f else k * 1.1f, 0.9f)
-        springs[4].to(glass, k, 1f)
-        springs[5].to(shadow, k * 0.8f, 1f)
+        // Overall alpha shares the exact same spring stiffness k as shape.
+        springs[3].to(a, k, 0.92f)
         springs[6].to(cy, k, if (grow) zeta else max(zeta, 0.7f))
         springs[10].to(anchorXFor(mode), k, zeta)
+        // Master progress spring stepped with the exact same stiffness k and bouncy damping zeta.
+        morphSpring.snap(0f)
+        morphPeak = 0f
+        morphSpring.to(1f, k, zeta)
         if (scale > 0f) {
             // Swiped away: it carries the flick up into the camera.
             if (flingVy != 0f) {
@@ -1739,16 +1863,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         // Smooth, responsive cover cross-fade (no bounce), blending cleanly over your wallpaper.
         springs[11].to(coverTarget(), k * 0.45f, 1f)
-        springs[9].to(edge, k, 1f)
         val show = bubble != null && mode == Mode.COMPACT
-        springs[7].to(if (show) 1f else 0f, k * 0.9f, 0.7f)
-        springs[8].to(if (show) bubbleD() else bubbleD() * 0.4f, k * 0.9f, 0.36f)
-        springs[12].to(if (show) 1f else 0f, k * 0.45f, if (show) 0.4f else 0.6f)
-        val willAnimate = scale > 0f && isAttachedToWindow
+        val bZeta = ((if (show) HaloTheme.DAMP_GROW else HaloTheme.DAMP_SHRINK) + motionBounce).coerceIn(0.32f, 0.85f)
+        springs[7].to(if (show) 1f else 0f, k, 0.82f)
+        springs[8].to(if (show) bubbleD() else bubbleD() * 0.45f, k, bZeta)
+        springs[12].to(if (show) 1f else 0f, k, bZeta)
         updateTouchArea()
 
         if (!willAnimate) {
             for (s in springs) s.snap(s.target)
+            morphSpring.snap(1f)
+            morphPeak = 1f
+            shadowCur = shadowTo
+            glassCur = glassTo
+            edgeCur = edgeTo
+            removeOutgoingNow()
             computeLiquid()
             liquidContent()
             Choreographer.getInstance().removeFrameCallback(frameCallback)
@@ -1757,6 +1886,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             invalidate()
             return
         }
+        if (contentMorphActive) applyMorphContent(0f, 0f)
         updateClip()
         syncLiveMediaPlayback(settled = false, animatingNow = true)
         startFrames()
@@ -1774,37 +1904,106 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val dt = if (lastFrameNanos == 0L) 1f / 60f else (nanos - lastFrameNanos) / 1e9f
         lastFrameNanos = nanos
         var moving = false
+
+        // Close-first choreography: clear outgoing content first, then fire the bouncy snap back.
+        if (pendingClose) {
+            val durBase = if (closeFast) 0.038f else 0.068f
+            val scale = animScale().coerceAtLeast(0.1f)
+            val exitDur = (durBase * scale / kotlin.math.sqrt(motionSpeed)).coerceIn(0.028f, 0.15f)
+            closeExit = (closeExit + dt / exitDur).coerceAtMost(1f)
+            outgoing?.let { o ->
+                val rem = (1f - closeExit).coerceIn(0f, 1f)
+                o.alpha = outgoingStartAlpha * rem * rem
+                val sc = 1f - 0.10f * closeExit
+                o.scaleX = sc
+                o.scaleY = sc
+                if (v(0) >= 1f && v(1) >= 1f) {
+                    val oCx = if (o.width > 1) o.left + o.width / 2f else (o.layoutParams as? LayoutParams)?.let { it.leftMargin + outW / 2f } ?: 0f
+                    val oCy = if (o.height > 1) o.top + o.height / 2f else (o.layoutParams as? LayoutParams)?.let { it.topMargin + outH / 2f } ?: 0f
+                    o.translationY = v(6) - oCy - dpf(5f) * closeExit
+                    o.translationX = clampCx(v(10), v(0)) - oCx
+                }
+            }
+            if (closeExit >= 0.72f && !closeSnapFired) {
+                closeSnapFired = true
+                fireCloseSnap(useFling = false)
+            }
+            if (closeExit >= 1f) {
+                outgoing?.let { o ->
+                    o.alpha = 0f
+                    o.visibility = View.INVISIBLE
+                }
+                pendingClose = false
+            } else {
+                moving = true
+            }
+        }
+
         for (s in springs) if (s.step(dt)) moving = true
-        // Content shows as soon as the shape is half open, so it feels instant.
-        if (!revealed && shapeProgress() >= HaloTheme.REVEAL_AT) reveal()
-        slot?.translationY = v(6) - t(6)
+        if (morphSpring.step(dt)) moving = true
+        val mp = morphSpring.value
+        if (mp > morphPeak) morphPeak = mp
+        val mpc = morphPeak.coerceIn(0f, 1f)
+        shadowCur = shadowFrom + (shadowTo - shadowFrom) * mpc
+        glassCur = glassFrom + (glassTo - glassFrom) * mpc
+        edgeCur = edgeFrom + (edgeTo - edgeFrom) * mpc
+
+        if (contentMorphActive) {
+            applyMorphContent(mp, mpc)
+        }
+        slot?.let { s ->
+            s.translationY = v(6) - t(6)
+            s.translationX = clampCx(v(10), v(0)) - clampCx(t(10), t(0))
+        }
         computeLiquid()
         liquidContent()
-        fitOutgoing()
+        if (!pendingClose && !(contentMorphActive && morphHasOutgoing)) fitOutgoing()
         updateClip()
         if (moving) {
             Choreographer.getInstance().postFrameCallback(frameCallback)
         } else {
             animating = false
             lastFrameNanos = 0L
-            slot?.translationY = 0f
             onSettled()
         }
         invalidate()
     }
 
-    private fun shapeProgress(): Float {
-        val dw = t(0) - startW[0]
-        val dh = t(1) - startW[1]
-        val pw = if (abs(dw) < 1f) 1f else (v(0) - startW[0]) / dw
-        val ph = if (abs(dh) < 1f) 1f else (v(1) - startW[1]) / dh
-        return min(pw, ph)
-    }
-
     private fun onSettled() {
+        pendingClose = false
+        closeSnapFired = false
+        closeFast = false
+        contentMorphActive = false
+        morphHasOutgoing = false
+        morphSpring.snap(1f)
+        morphPeak = 1f
+        shadowCur = shadowTo
+        glassCur = glassTo
+        edgeCur = edgeTo
+        removeOutgoingNow()
+        slot?.let { s ->
+            s.alpha = 1f
+            s.scaleX = 1f
+            s.scaleY = 1f
+            s.translationX = 0f
+            s.translationY = 0f
+            s.getChildAt(0)?.let { root ->
+                root.translationY = 0f
+                root.scaleX = 1f
+                root.scaleY = 1f
+            }
+        }
+        for (i in 0 until cascadeViews.size) {
+            val c = cascadeViews[i]
+            c.alpha = 1f
+            c.translationY = 0f
+            c.scaleX = 1f
+            c.scaleY = 1f
+        }
+        cascadeViews.clear()
+        revealed = true
         updateClip()
         syncLiveMediaPlayback(settled = true)
-        if (!revealed) reveal()
     }
 
     private val touchRect = RectF()
@@ -1856,9 +2055,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val h = v(1) * lqH
         pillRect(w, h, v(6), rect)
         val r = min(max(v(2), 0f), h / 2f)
-        val glass = v(4).coerceIn(0f, 1f)
+        val glass = glassCur.coerceIn(0f, 1f)
 
-        val shadow = v(5).coerceIn(0f, 1f)
+        val shadow = shadowCur.coerceIn(0f, 1f)
         // A real blurred shadow is costly to redraw every frame at a new size
         // (that's what made slower phones stutter as the island opened). While
         // the shape moves, a few soft layers stand in for it; the blur comes
@@ -2001,12 +2200,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             )
         }
         val r = min(max(v(2), 0f), rect.height() / 2f)
-        val edge = v(9).coerceIn(0f, 1f)
+        val edge = edgeCur.coerceIn(0f, 1f)
         val mediaActive = hasActiveMediaBackdrop(hasLiveVideo)
+        val grow = growth()
+        val glassAmt = glassCur.coerceIn(0f, 1f)
 
-        if (mode != Mode.IDLE && mode != Mode.HIDDEN) {
-            val grow = growth()
-            val glassAmt = v(4).coerceIn(0f, 1f)
+        if ((mode != Mode.IDLE && mode != Mode.HIDDEN) || (animating && glassAmt > 0.02f && grow > 0.02f)) {
             // On live wallpapers / rich backdrops, keep the glass rim whisper-soft so no stark
             // white wireframe line frames the video; dark islands keep their full Liquid Glass rim.
             val mediaAtten = if (hasLiveVideo) 0.22f else if (mediaActive) 0.45f else 1f
@@ -2086,8 +2285,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val d = idleD()
         val curW = if (v(0) >= 1f) v(0) * lqW else rect.width()
         val curH = if (v(1) >= 1f) v(1) * lqH else rect.height()
+        val refW = if (idleLike(mode)) startW[0] else t(0)
+        val spanW = min(dpf(68f), max(dpf(28f), refW - d))
         val byH = (curH - d) / max(dpf(6f), compactH() - d)
-        val byW = (curW - d) / dpf(36f)
+        val byW = (curW - d) / spanW
         return max(byH, byW).coerceIn(0f, 1f)
     }
 
@@ -2401,7 +2602,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun drawBubble(canvas: Canvas, pillW: Float, a: Float) {
         val b = bubble ?: return
-        val ba = (v(7) * a).coerceIn(0f, 1f)
+        val g = growth()
+        val ba = (v(7) * a * g).coerceIn(0f, 1f)
         if (ba <= 0.01f) return
         val d = v(8)
         val by = v(6)
@@ -2409,7 +2611,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         // joined by a neck that thins and snaps, and is drawn back in the same way.
         val ph = v(1) * lqH
         pillRect(pillW, ph, by, dropRect)
-        val sp = v(12).coerceIn(-0.25f, 1.35f)
+        val sp = (v(12) * g).coerceIn(-0.25f, 1.35f)
         val from = dropRect.right - d / 2f - dpf(1f)
         val bx = from + (bubbleCenterX(pillW, d) - from) * sp
         bubblePaint.alpha = (255 * ba).toInt()
@@ -2495,36 +2697,53 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     // Content swapping
     // =====================================================================
 
+    private fun removeOutgoingNow() {
+        outgoing?.let { o ->
+            o.animate().cancel()
+            removeView(o)
+        }
+        outgoing = null
+        outgoingStartAlpha = 0f
+    }
+
     private fun swapContent(view: View?, w: Int, h: Int, radius: Float, cy: Float) {
         val slide = pendingSlide
         pendingSlide = 0
+        cascadeViews.clear()
         slot?.let { old ->
             old.animate().cancel()
-            // Swiping between alerts: the old one has already slid away.
+            old.getChildAt(0)?.animate()?.cancel()
+            // Swiping between alerts or quiet panel updates: swap immediately without fade.
             if (slide != 0) {
                 removeView(old)
+                removeOutgoingNow()
             } else {
-                // What was showing shrinks with the island as it changes shape
-                // (never sliced off by its edge) while it fades out quickly.
-                outgoing?.let { o -> removeView(o) }
+                // Keep the outgoing view alive and driven by the SAME spring progress (no decoupled
+                // timer and no mid-animation removeView layout churn).
+                removeOutgoingNow()
                 outgoing = old
-                outW = old.width.coerceAtLeast(1)
-                outH = old.height.coerceAtLeast(1)
-                outCy = old.top + old.height / 2f + old.translationY
-                old.clipToOutline = false
-                old.getChildAt(0)?.animate()?.translationY(-dpf(6f))?.scaleX(0.96f)?.scaleY(0.96f)?.setDuration(HaloTheme.SWAP_OUT_MS)
-                    ?.setInterpolator(DecelerateInterpolator(1.7f))?.start()
-                old.animate().alpha(0f).setDuration(HaloTheme.SWAP_OUT_MS)
-                    .setInterpolator(DecelerateInterpolator(1.6f)).withLayer().withEndAction {
-                    removeView(old)
-                    if (outgoing === old) outgoing = null
-                }.start()
+                val oldLp = old.layoutParams as? LayoutParams
+                outW = (if (old.width > 1) old.width else oldLp?.width ?: 1).coerceAtLeast(1)
+                outH = (if (old.height > 1) old.height else oldLp?.height ?: 1).coerceAtLeast(1)
+                outgoingStartAlpha = old.alpha.coerceIn(0f, 1f)
+                old.clipToOutline = true
+                old.visibility = View.VISIBLE
             }
         }
         slot = null
         if (view == null) {
+            contentMorphActive = false
+            morphHasOutgoing = false
             revealed = true
             return
+        }
+        // If we are interrupting a close mid-way while outgoing is still fading, preserve its
+        // current alpha so cross-morphing to the new event never flashes or leaves a blank frame.
+        val keepExistingOutgoing = outgoing != null && outgoing?.visibility == View.VISIBLE && (outgoing?.alpha ?: 0f) > 0.01f
+        if (slide != 0 || !keepExistingOutgoing) {
+            removeOutgoingNow()
+        } else {
+            outgoingStartAlpha = (outgoing?.alpha ?: 0f).coerceIn(0f, 1f)
         }
         val s = FrameLayout(context).apply {
             alpha = 0f
@@ -2543,6 +2762,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     val t = (liveRect.top - oy).roundToInt().coerceIn(0, v.height)
                     val r = (liveRect.right - ox).roundToInt().coerceIn(l, v.width)
                     val b = (liveRect.bottom - oy).roundToInt().coerceIn(t, v.height)
+                    if (r - l <= 1 || b - t <= 1) {
+                        outline.setRoundRect(0, 0, 1, 1, 0.5f)
+                        return
+                    }
                     outline.setRoundRect(l, t, r, b, liveR.coerceAtMost(minOf(r - l, b - t) / 2f))
                 }
             }
@@ -2556,69 +2779,109 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         addView(s, lp)
         slot = s
         revealed = false
-        // Blooms in from smaller, so content grows with the shape instead of just appearing.
-        // Cards unfold from the top (out of the camera); pills from their centre.
         val card = mode == Mode.EXPANDED || mode == Mode.PANEL
         s.pivotX = w / 2f
         s.pivotY = if (card) 0f else h / 2f
-        // Liquid: it pours in squashed (wide and flat) while its inner content glides softly up into place.
-        s.scaleX = if (card) 0.93f else 0.86f
-        s.scaleY = if (card) 0.78f else 0.62f
-        view.translationY = if (card) dpf(10f) else dpf(4f)
-        updateClip()
+        morphHasOutgoing = slide == 0 && outgoing != null && outgoingStartAlpha > 0.01f
         if (slide != 0) {
-            // Swiped in: the new alert is already exactly where the swipe left it.
+            // Swiped in or panel updated in place: show immediately without re-cascading.
             s.alpha = 1f
             s.scaleX = 1f
             s.scaleY = 1f
             view.translationY = 0f
+            contentMorphActive = false
             revealed = true
+        } else {
+            s.scaleX = if (card) 0.94f else 0.88f
+            s.scaleY = if (card) 0.86f else 0.74f
+            view.translationY = if (card) dpf(10f) else dpf(5f)
+            if (card && !panelQuiet && animScale() > 0f) collectCascade(view)
+            contentMorphActive = true
         }
+        updateClip()
     }
 
     private var outgoing: View? = null
     private var outW = 1
     private var outH = 1
-    private var outCy = 0f
 
     /** Keeps the outgoing content inside the island's live shape: scaled down with it, centred on it. */
-    private fun fitOutgoing() {
+    private fun fitOutgoing(extraScale: Float = 1f, extraDy: Float = 0f) {
         val o = outgoing ?: return
-        if (v(0) < 1f || v(1) < 1f) return
-        val sc = min(1f, min(v(0) / outW, v(1) / outH)).coerceAtLeast(0.2f)
+        if (o.visibility != View.VISIBLE || v(0) < 1f || v(1) < 1f) return
+        val sc = (min(1f, min(v(0) / outW, v(1) / outH)) * extraScale).coerceAtLeast(0.2f)
         o.scaleX = sc
         o.scaleY = sc
-        o.translationY = v(6) - (o.top + o.height / 2f)
-        o.translationX = clampCx(v(10), v(0)) - (o.left + o.width / 2f)
+        val oCx = if (o.width > 1) o.left + o.width / 2f else (o.layoutParams as? LayoutParams)?.let { it.leftMargin + outW / 2f } ?: 0f
+        val oCy = if (o.height > 1) o.top + o.height / 2f else (o.layoutParams as? LayoutParams)?.let { it.topMargin + outH / 2f } ?: 0f
+        o.translationY = v(6) - oCy + extraDy
+        o.translationX = clampCx(v(10), v(0)) - oCx
     }
 
-    private fun reveal() {
-        revealed = true
+    /**
+     * Drives incoming content, card row cascade, and outgoing cross-morph from the exact
+     * same spring progress ([p] carries live bouncy overshoot for scale/slide; [pMonotonic]
+     * is its high-water mark so opacities never dip backwards on bounce undershoot).
+     */
+    private fun applyMorphContent(p: Float, pMonotonic: Float) {
+        if (morphHasOutgoing) {
+            outgoing?.let { o ->
+                if (o.visibility == View.VISIBLE) {
+                    val outT = (pMonotonic / 0.48f).coerceIn(0f, 1f)
+                    if (outT >= 1f) {
+                        o.alpha = 0f
+                        o.visibility = View.INVISIBLE
+                    } else {
+                        o.alpha = outgoingStartAlpha * (1f - outT)
+                        fitOutgoing(extraScale = 1f - 0.06f * outT, extraDy = -dpf(4f) * outT)
+                    }
+                }
+            }
+        }
+        val s = slot ?: return
         val card = mode == Mode.EXPANDED || mode == Mode.PANEL
-        val ease = if (card) android.view.animation.PathInterpolator(0.18f, 0.92f, 0.24f, 1.04f) else android.view.animation.OvershootInterpolator(1.38f)
-        slot?.animate()?.alpha(1f)?.scaleX(1f)?.scaleY(1f)
-            ?.setInterpolator(ease)
-            ?.setDuration(HaloTheme.REVEAL_MS)?.withLayer()?.start()
-        slot?.getChildAt(0)?.animate()?.translationY(0f)
-            ?.setInterpolator(DecelerateInterpolator(1.9f))
-            ?.setDuration(HaloTheme.REVEAL_MS)?.start()
-        // Opened cards: their parts rise in one after another instead of all at once.
-        if (card) cascade()
+        // From camera circle: wait until pill emerges first, then fade & slide content in.
+        // Switching content: overlap incoming early with outgoing so there is zero blank frame.
+        val enterStart = if (morphFromIdle) 0.24f else 0.08f
+        val enterEnd = if (morphFromIdle) 0.96f else 0.72f
+        val span = enterEnd - enterStart
+        val cAlpha = ((pMonotonic - enterStart) / span).coerceIn(0f, 1f)
+        val rawMotion = ((p - enterStart) / span).coerceIn(0f, 1.18f)
+        s.alpha = cAlpha
+        if (cAlpha > 0.01f) revealed = true
+        val scX = (if (card) 0.94f else 0.88f) + (if (card) 0.06f else 0.12f) * rawMotion.coerceAtMost(1.06f)
+        val scY = (if (card) 0.86f else 0.74f) + (if (card) 0.14f else 0.26f) * rawMotion.coerceAtMost(1.08f)
+        s.scaleX = scX
+        s.scaleY = scY
+        val slideMax = if (card) dpf(10f) else dpf(5f)
+        s.getChildAt(0)?.translationY = slideMax * (1f - rawMotion).coerceAtLeast(-0.12f)
+        val n = cascadeViews.size
+        if (n > 0) {
+            for (i in 0 until n) {
+                val c = cascadeViews[i]
+                val rowStart = (enterStart + i * 0.055f).coerceAtMost(0.68f)
+                val rowSpan = 1f - rowStart
+                c.alpha = ((pMonotonic - rowStart) / rowSpan).coerceIn(0f, 1f)
+                val rp = ((p - rowStart) / rowSpan).coerceIn(0f, 1.08f)
+                c.translationY = dpf(10f) * (1f - rp)
+                val rSc = rp.coerceAtMost(1.03f)
+                c.scaleX = 0.97f + 0.03f * rSc
+                c.scaleY = 1.02f - 0.02f * rSc
+            }
+        }
     }
 
-    /** The open card's rows (or parts) rise and fade in, crisp and springy. */
-    private fun cascade() {
-        if (animScale() <= 0f) return
-        val root = (slot?.getChildAt(0) as? ViewGroup) ?: return
-        // Standard cards have cameraRow + body(): cascade the camera strip softly, then each section inside body().
+    /** Collects open-card sections once at build time so [applyMorphContent] cascades them without allocations. */
+    private fun collectCascade(view: View) {
+        val root = (view as? ViewGroup) ?: return
         val hasCameraAndBody = root.childCount == 2 && root.getChildAt(1) is LinearLayout
         if (hasCameraAndBody) {
             val topBar = root.getChildAt(0)
             if (topBar.visibility == View.VISIBLE) {
                 topBar.alpha = 0f
                 topBar.translationY = dpf(7f)
-                topBar.animate().alpha(1f).translationY(0f).setStartDelay(6L).setDuration(210L)
-                    .setInterpolator(android.view.animation.PathInterpolator(0.2f, 0.92f, 0.25f, 1f)).start()
+                topBar.pivotY = 0f
+                cascadeViews.add(topBar)
             }
         }
         val parts = when {
@@ -2631,13 +2894,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val c = parts.getChildAt(i)
             if (c.visibility != View.VISIBLE) continue
             c.alpha = 0f
-            c.translationY = dpf(12f)
+            c.translationY = dpf(10f)
             c.pivotY = 0f
-            c.scaleX = 0.96f
-            c.scaleY = 1.03f
-            c.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                .setStartDelay(12L + i * HaloTheme.CASCADE_STEP_MS).setDuration(265L)
-                .setInterpolator(android.view.animation.PathInterpolator(0.18f, 0.92f, 0.24f, 1.04f)).start()
+            c.scaleX = 0.97f
+            c.scaleY = 1.02f
+            cascadeViews.add(c)
         }
     }
 

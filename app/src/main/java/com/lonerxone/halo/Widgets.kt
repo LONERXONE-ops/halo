@@ -281,7 +281,9 @@ class ProgressLine(context: Context) : View(context) {
     }
     private var shaderKey = 0
     private var frontShader: android.graphics.Shader? = null
-    private var lineShader: android.graphics.Shader? = null
+    private var lineShader: android.graphics.LinearGradient? = null
+    private var glowShader: android.graphics.RadialGradient? = null
+    private val shaderMatrix = android.graphics.Matrix()
 
     private fun mixWhite(c: Int, f: Float) = Color.rgb(
         (Color.red(c) + (255 - Color.red(c)) * f).toInt(),
@@ -315,12 +317,13 @@ class ProgressLine(context: Context) : View(context) {
         val pk = peaksFor(56)
         val c = bar.color
         val light = mixWhite(c, 0.45f)
-        // Gradients made once per colour and size, not every frame.
+        // Gradients made once per colour and size, transformed via matrix per frame (zero allocations).
         val key = c * 31 + width * 7 + height
         if (key != shaderKey) {
             shaderKey = key
             frontShader = android.graphics.LinearGradient(0f, cy - maxH, 0f, cy, Color.argb(215, Color.red(light), Color.green(light), Color.blue(light)), Color.argb(70, Color.red(c), Color.green(c), Color.blue(c)), android.graphics.Shader.TileMode.CLAMP)
-            lineShader = null
+            lineShader = android.graphics.LinearGradient(0f, 0f, 1f, 0f, c, light, android.graphics.Shader.TileMode.CLAMP)
+            glowShader = android.graphics.RadialGradient(0f, 0f, 1f, Color.rgb(Color.red(c), Color.green(c), Color.blue(c)), Color.TRANSPARENT, android.graphics.Shader.TileMode.CLAMP)
         }
         // The rest of the song: faint, low hills waiting ahead, tapering smoothly to 0 at both ends.
         if (right - x > 3f * density) {
@@ -354,8 +357,13 @@ class ProgressLine(context: Context) : View(context) {
             edgePaint.color = Color.argb(110, 255, 255, 255)
             canvas.drawPath(topPath, edgePaint)
             // The played line, brightening toward the thumb, inset cleanly with rounded caps.
-            lineShader = android.graphics.LinearGradient(left, 0f, x.coerceAtLeast(left + 1f), 0f, c, light, android.graphics.Shader.TileMode.CLAMP)
-            bar.shader = lineShader
+            lineShader?.let { ls ->
+                shaderMatrix.reset()
+                shaderMatrix.setScale((x - left).coerceAtLeast(1f), 1f)
+                shaderMatrix.postTranslate(left, 0f)
+                ls.setLocalMatrix(shaderMatrix)
+                bar.shader = ls
+            }
             canvas.drawRoundRect(left, cy - r, max(x, left + th).coerceAtMost(right), cy + r, r, r, bar)
             bar.shader = null
         }
@@ -363,8 +371,15 @@ class ProgressLine(context: Context) : View(context) {
         val tr = (if (dragging) 8.5f else 7f) * density
         val tx = x.coerceIn(tr, (width - tr).coerceAtLeast(tr))
         val g = tr * (2f + breathe * 0.7f)
-        glowPaint.shader = android.graphics.RadialGradient(tx, cy, g, Color.argb((80 + 90 * breathe).toInt().coerceAtMost(190), Color.red(c), Color.green(c), Color.blue(c)), Color.TRANSPARENT, android.graphics.Shader.TileMode.CLAMP)
-        canvas.drawCircle(tx, cy, g, glowPaint)
+        glowShader?.let { gs ->
+            shaderMatrix.reset()
+            shaderMatrix.setScale(g, g)
+            shaderMatrix.postTranslate(tx, cy)
+            gs.setLocalMatrix(shaderMatrix)
+            glowPaint.shader = gs
+            glowPaint.alpha = (80 + 90 * breathe).toInt().coerceIn(0, 190)
+            canvas.drawCircle(tx, cy, g, glowPaint)
+        }
         bar.color = light
         canvas.drawCircle(tx, cy, tr, bar)
         bar.color = c
@@ -940,6 +955,14 @@ class TransferBar(context: Context) : View(context) {
     private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(64, 255, 255, 255) }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shine = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shineShader = android.graphics.LinearGradient(
+        -1f, 0f, 1f, 0f,
+        intArrayOf(Color.TRANSPARENT, Color.WHITE, Color.TRANSPARENT),
+        null, android.graphics.Shader.TileMode.CLAMP,
+    )
+    private val shineMatrix = android.graphics.Matrix()
+    private val indetEase = android.view.animation.AccelerateDecelerateInterpolator()
+    private val doneEase = android.view.animation.DecelerateInterpolator(2f)
     private val r = RectF()
     private val clip = android.graphics.Path()
 
@@ -984,7 +1007,7 @@ class TransferBar(context: Context) : View(context) {
             interpolator = android.view.animation.LinearInterpolator()
             addUpdateListener {
                 doneT = max(0.0001f, it.animatedValue as Float)
-                shown = from + (1f - from) * android.view.animation.DecelerateInterpolator(2f).getInterpolation((doneT / 0.4f).coerceAtMost(1f))
+                shown = from + (1f - from) * doneEase.getInterpolation((doneT / 0.4f).coerceAtMost(1f))
                 invalidate()
             }
             start()
@@ -1019,7 +1042,7 @@ class TransferBar(context: Context) : View(context) {
             val p = (now % 1600L) / 1600f
             val tri = if (p < 0.5f) p * 2f else 2f - p * 2f
             val seg = w * 0.32f
-            val x = (w - seg) * android.view.animation.AccelerateDecelerateInterpolator().getInterpolation(tri)
+            val x = (w - seg) * indetEase.getInterpolation(tri)
             r.set(x, 0f, x + seg, h)
             c.drawRoundRect(r, rad, rad, fill)
             if (isShown) postInvalidateOnAnimation()
@@ -1039,11 +1062,12 @@ class TransferBar(context: Context) : View(context) {
             val band = max(w * 0.22f, 40f * d)
             val cx = -band + (fw + band * 2f) * sweep
             val a = if (doneT > 0f) 200 else 90
-            shine.shader = android.graphics.LinearGradient(
-                cx - band, 0f, cx + band, 0f,
-                intArrayOf(Color.TRANSPARENT, Color.argb(a, 255, 255, 255), Color.TRANSPARENT),
-                null, android.graphics.Shader.TileMode.CLAMP,
-            )
+            shineMatrix.reset()
+            shineMatrix.setScale(band, 1f)
+            shineMatrix.postTranslate(cx, 0f)
+            shineShader.setLocalMatrix(shineMatrix)
+            shine.shader = shineShader
+            shine.alpha = a
             clip.reset()
             clip.addRoundRect(r, rad, rad, android.graphics.Path.Direction.CW)
             c.save()
