@@ -609,83 +609,93 @@ class HaloNotificationListener : NotificationListenerService() {
             return true
         }
 
-        // Rides and deliveries (Bolt, Uber, Chowdeck, Glovo…): live progress on the island.
-        if (pkg != packageName && pkg !in Prefs.blocked(this) && prefs.getBoolean(Prefs.LIVE, true)) {
+        // Check progress bar attributes first so unknown apps with a progress bar (Gallery delete,
+        // My Files move/copy, APK installs, downloads) always route to the transfer path, never delivery.
+        val isGroupSummary = (n.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+        val max = ex.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+        val prog = ex.getInt(Notification.EXTRA_PROGRESS, 0)
+        val indeterminate = ex.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        val hasBar = !isGroupSummary && (max > 0 || indeterminate)
+        val knownLiveApp = pkg in LiveStatus.KNOWN
+
+        // Known ride/delivery apps (Bolt, Uber, Chowdeck, Glovo…) take priority for live order tracking.
+        fun tryLiveStatus(): Boolean {
+            if (pkg == packageName || pkg in Prefs.blocked(this) || !prefs.getBoolean(Prefs.LIVE, true)) return false
             val sub = ex.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
             val big = ex.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
             val body = listOf(text, big, sub).filter { it.isNotEmpty() }.distinct().joinToString(" · ")
-            val r = LiveStatus.read(pkg, title, body, sbn.isOngoing)
-            if (r != null) {
-                val prev = IslandStore.live?.takeIf { it.packageName == pkg }
-                IslandStore.setLive(
-                    LiveInfo(
-                        key = sbn.key,
-                        packageName = pkg,
+            val r = LiveStatus.read(pkg, title, body, sbn.isOngoing, hasProgress = hasBar) ?: return false
+            val prev = IslandStore.live?.takeIf { it.packageName == pkg }
+            IslandStore.setLive(
+                LiveInfo(
+                    key = sbn.key,
+                    packageName = pkg,
+                    appName = appName(pkg),
+                    icon = appIcon(pkg),
+                    title = title.ifEmpty { appName(pkg) },
+                    status = text.ifEmpty { big.ifEmpty { sub } },
+                    // Keep the last time the app gave, until it gives a new one.
+                    etaMin = if (r.etaMin >= 0) r.etaMin else if (r.stage >= 3) -1 else prev?.etaMin ?: -1,
+                    stage = r.stage,
+                    ride = r.ride,
+                    contentIntent = n.contentIntent,
+                    actions = n.actions?.filter { it.actionIntent != null && !it.title.isNullOrBlank() }?.take(3)?.map { it.title.toString() to it.actionIntent }.orEmpty(),
+                ),
+            )
+            Debug.lastNotification = "${appName(pkg)}: live (${LiveStatus.stageNames(r.ride)[r.stage]})"
+            return true
+        }
+
+        if (knownLiveApp && tryLiveStatus()) return true
+
+        // Downloads, uploads, installs, file moves and deletes (supports multiple concurrent jobs).
+        if (!isGroupSummary) {
+            val actionTitles = n.actions?.map { it.title?.toString()?.lowercase().orEmpty() }.orEmpty()
+            val sayPaused = Regex("\\b(paused|waiting for (network|wi-?fi)|queued)\\b", RegexOption.IGNORE_CASE).containsMatchIn("$title $text") ||
+                (actionTitles.any { it.contains("resume") } && actionTitles.none { it.contains("pause") })
+            val siphonId = if (pkg == SiphonLink.PACKAGE) ex.getString("siphon_download_id").orEmpty() else ""
+            val transferKey = if (siphonId.isNotEmpty()) "siphon:$siphonId" else sbn.key
+            // A paused download often stops being "ongoing"; it's still the same transfer.
+            if (hasBar && (sbn.isOngoing || (sayPaused && IslandStore.hasTransfer(transferKey)))) {
+                if (!prefs.getBoolean(Prefs.TRANSFERS, true)) return true
+                val sub = ex.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+                val parsedPct = when {
+                    indeterminate && prog <= 0 -> -1f
+                    max > 0 -> (prog.toFloat() / max).coerceIn(0f, 1f)
+                    else -> -1f
+                }
+                val textPct = if (parsedPct <= 0f) {
+                    Regex("(\\d{1,3})\\s*%").find("$text $sub")?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        ?.takeIf { it in 1..100 }?.div(100f)
+                } else null
+                IslandStore.upsertTransfer(
+                    TransferInfo(
+                        key = transferKey,
+                        title = title.ifEmpty { text.ifEmpty { "Working" } },
                         appName = appName(pkg),
                         icon = appIcon(pkg),
-                        title = title.ifEmpty { appName(pkg) },
-                        status = text.ifEmpty { big.ifEmpty { sub } },
-                        // Keep the last time the app gave, until it gives a new one.
-                        etaMin = if (r.etaMin >= 0) r.etaMin else if (r.stage >= 3) -1 else prev?.etaMin ?: -1,
-                        stage = r.stage,
-                        ride = r.ride,
+                        progress = textPct ?: parsedPct,
                         contentIntent = n.contentIntent,
+                        detail = listOf(if (title.isNotEmpty()) text else "", sub).filter { it.isNotEmpty() }.distinct().joinToString(" · "),
+                        paused = sayPaused,
                         actions = n.actions?.filter { it.actionIntent != null && !it.title.isNullOrBlank() }?.take(3)?.map { it.title.toString() to it.actionIntent }.orEmpty(),
+                        packageName = pkg,
+                        siphonId = siphonId,
                     ),
                 )
-                Debug.lastNotification = "${appName(pkg)}: live (${LiveStatus.stageNames(r.ride)[r.stage]})"
+                if (pkg == SiphonLink.PACKAGE) HaloService.instance?.nudgeSiphonSync()
+                return true
+            }
+            // A transfer that just finished turns into a normal notification.
+            if (IslandStore.hasTransfer(transferKey)) {
+                // The ring turns into a tick on the island (no separate "Done" pop).
+                IslandStore.finishTransfer(transferKey, sbn.notification.contentIntent)
                 return true
             }
         }
 
-        // Downloads, uploads and installs (supports multiple concurrent files)
-        if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return false
-        val max = ex.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
-        val prog = ex.getInt(Notification.EXTRA_PROGRESS, 0)
-        val indeterminate = ex.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
-        val hasBar = max > 0 || (indeterminate && n.category == Notification.CATEGORY_PROGRESS)
-        val actionTitles = n.actions?.map { it.title?.toString()?.lowercase().orEmpty() }.orEmpty()
-        val sayPaused = Regex("\\b(paused|waiting for (network|wi-?fi)|queued)\\b", RegexOption.IGNORE_CASE).containsMatchIn("$title $text") ||
-            (actionTitles.any { it.contains("resume") } && actionTitles.none { it.contains("pause") })
-        val siphonId = if (pkg == SiphonLink.PACKAGE) ex.getString("siphon_download_id").orEmpty() else ""
-        val transferKey = if (siphonId.isNotEmpty()) "siphon:$siphonId" else sbn.key
-        // A paused download often stops being "ongoing"; it's still the same download.
-        if (hasBar && (sbn.isOngoing || (sayPaused && IslandStore.hasTransfer(transferKey)))) {
-            if (!prefs.getBoolean(Prefs.TRANSFERS, true)) return true
-            val sub = ex.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
-            val parsedPct = when {
-                indeterminate && prog <= 0 -> -1f
-                max > 0 -> (prog.toFloat() / max).coerceIn(0f, 1f)
-                else -> -1f
-            }
-            val textPct = if (parsedPct <= 0f) {
-                Regex("(\\d{1,3})\\s*%").find("$text $sub")?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    ?.takeIf { it in 1..100 }?.div(100f)
-            } else null
-            IslandStore.upsertTransfer(
-                TransferInfo(
-                    key = transferKey,
-                    title = title.ifEmpty { text.ifEmpty { "Downloading" } },
-                    appName = appName(pkg),
-                    icon = appIcon(pkg),
-                    progress = textPct ?: parsedPct,
-                    contentIntent = n.contentIntent,
-                    detail = listOf(if (title.isNotEmpty()) text else "", sub).filter { it.isNotEmpty() }.distinct().joinToString(" · "),
-                    paused = sayPaused,
-                    actions = n.actions?.filter { it.actionIntent != null && !it.title.isNullOrBlank() }?.take(3)?.map { it.title.toString() to it.actionIntent }.orEmpty(),
-                    packageName = pkg,
-                    siphonId = siphonId,
-                ),
-            )
-            if (pkg == SiphonLink.PACKAGE) HaloService.instance?.nudgeSiphonSync()
-            return true
-        }
-        // A transfer that just finished turns into a normal notification.
-        if (IslandStore.hasTransfer(transferKey)) {
-            // The ring turns into a tick on the island (no separate "Done" pop).
-            IslandStore.finishTransfer(transferKey, sbn.notification.contentIntent)
-            return true
-        }
+        // Unknown apps without a progress bar: only match live delivery/ride if explicitly stating order/driver/rider/courier.
+        if (!knownLiveApp && tryLiveStatus()) return true
         return false
     }
 

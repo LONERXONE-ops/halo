@@ -118,6 +118,7 @@ object LiveStatus {
     private val PREPARING = Regex("\\b(preparing|being prepared|cooking|packing|being packed|getting (it|your order) ready|driver (assigned|found|accepted)|rider (assigned|found|accepted)|accepted your (order|request)|confirmed by)\\b", RegexOption.IGNORE_CASE)
     private val PLACED = Regex("\\b(order (placed|received|confirmed)|we.ve received your order|looking for (a )?(driver|rider)|finding (a )?(driver|rider|courier)|booking confirmed|request(ed)? (a )?ride)\\b", RegexOption.IGNORE_CASE)
     private val RIDE = Regex("\\b(driver|ride|trip|car|pickup|pick-up|cab|taxi|plate)\\b", RegexOption.IGNORE_CASE)
+    private val DELIVERY_SUBJECT = Regex("\\b(order|driver|rider|courier)\\b", RegexOption.IGNORE_CASE)
     private val PROMO = Regex("(\\d+ ?%|\\boff\\b|discount|promo|voucher|coupon|deal|offer|free delivery|save |order now|try |new on |sale\\b)", RegexOption.IGNORE_CASE)
     private val ETA = Regex("\\b(\\d{1,3})\\s*(?:min|mins|minutes)\\b", RegexOption.IGNORE_CASE)
 
@@ -125,13 +126,15 @@ object LiveStatus {
 
     /**
      * What this notification says about a ride or delivery, or null when it
-     * isn't one. Apps not in [KNOWN] count only for ongoing notifications
-     * that clearly say a stage, so ordinary messages never trip it.
+     * isn't one. Apps in [KNOWN] always match delivery/ride stages. Unknown
+     * apps only match if they are ongoing, NOT a progress-bar notification,
+     * and explicitly mention an order, driver, rider or courier.
      */
-    fun read(pkg: String, title: String, text: String, ongoing: Boolean): Read? {
+    fun read(pkg: String, title: String, text: String, ongoing: Boolean, hasProgress: Boolean = false): Read? {
         val known = pkg in KNOWN
-        if (!known && !ongoing) return null
+        if (!known && (!ongoing || hasProgress)) return null
         val all = "$title $text"
+        if (!known && !DELIVERY_SUBJECT.containsMatchIn(all)) return null
         // Offers and adverts ("20% off, delivered in 30 mins!") aren't an order.
         if (!ongoing && PROMO.containsMatchIn(all)) return null
         val stage = when {

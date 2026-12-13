@@ -840,7 +840,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             // Single vs multi download layout keys: progress and per-file completions animate in place.
             is Content.Transfer -> if (c.transfers.size <= 1) {
                 val t = c.transfer
-                "d:1:" + t.key + ":" + (t.paused && !t.done) + ":" + t.actions.joinToString { it.first }
+                "d:1:" + t.key + ":" + (t.paused && !t.done) + ":" + kindIcon(t) + ":" + t.actions.joinToString { it.first }
             } else {
                 "d:m:" + c.transfers.joinToString(",") { it.key + ":" + (it.paused && !it.done) }
             }
@@ -3475,21 +3475,32 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val list = transfers.ifEmpty { return Sides(null, null) }
         if (list.size == 1) {
             val t = list[0]
-            val glyph = MultiTransferGlyph(context).apply {
-                activeCount = 1
-                paused = t.paused && !t.done
-                done = t.done
-                color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
-                doneColor = Colors.GREEN
-                still = lowPower || animScale() <= 0f
+            val deleting = isDeleteTransfer(t)
+            val left = if (deleting) {
+                multiGlyph = null
+                hRow(
+                    sized(roundImage(t.icon, dpf(9f), Colors.GRAPHITE, R.drawable.ic_delete), dp(19)),
+                    sized(icon(R.drawable.ic_delete, if (t.done) Colors.GREEN else Colors.RED), dp(14)).apply {
+                        (layoutParams as LinearLayout.LayoutParams).marginStart = dp(5)
+                    },
+                )
+            } else {
+                val glyph = MultiTransferGlyph(context).apply {
+                    activeCount = 1
+                    paused = t.paused && !t.done
+                    done = t.done
+                    color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+                    doneColor = Colors.GREEN
+                    still = lowPower || animScale() <= 0f
+                }
+                multiGlyph = glyph
+                hRow(
+                    sized(roundImage(t.icon, dpf(9f), Colors.GRAPHITE, R.drawable.ic_download), dp(19)),
+                    sized(glyph, dp(14)).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(5) },
+                )
             }
-            multiGlyph = glyph
-            val left = hRow(
-                sized(roundImage(t.icon, dpf(9f), Colors.GRAPHITE, R.drawable.ic_download), dp(19)),
-                sized(glyph, dp(14)).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(5) },
-            )
             val r = DoneRing(context).apply {
-                color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+                color = if (t.paused && !t.done) Colors.SILVER else if (deleting) Colors.RED else Colors.INK
                 doneColor = Colors.GREEN
                 progress = t.progress
             }
@@ -4550,9 +4561,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         else -> "Download over WiFi"
     }
 
-    /** What kind of file it is, from its name: a little picture for the middle of the ring. */
+    private fun isDeleteTransfer(t: TransferInfo): Boolean {
+        val txt = "${t.title} ${t.detail}".lowercase()
+        if (Regex("\\b(delet(e|ing|ed)|remov(e|ing|ed)|trash(ing)?|emptying trash|moving to (the )?(trash|recycle bin|bin)|recycle bin)\\b").containsMatchIn(txt)) {
+            return true
+        }
+        val pkg = t.packageName.lowercase()
+        val isMediaOrFileApp = pkg.contains("gallery") || pkg.contains("myfiles") || pkg.contains("photos") || pkg.contains("documentsui")
+        return isMediaOrFileApp && Regex("\\b(trash|bin|delete|deleting)\\b").containsMatchIn(txt)
+    }
+
+    private fun isMoveOrCopyTransfer(t: TransferInfo): Boolean {
+        val txt = "${t.title} ${t.detail}".lowercase()
+        return Regex("\\b(mov(e|ing)|copy(ing)?|transferring|extract(ing)?|compress(ing)?|zipping)\\b").containsMatchIn(txt)
+    }
+
+    /** What kind of file or action it is, from its text: a little picture for the middle of the ring. */
     private fun kindIcon(t: TransferInfo): Int {
-        val n = t.title.lowercase()
+        if (isDeleteTransfer(t)) return R.drawable.ic_delete
+        val n = "${t.title} ${t.detail}".lowercase()
         return when {
             Regex("\\.(mp4|mkv|mov|avi|webm|3gp)\\b").containsMatchIn(n) -> R.drawable.ic_play
             Regex("\\.(jpe?g|png|gif|webp|heic)\\b").containsMatchIn(n) -> R.drawable.ic_image
@@ -4658,9 +4685,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         val cur = IslandStore.transfer
         val doneWord = if (isMulti) "All files saved" else when (cur?.let { kindIcon(it) }) {
+            R.drawable.ic_delete -> "Deleted"
             R.drawable.ic_update -> "Uploaded"
             R.drawable.ic_apps -> "Installed"
-            else -> "Saved"
+            else -> if (cur != null && isMoveOrCopyTransfer(cur)) "Done" else "Saved"
         }
         transferDetail?.let { if (it.text != doneWord) it.text = doneWord }
         // The app's buttons give way to one Open button, in the same place (no gap left behind).
@@ -4726,16 +4754,22 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (list.size == 1) {
             val t = list[0]
             val col = card()
+            val deleting = isDeleteTransfer(t)
+            val moving = !deleting && isMoveOrCopyTransfer(t)
             val status = text(12f, when {
                 t.done -> Colors.GREEN
                 t.paused -> Colors.ORANGE
+                deleting -> Colors.RED
                 else -> white70
             }, true).apply {
                 text = when {
                     t.done -> "Done"
                     t.paused -> "Paused"
+                    deleting -> "Deleting"
+                    moving -> "Moving"
                     kindIcon(t) == R.drawable.ic_apps -> "Installing"
                     kindIcon(t) == R.drawable.ic_update -> "Uploading"
+                    t.title.contains("preparing", true) -> "Preparing"
                     else -> "Downloading"
                 }
             }
@@ -4743,17 +4777,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             col.addView(cameraRow(appTag(t.icon, t.appName, Colors.GRAPHITE), status, w, top))
             val b = body()
 
-            // The ring, with an animated download arrow inside while downloading.
+            // The ring, with an animated download arrow inside while downloading (or trash icon when deleting).
             val ringBox = FrameLayout(context)
             val ring = DoneRing(context).apply {
-                color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+                color = if (t.paused && !t.done) Colors.SILVER else if (deleting) Colors.RED else Colors.INK
                 doneColor = Colors.GREEN
                 thickness = 0.085f
                 progress = t.progress
             }
             transferCardRing = ring
             ringBox.addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-            val isDownloadKind = kindIcon(t) == R.drawable.ic_download
+            val isDownloadKind = !deleting && !moving && kindIcon(t) == R.drawable.ic_download && !t.title.contains("preparing", true)
             if (isDownloadKind) {
                 val animGlyph = MultiTransferGlyph(context).apply {
                     activeCount = 1
@@ -4771,7 +4805,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     animGlyph.alpha = 0f
                 }
             } else {
-                val glyph = icon(if (t.paused && !t.done) R.drawable.ic_pause else kindIcon(t), if (t.paused) Colors.SILVER else Color.WHITE)
+                val glyphRes = when {
+                    t.paused && !t.done -> R.drawable.ic_pause
+                    deleting -> R.drawable.ic_delete
+                    else -> kindIcon(t)
+                }
+                val glyphTint = when {
+                    t.paused -> Colors.SILVER
+                    deleting -> Colors.RED
+                    else -> Color.WHITE
+                }
+                val glyph = icon(glyphRes, glyphTint)
                 transferGlyph = glyph
                 ringBox.addView(glyph, LayoutParams(dp(20), dp(20), Gravity.CENTER))
                 if (t.done) {
@@ -4823,7 +4867,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             b.addView(row)
 
             val bar = TransferBar(context).apply {
-                color = if (t.paused && !t.done) Colors.SILVER else Colors.INK
+                color = if (t.paused && !t.done) Colors.SILVER else if (deleting) Colors.RED else Colors.INK
                 doneColor = Colors.GREEN
                 active = !t.paused && !t.done
                 fraction = if (t.done) 1f else t.progress
