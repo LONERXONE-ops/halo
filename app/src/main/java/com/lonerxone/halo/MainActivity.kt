@@ -482,7 +482,7 @@ class MainActivity : Activity() {
             if (svc == null) {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             } else {
-                IslandStore.showPop("Halo", "Ready", Colors.INK, R.drawable.ic_check, 2_500L)
+                IslandStore.showPop("Ready", "", Colors.INK, R.drawable.ic_check, 2_500L)
             }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
         return c

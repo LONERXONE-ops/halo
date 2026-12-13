@@ -985,7 +985,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }
                 val w = compactWidthFor(sides)
                 val cy = cyFor(m, h)
-                swapContent(sides.build(), w.toInt(), h.toInt(), h / 2f, cy)
+                swapContent(sides.build(w), w.toInt(), h.toInt(), h / 2f, cy)
                 animateTo(w, h, h / 2f, 1f, glassStrength, 0f, 0f, cy, grow = previous.ordinal < Mode.COMPACT.ordinal || content is Content.Popup)
                 if (previous == Mode.EXPANDED || previous == Mode.PANEL || content is Content.Popup) haptic()
                 if (content is Content.Note && (content as Content.Note).note.silent.not() && previous != Mode.EXPANDED) haptic()
@@ -2608,25 +2608,94 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     /** Content for a compact pill: one group left of the camera, one right, adapting smoothly to user pill sizing. */
     private inner class Sides(val left: View?, val right: View?, val leftSize: Int = -1, val rightW: Int = -1, val rightH: Int = -1) {
-        fun build(): View {
+        fun build(pillW: Float = 0f): View {
             // Not clipped here (the island's own shape clips), so pops and pings can spill a touch.
             val root = FrameLayout(context).apply { clipChildren = false }
             val padScale = capW.coerceIn(0.55f, 1.15f)
             val maxInnerH = (compactH() - dpf(6f)).toInt().coerceAtLeast(dp(14))
+            val marginL = (dp(8) * padScale).toInt().coerceAtLeast(dp(5))
+            val marginR = (dp(10) * padScale).toInt().coerceAtLeast(dp(6))
+            val camGap = (dp(6) * padScale).toInt().coerceAtLeast(dp(3))
+            val targetW = if (pillW > 0f) pillW else compactWidthFor(this)
+            val maxLeftW: Int
+            val maxRightW: Int
+            if (wraps()) {
+                val half = ((targetW - wrapW()) / 2f).toInt()
+                maxLeftW = (half - marginL - camGap).coerceAtLeast(dp(18))
+                maxRightW = (half - marginR - camGap).coerceAtLeast(dp(18))
+            } else {
+                val avail = (targetW - marginL - marginR - dp(8)).toInt().coerceAtLeast(dp(36))
+                val lw = widthOf(left, leftSize)
+                val rw = widthOf(right, rightW)
+                when {
+                    lw == 0 -> {
+                        maxLeftW = 0
+                        maxRightW = avail
+                    }
+                    rw == 0 -> {
+                        maxLeftW = avail
+                        maxRightW = 0
+                    }
+                    else -> {
+                        maxLeftW = (avail * lw / (lw + rw).coerceAtLeast(1)).coerceAtLeast(dp(20))
+                        maxRightW = (avail - maxLeftW).coerceAtLeast(dp(20))
+                    }
+                }
+            }
             if (left != null) {
+                if (leftSize <= 0) constrainSideWidth(left, maxLeftW)
                 val s = if (leftSize > 0) min(leftSize, maxInnerH) else ViewGroup.LayoutParams.WRAP_CONTENT
                 root.addView(left, LayoutParams(s, s, Gravity.START or Gravity.CENTER_VERTICAL).apply {
-                    marginStart = (dp(8) * padScale).toInt().coerceAtLeast(dp(4))
+                    marginStart = marginL
                 })
             }
             if (right != null) {
-                val w = if (rightW > 0) rightW else ViewGroup.LayoutParams.WRAP_CONTENT
+                if (rightW <= 0) constrainSideWidth(right, maxRightW)
+                val w = if (rightW > 0) min(rightW, maxRightW) else ViewGroup.LayoutParams.WRAP_CONTENT
                 val h = if (rightH > 0) min(rightH, maxInnerH) else ViewGroup.LayoutParams.WRAP_CONTENT
                 root.addView(right, LayoutParams(w, h, Gravity.END or Gravity.CENTER_VERTICAL).apply {
-                    marginEnd = (dp(12) * padScale).toInt().coerceAtLeast(dp(6))
+                    marginEnd = marginR
                 })
             }
             return root
+        }
+    }
+
+    /** Caps text widths inside one side of a compact pill so labels ellipsize instead of running under the camera. */
+    private fun constrainSideWidth(v: View, maxW: Int) {
+        if (maxW <= 0) return
+        when (v) {
+            is TextView -> {
+                v.maxWidth = min(v.maxWidth.takeIf { it in 1 until Int.MAX_VALUE } ?: maxW, maxW)
+                v.maxLines = 1
+                v.ellipsize = TextUtils.TruncateAt.END
+            }
+            is LinearLayout -> if (v.orientation == LinearLayout.HORIZONTAL) {
+                var fixedUsed = v.paddingLeft + v.paddingRight
+                val texts = ArrayList<TextView>(2)
+                for (i in 0 until v.childCount) {
+                    val child = v.getChildAt(i)
+                    val lp = child.layoutParams as? ViewGroup.MarginLayoutParams
+                    val margins = (lp?.marginStart ?: 0) + (lp?.marginEnd ?: 0)
+                    if (child is TextView) {
+                        fixedUsed += margins + child.paddingLeft + child.paddingRight
+                        texts += child
+                    } else {
+                        val cw = lp?.width?.takeIf { it > 0 } ?: widthOf(child, -1)
+                        fixedUsed += cw + margins
+                    }
+                }
+                if (texts.isNotEmpty()) {
+                    val rem = (maxW - fixedUsed).coerceAtLeast(dp(12))
+                    val each = (rem / texts.size).coerceAtLeast(dp(12))
+                    for (tv in texts) {
+                        val budget = each + tv.paddingLeft + tv.paddingRight
+                        tv.maxWidth = min(tv.maxWidth.takeIf { it in 1 until Int.MAX_VALUE } ?: budget, budget)
+                        tv.maxLines = 1
+                        tv.ellipsize = TextUtils.TruncateAt.END
+                    }
+                }
+            }
         }
     }
 
@@ -2637,14 +2706,31 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return v.measuredWidth
     }
 
-    /** Wide enough that each side clears the camera by 10dp, never narrower than the base pill, and capped compact. */
+    /** Compact, medium pill width that respects the width slider (55% to 125%) and clears the camera safely. */
     private fun compactWidthFor(s: Sides): Float {
-        // Below 100% the pill width also tightens the room around the content (the
-        // content itself never gets cut), so the slider keeps working all the way down.
-        val room = capW.coerceIn(0.35f, 1f)
-        val side = max(widthOf(s.left, s.leftSize) + (dp(8) + dp(10)) * room, widthOf(s.right, s.rightW) + (dp(12) + dp(10)) * room)
-        val maxCompact = min(dpf(HaloTheme.COMPACT_MAX_W) * max(capW, 1f), expandedW())
-        return min(max(baseCompactW(), wrapW() + 2f * side * max(capW, 1f)), maxCompact)
+        val wScale = capW.coerceIn(0.55f, 1.25f)
+        val padL = (dp(8) * wScale).coerceAtLeast(dpf(5f))
+        val padR = (dp(10) * wScale).coerceAtLeast(dpf(6f))
+        val camGap = (dp(8) * wScale).coerceAtLeast(dpf(4f))
+        val lw = widthOf(s.left, s.leftSize).toFloat()
+        val rw = widthOf(s.right, s.rightW).toFloat()
+        val maxCompact = min(
+            max(baseCompactW(), dpf(HaloTheme.COMPACT_MAX_W) * sizeScale * wScale),
+            expandedW(),
+        )
+        val rawW = if (wraps()) {
+            val maxSide = ((maxCompact - wrapW()) / 2f).coerceAtLeast(dpf(26f))
+            val leftNeed = if (lw > 0f) lw + padL + camGap else 0f
+            val rightNeed = if (rw > 0f) rw + padR + camGap else 0f
+            val side = min(max(leftNeed, rightNeed), maxSide)
+            val expandBoost = if (wScale > 1f) 1f + (wScale - 1f) * 0.65f else 1f
+            wrapW() + 2f * side * expandBoost
+        } else {
+            val midGap = if (lw > 0f && rw > 0f) dpf(10f) * wScale else 0f
+            val scaleFactor = if (wScale > 1f) wScale else 0.72f + 0.28f * wScale
+            (padL + lw + midGap + rw + padR) * scaleFactor
+        }
+        return rawW.coerceIn(baseCompactW(), maxCompact)
     }
 
     /**
@@ -2878,9 +2964,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 addView(tick, LinearLayout.LayoutParams(dp(17), dp(17)).apply { marginStart = dp(5) })
                 fill(1f, delay = 260L, ms = 320L) { tick.progress = it }
             } else hRow().apply {
-                // Anything else: a short title and its value.
-                addView(word(pop.title, Color.WHITE, dp(80)))
-                if (pop.value.isNotEmpty()) addView(spaced(word(pop.value, accent, dp(60)), 5))
+                // Keep generic event pills compact: prefer the short value when title is generic, else cap tightly.
+                val genericTitle = pop.title.equals("Halo", true) ||
+                    pop.title.equals("Wallpaper", true) ||
+                    pop.title.equals("Live wallpaper", true)
+                if (genericTitle && pop.value.isNotEmpty()) {
+                    addView(word(pop.value, accent, dp(64)))
+                } else {
+                    addView(word(pop.title, Color.WHITE, dp(56)))
+                    if (pop.value.isNotEmpty()) addView(spaced(word(pop.value, accent, dp(42)), 4))
+                }
             }
         }
         // In: the badge pops (spinning in), then the right side springs out from the camera.
@@ -3468,7 +3561,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             still = lowPower || animScale() <= 0f
         }
         val label = text(12f, if (sending) Colors.GREEN else Color.WHITE, true).apply {
-            text = if (sending) "Sending" else "Inspecting"
+            text = if (sending) "Send" else "Scan"
         }
         if (animScale() > 0f && !lowPower) {
             siphonTextAnim = android.animation.ValueAnimator.ofFloat(0.62f, 1f).apply {
