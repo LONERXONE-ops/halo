@@ -36,6 +36,14 @@ enum class MediaKind(val prefValue: String, val badge: String) {
     }
 }
 
+/** Single shared playback lifecycle state used by every live wallpaper surface in Halo. */
+enum class LivePlaybackState {
+    LOADING,
+    PLAYING,
+    PAUSED,
+    OFF,
+}
+
 /** Loaded backdrop asset ready for IslandView and preview cards. */
 data class LoadedBackdrop(
     val stamp: Long,
@@ -518,6 +526,21 @@ object LiveMedia {
         return ascii.contains("ANIM") || ascii.contains("VP8X")
     }
 
+    /**
+     * Single shared center-crop scale calculation used identically by both the still poster
+     * placeholder and LiveVideoView so crossfading never shifts or jumps.
+     */
+    fun computeBackdropCropScale(
+        frameW: Float,
+        frameH: Float,
+        mediaW: Int,
+        mediaH: Int,
+        zoom: Float = 1f,
+    ): Float {
+        if (frameW <= 0f || frameH <= 0f || mediaW <= 0 || mediaH <= 0) return 1f
+        return max(frameW / mediaW.toFloat(), frameH / mediaH.toFloat()) * zoom
+    }
+
     private fun looksLikeVideo(h: ByteArray): Boolean {
         if (h.size < 12) return false
         // MP4 / MOV / 3GP: "ftyp" at offset 4
@@ -555,6 +578,21 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         }
     }
 
+    var state: LivePlaybackState = LivePlaybackState.OFF
+        private set
+
+    /** True once the decoder has actually rendered its first frame onto the SurfaceTexture. */
+    var firstFrameRendered: Boolean = false
+        private set
+
+    var onStateChanged: ((LivePlaybackState) -> Unit)? = null
+
+    private fun transitionState(next: LivePlaybackState) {
+        if (state == next) return
+        state = next
+        onStateChanged?.invoke(next)
+    }
+
     /** Subtle scale multiplier (e.g. 1.06 -> 1.0) during liquid open transitions. */
     var zoomScale: Float = 1f
         set(v) {
@@ -588,8 +626,16 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         videoFile = file
         currentPath = nextPath
         currentStamp = effectiveStamp
+        firstFrameRendered = false
         releasePlayer()
-        if (file != null && isAvailable) {
+        if (file == null) {
+            alpha = 0f
+            transitionState(LivePlaybackState.OFF)
+            return
+        }
+        alpha = 0f
+        transitionState(LivePlaybackState.LOADING)
+        if (isAvailable) {
             startPrepare(surfaceTexture)
         }
     }
@@ -652,15 +698,30 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
 
     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
         removeCallbacks(retryPrepare)
+        firstFrameRendered = false
         releasePlayer()
+        transitionState(if (videoFile != null) LivePlaybackState.PAUSED else LivePlaybackState.OFF)
         return true
     }
 
-    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+        if (!prepared || firstFrameRendered) return
+        firstFrameRendered = true
+        applyTransform()
+        animate().cancel()
+        if (isAttachedToWindow && visibility == VISIBLE) {
+            animate().alpha(1f).setDuration(160L).start()
+        } else {
+            alpha = 1f
+        }
+        transitionState(if (activePlayback) LivePlaybackState.PLAYING else LivePlaybackState.PAUSED)
+    }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(retryPrepare)
+        firstFrameRendered = false
         releasePlayer()
+        transitionState(LivePlaybackState.OFF)
         super.onDetachedFromWindow()
     }
 
@@ -700,21 +761,21 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                         } catch (_: Throwable) {
                         }
                     }
-                    animate().cancel()
-                    if (isAttachedToWindow && visibility == VISIBLE) {
-                        animate().alpha(1f).setDuration(180L).start()
-                    } else {
-                        alpha = 1f
-                    }
+                    // Keep alpha at 0 until onSurfaceTextureUpdated confirms the first real
+                    // decoded frame is rendered at the right crop, then crossfade cleanly once.
                 }
                 setOnErrorListener { _, _, _ ->
                     // Recover automatically from transient hardware codec/encoder contention
                     // (e.g. starting screen recording) or SurfaceTexture resize resets.
+                    firstFrameRendered = false
                     releasePlayer()
                     if (activePlayback && isAttachedToWindow && errorRetries < 4 && videoFile != null) {
+                        transitionState(LivePlaybackState.LOADING)
                         errorRetries++
                         removeCallbacks(retryPrepare)
                         postDelayed(retryPrepare, 280L * errorRetries)
+                    } else {
+                        transitionState(if (videoFile == null) LivePlaybackState.OFF else LivePlaybackState.PAUSED)
                     }
                     true
                 }
@@ -727,28 +788,50 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     }
 
     private fun syncPlayback() {
-        val p = player ?: run {
-            if (videoFile != null && isAvailable && activePlayback) startPrepare(surfaceTexture)
+        if (videoFile == null) {
+            transitionState(LivePlaybackState.OFF)
             return
         }
-        if (!prepared) return
+        val p = player ?: run {
+            if (isAvailable && activePlayback) {
+                transitionState(LivePlaybackState.LOADING)
+                startPrepare(surfaceTexture)
+            } else {
+                transitionState(LivePlaybackState.PAUSED)
+            }
+            return
+        }
+        if (!prepared) {
+            if (activePlayback) transitionState(LivePlaybackState.LOADING)
+            return
+        }
         try {
             if (activePlayback) {
                 if (!p.isPlaying) {
                     p.setVolume(0f, 0f)
                     p.start()
                 }
-                if (alpha < 0.99f) {
-                    animate().cancel()
-                    alpha = 1f
+                if (firstFrameRendered) {
+                    if (alpha < 0.99f) {
+                        animate().cancel()
+                        alpha = 1f
+                    }
+                    transitionState(LivePlaybackState.PLAYING)
+                } else {
+                    transitionState(LivePlaybackState.LOADING)
                 }
             } else {
                 if (p.isPlaying) p.pause()
+                transitionState(LivePlaybackState.PAUSED)
             }
         } catch (_: Throwable) {
+            firstFrameRendered = false
             releasePlayer()
             if (activePlayback && isAvailable && videoFile != null) {
+                transitionState(LivePlaybackState.LOADING)
                 startPrepare(surfaceTexture)
+            } else {
+                transitionState(LivePlaybackState.PAUSED)
             }
         }
     }
@@ -761,9 +844,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         val targetH = if (viewportH > 1f) viewportH else th
         val cx = if (viewportCx >= 0f) viewportCx else tw / 2f
         val cy = if (viewportCy >= 0f) viewportCy else th / 2f
-        val sx = targetW / videoW.toFloat()
-        val sy = targetH / videoH.toFloat()
-        val fill = max(sx, sy) * zoomScale
+        val fill = LiveMedia.computeBackdropCropScale(targetW, targetH, videoW, videoH, zoomScale)
         val scaleX = (videoW * fill) / tw
         val scaleY = (videoH * fill) / th
         cropMatrix.reset()

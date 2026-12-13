@@ -1184,6 +1184,22 @@ class WallsActivity : Activity() {
                     previewFile = previewTmp
                     if (downloading) return@post
                     val lv = LiveVideoView(this).apply {
+                        onStateChanged = { st ->
+                            when (st) {
+                                LivePlaybackState.PLAYING -> {
+                                    img.animate().cancel()
+                                    img.animate().alpha(0f).setDuration(160L).withEndAction {
+                                        img.visibility = View.INVISIBLE
+                                    }.start()
+                                }
+                                LivePlaybackState.LOADING, LivePlaybackState.OFF -> {
+                                    img.animate().cancel()
+                                    img.visibility = View.VISIBLE
+                                    img.alpha = 1f
+                                }
+                                LivePlaybackState.PAUSED -> Unit
+                            }
+                        }
                         setVideo(previewTmp, System.currentTimeMillis())
                         activePlayback = true
                     }

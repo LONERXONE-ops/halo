@@ -860,6 +860,22 @@ class MainActivity : Activity() {
 
             if (kind == MediaKind.VIDEO && mediaFile != null) {
                 val lv = LiveVideoView(this).apply {
+                    onStateChanged = { st ->
+                        when (st) {
+                            LivePlaybackState.PLAYING -> {
+                                posterView.animate().cancel()
+                                posterView.animate().alpha(0f).setDuration(160L).withEndAction {
+                                    posterView.visibility = View.INVISIBLE
+                                }.start()
+                            }
+                            LivePlaybackState.LOADING, LivePlaybackState.OFF -> {
+                                posterView.animate().cancel()
+                                posterView.visibility = View.VISIBLE
+                                posterView.alpha = 1f
+                            }
+                            LivePlaybackState.PAUSED -> Unit
+                        }
+                    }
                     setVideo(mediaFile, stamp)
                     activePlayback = true
                 }

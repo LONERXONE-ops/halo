@@ -225,6 +225,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var videoHost: FrameLayout? = null
     private var liveVideoView: LiveVideoView? = null
     private var videoDimView: View? = null
+    private var videoState: LivePlaybackState = LivePlaybackState.OFF
+    private var posterFade: Float = 1f
+    private var posterFadeAnim: android.animation.ValueAnimator? = null
     private var videoLastW = 0
     private var videoLastH = 0
     private val mediaClipPath = android.graphics.Path()
@@ -314,7 +317,33 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             clipToOutline = true
         }
-        val video = LiveVideoView(context)
+        val video = LiveVideoView(context).apply {
+            onStateChanged = { next ->
+                videoState = next
+                when (next) {
+                    LivePlaybackState.PLAYING -> {
+                        if (posterFade > 0.01f && posterFadeAnim?.isRunning != true) {
+                            posterFadeAnim?.cancel()
+                            val start = posterFade
+                            posterFadeAnim = android.animation.ValueAnimator.ofFloat(start, 0f).apply {
+                                duration = 160L
+                                addUpdateListener { a ->
+                                    posterFade = a.animatedValue as Float
+                                    invalidate()
+                                }
+                                start()
+                            }
+                        }
+                    }
+                    LivePlaybackState.LOADING, LivePlaybackState.OFF -> {
+                        posterFadeAnim?.cancel()
+                        posterFade = 1f
+                    }
+                    LivePlaybackState.PAUSED -> Unit
+                }
+                invalidate()
+            }
+        }
         val dim = View(context).apply {
             setBackgroundColor(Color.BLACK)
             alpha = picDim
@@ -358,9 +387,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val active = activeVideo(allowClosingFade = keepWhileClosing)
         if (active == null) {
             liveVideoView?.activePlayback = false
-            liveVideoView?.clearViewport()
             videoHost?.alpha = 0f
             videoHost?.visibility = View.GONE
+            if (liveVideoView?.videoFile == null) {
+                videoState = LivePlaybackState.OFF
+                posterFadeAnim?.cancel()
+                posterFade = 1f
+            }
             return
         }
         val (vf, vStamp) = active
@@ -408,9 +441,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (host.visibility != View.VISIBLE) return
         val a = v(3).coerceIn(0f, 1f)
         val grow = growth()
-        val mix = if (mode == Mode.PANEL) 0f else v(11).coerceIn(0f, 1f)
-        val fade = a * grow * (1f - mix * 0.92f)
-        host.alpha = fade.coerceIn(0f, 1f)
+        // Keep the live video crisp at full grown alpha; music cover wash blends OVER videoHost
+        // in dispatchDraw instead of fading videoHost down over a frozen poster.
+        host.alpha = (a * grow).coerceIn(0f, 1f)
         host.translationX = 0f
         host.translationY = 0f
         liveVideoView?.zoomScale = 1f + 0.055f * (1f - grow)
@@ -1780,7 +1813,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         val fillAlpha = 255 - (80 * glass).toInt()
         fillPaint.color = Color.argb((fillAlpha * a).toInt(), (16 * glass).toInt(), (16 * glass).toInt(), (20 * glass).toInt())
-        val hasLiveVideo = videoHost?.let { it.visibility == View.VISIBLE && it.alpha > 0.01f } == true
+        val hasLiveVideo = videoHost?.let { it.visibility == View.VISIBLE && it.alpha > 0.01f } == true &&
+            liveVideoView?.firstFrameRendered == true
         if (hasLiveVideo) {
             // Pixel-align the backdrop rect with videoHost's rounded outline and inset by 0.5px
             // so neither black fill nor poster pixels can peek out as a hairline seam around live video.
@@ -1819,11 +1853,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             vh.visibility == View.VISIBLE &&
             !liveRect.isEmpty &&
             v(3) > 0.01f
-        val hasLiveVideo = vhReady && vh!!.alpha > 0.01f
+        val hasLiveVideo = vhReady && vh!!.alpha > 0.01f && liveVideoView?.firstFrameRendered == true
         // Draw vh whenever visible & non-empty (even on the first frame as alpha ramps up) so
         // TextureView always attaches its SurfaceTexture promptly.
         if (vhReady && vh != null) {
             drawChild(canvas, vh, drawingTime)
+        }
+        // When live video is rendering, draw the music album cover wash cleanly OVER videoHost
+        // (and never over a frozen poster beneath it).
+        if (hasLiveVideo && mode != Mode.PANEL) {
+            drawMusicCoverOverlay(canvas)
         }
         drawForegroundChrome(canvas, hasLiveVideo)
         for (i in 0 until childCount) {
@@ -1832,6 +1871,35 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 drawChild(canvas, child, drawingTime)
             }
         }
+    }
+
+    private fun drawMusicCoverOverlay(canvas: Canvas) {
+        val a = v(3).coerceIn(0f, 1f)
+        val grow = growth()
+        val f = a * grow
+        val mix = v(11).coerceIn(0f, 1f)
+        val csh = coverShader ?: return
+        val cbmp = coverBlur ?: return
+        val wash = coverWash ?: return
+        if (f <= 0.01f || mix <= 0.01f || v(0) < 1f || v(1) < 1f) return
+        val w = v(0) * lqW
+        val h = v(1) * lqH
+        pillRect(w, h, v(6), rect)
+        rect.set(
+            rect.left.roundToInt().toFloat(),
+            rect.top.roundToInt().toFloat(),
+            rect.right.roundToInt().toFloat(),
+            rect.bottom.roundToInt().toFloat(),
+        )
+        val r = min(max(v(2), 0f), rect.height() / 2f)
+        paintCropped(canvas, csh, cbmp, r, f * mix)
+        coverMatrix.reset()
+        coverMatrix.setScale(1f, rect.height())
+        coverMatrix.postTranslate(0f, rect.top)
+        wash.setLocalMatrix(coverMatrix)
+        washPaint.shader = wash
+        washPaint.alpha = (255 * f * mix).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(rect, r, r, washPaint)
     }
 
     /**
@@ -1970,6 +2038,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val f = a * grow
         if (f <= 0.01f) return
         val settleZoom = 1f + 0.055f * (1f - grow)
+        // Once the live video has rendered its first real frame and crossfaded in, STOP drawing
+        // the frozen still poster underneath it (zero ghosting / double-exposure).
+        val videoOwned = activeVideo(allowClosingFade = animating) != null &&
+            videoHost?.visibility == View.VISIBLE &&
+            (videoState == LivePlaybackState.PLAYING || videoState == LivePlaybackState.PAUSED) &&
+            liveVideoView?.firstFrameRendered == true
+        val posterAlpha = if (videoOwned) f * posterFade else f
+
         if (mode == Mode.PANEL) {
             val anim = panelAnim?.takeIf { !lowPower && screenActive }
             if (anim != null) {
@@ -1977,10 +2053,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 dim(canvas, r, picDim * f)
                 return
             }
+            if (posterAlpha <= 0.01f) return
             val sh = panelShader ?: return
             val bmp = panelPic ?: return
-            paintCropped(canvas, sh, bmp, r, f, settleZoom)
-            dim(canvas, r, picDim * f)
+            paintCropped(canvas, sh, bmp, r, posterAlpha, settleZoom)
+            dim(canvas, r, picDim * posterAlpha)
             return
         }
         // Your island picture / animated GIF underneath (or panel media if Siphon is open)...
@@ -1989,27 +2066,30 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (activeGif != null) {
             paintAnimatedDrawable(canvas, activeGif, r, f, settleZoom)
             dim(canvas, r, picDim * f * (1f - mix))
-        } else {
+        } else if (posterAlpha > 0.01f) {
             val ish = islandShader ?: if (content is Content.Siphon) panelShader else null
             val ibmp = if (islandShader != null) islandPic else if (content is Content.Siphon) panelPic else null
             if (ish != null && ibmp != null) {
-                paintCropped(canvas, ish, ibmp, r, f, settleZoom)
-                dim(canvas, r, picDim * f * (1f - mix))
+                paintCropped(canvas, ish, ibmp, r, posterAlpha, settleZoom)
+                dim(canvas, r, picDim * posterAlpha * (1f - mix))
             }
         }
-        // ...and the music cover washing in over it.
-        val csh = coverShader
-        val cbmp = coverBlur
-        val wash = coverWash
-        if (mix > 0.01f && csh != null && cbmp != null && wash != null) {
-            paintCropped(canvas, csh, cbmp, r, f * mix)
-            coverMatrix.reset()
-            coverMatrix.setScale(1f, rect.height())
-            coverMatrix.postTranslate(0f, rect.top)
-            wash.setLocalMatrix(coverMatrix)
-            washPaint.shader = wash
-            washPaint.alpha = (255 * f * mix).toInt()
-            canvas.drawRoundRect(rect, r, r, washPaint)
+        // ...and the music cover washing in over static/GIF/loading backdrops.
+        // (When live video is actively playing, drawMusicCoverOverlay paints the cover OVER videoHost.)
+        if (!videoOwned) {
+            val csh = coverShader
+            val cbmp = coverBlur
+            val wash = coverWash
+            if (mix > 0.01f && csh != null && cbmp != null && wash != null) {
+                paintCropped(canvas, csh, cbmp, r, f * mix)
+                coverMatrix.reset()
+                coverMatrix.setScale(1f, rect.height())
+                coverMatrix.postTranslate(0f, rect.top)
+                wash.setLocalMatrix(coverMatrix)
+                washPaint.shader = wash
+                washPaint.alpha = (255 * f * mix).toInt()
+                canvas.drawRoundRect(rect, r, r, washPaint)
+            }
         }
     }
 
@@ -2022,7 +2102,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var shareFrame = false
 
     private fun frameFor(bubbleD: Float, bubbleX: Float, cy: Float) {
-        shareFrame = mode == Mode.COMPACT && bubble?.small == false && v(7) > 0.01f
+        val hasLiveIslandVideo = islandVideo != null && !lowPower && screenActive
+        shareFrame = mode == Mode.COMPACT && bubble?.small == false && v(7) > 0.01f && !hasLiveIslandVideo
         if (!shareFrame) return
         picFrame.set(rect)
         picFrame.union(bubbleX - bubbleD / 2f, cy - bubbleD / 2f, bubbleX + bubbleD / 2f, cy + bubbleD / 2f)
@@ -2030,7 +2111,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun cropMatrix(bmp: Bitmap, zoom: Float = 1f) {
         val f = if (shareFrame) picFrame else rect
-        val s = max(f.width() / bmp.width, f.height() / bmp.height) * zoom
+        val s = LiveMedia.computeBackdropCropScale(f.width(), f.height(), bmp.width, bmp.height, zoom)
         picMatrix.reset()
         picMatrix.setScale(s, s)
         picMatrix.postTranslate(f.centerX() - bmp.width * s / 2f, f.centerY() - bmp.height * s / 2f)
@@ -2260,11 +2341,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             if (neck != null) canvas.drawPath(neck, bubblePaint)
         }
         canvas.drawCircle(bx, by, d / 2f, bubblePaint)
-        // Your island picture or animated GIF continues into the bubble (the same sheet as the pill).
+        // Your island picture or animated GIF continues into the bubble (never a frozen poster
+        // beside an actively playing live video pill).
         val bubbleGif = islandAnim?.takeIf { !lowPower && screenActive }
         val ish = islandShader
         val ibmp = islandPic
-        if (!b.small && b.image == null && shareFrame) {
+        val hasLiveIslandVideo = islandVideo != null && !lowPower && screenActive
+        if (!b.small && b.image == null && shareFrame && !hasLiveIslandVideo) {
             if (bubbleGif != null && bubbleGif.intrinsicWidth > 0 && bubbleGif.intrinsicHeight > 0) {
                 val s = max(picFrame.width() / bubbleGif.intrinsicWidth, picFrame.height() / bubbleGif.intrinsicHeight)
                 val dw = bubbleGif.intrinsicWidth * s
@@ -7415,6 +7498,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         islandAnim?.callback = null
         panelAnim?.stop()
         panelAnim?.callback = null
+        posterFadeAnim?.cancel()
+        posterFadeAnim = null
         liveVideoView?.releasePlayer()
     }
 }
