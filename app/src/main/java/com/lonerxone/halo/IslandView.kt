@@ -212,7 +212,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     var picDim = 0.45f
         set(value) {
             field = value
-            videoDimView?.alpha = value
+            videoDimView?.alpha = if (isVideoHostReady()) value * (1f - posterFade) else 0f
             invalidate()
         }
     private var screenActive = true
@@ -230,7 +230,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var posterFadeAnim: android.animation.ValueAnimator? = null
     private var videoLastW = 0
     private var videoLastH = 0
+    private var videoOutlineValid = false
     private val mediaClipPath = android.graphics.Path()
+    private val videoClipRect = RectF()
     private val animCallback = object : Drawable.Callback {
         override fun invalidateDrawable(who: Drawable) {
             invalidate()
@@ -300,10 +302,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         videoHost?.let { return it }
         val host = FrameLayout(context).apply {
             visibility = View.GONE
+            alpha = 0f
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(v: View, outline: Outline) {
-                    if (liveRect.isEmpty) {
-                        outline.setRect(0, 0, 0, 0)
+                    if (liveRect.isEmpty || v.width <= 1 || v.height <= 1) {
+                        videoOutlineValid = false
+                        // Never call setRect(0,0,0,0) (which maps to setEmpty() and disables clipToOutline in HWUI).
+                        outline.setRoundRect(0, 0, 1, 1, 0.5f)
                         return
                     }
                     val ox = v.left + v.translationX
@@ -312,16 +317,30 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     val t = (liveRect.top - oy).roundToInt().coerceIn(0, v.height)
                     val r = (liveRect.right - ox).roundToInt().coerceIn(l, v.width)
                     val b = (liveRect.bottom - oy).roundToInt().coerceIn(t, v.height)
+                    if (r - l <= 1 || b - t <= 1) {
+                        videoOutlineValid = false
+                        outline.setRoundRect(0, 0, 1, 1, 0.5f)
+                        return
+                    }
                     outline.setRoundRect(l, t, r, b, liveR.coerceAtMost(minOf(r - l, b - t) / 2f))
+                    videoOutlineValid = true
                 }
             }
             clipToOutline = true
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                v.post {
+                    updateVideoFrame()
+                    invalidate()
+                }
+            }
         }
         val video = LiveVideoView(context).apply {
+            requireExplicitViewport = true
             onStateChanged = { next ->
                 videoState = next
                 when (next) {
                     LivePlaybackState.PLAYING -> {
+                        updateVideoFrame()
                         if (posterFade > 0.01f && posterFadeAnim?.isRunning != true) {
                             posterFadeAnim?.cancel()
                             val start = posterFade
@@ -329,6 +348,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                                 duration = 160L
                                 addUpdateListener { a ->
                                     posterFade = a.animatedValue as Float
+                                    if (isVideoHostReady()) {
+                                        videoDimView?.alpha = picDim * (1f - posterFade)
+                                    }
                                     invalidate()
                                 }
                                 start()
@@ -346,7 +368,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         val dim = View(context).apply {
             setBackgroundColor(Color.BLACK)
-            alpha = picDim
+            alpha = 0f
         }
         host.addView(video, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         host.addView(dim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -386,7 +408,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val keepWhileClosing = !settled && animatingNow && videoHost?.visibility == View.VISIBLE && v(3) > 0.02f
         val active = activeVideo(allowClosingFade = keepWhileClosing)
         if (active == null) {
-            liveVideoView?.activePlayback = false
+            liveVideoView?.prepareForHide()
+            videoOutlineValid = false
+            videoDimView?.alpha = 0f
             videoHost?.alpha = 0f
             videoHost?.visibility = View.GONE
             if (liveVideoView?.videoFile == null) {
@@ -399,11 +423,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val (vf, vStamp) = active
         val host = ensureVideoHost()
         val video = liveVideoView ?: return
-        // Keep videoHost at a stable full-width container that never shrinks while active:
-        // shrinking a TextureView's LayoutParams while MediaPlayer is playing stalls the
-        // hardware decoder buffer queue on Samsung/One UI devices. Instead, videoHost's
-        // outlineProvider clips strictly to liveRect and LiveVideoView.setViewport() scales
-        // the video smoothly up and down on every frame with zero SurfaceTexture churn.
         val hostW = geometry.screenW.coerceAtLeast(1)
         val neededBottom = max(
             if (liveRect.isEmpty) 0 else liveRect.bottom.roundToInt(),
@@ -417,6 +436,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val lp = host.layoutParams as LayoutParams
         val nextH = max(lp.height, targetH).coerceAtMost(geometry.screenH.coerceAtLeast(1))
         if (lp.width != hostW || lp.height != nextH || lp.leftMargin != 0 || lp.topMargin != 0) {
+            videoOutlineValid = false
+            videoDimView?.alpha = 0f
+            host.alpha = 0f
             lp.width = hostW
             lp.height = nextH
             lp.leftMargin = 0
@@ -427,33 +449,75 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         host.translationX = 0f
         host.translationY = 0f
-        videoDimView?.alpha = picDim
-        if (host.visibility != View.VISIBLE) {
-            host.visibility = View.VISIBLE
+        // Stage as INVISIBLE first so Android completes layout at (hostW, nextH) without ever
+        // showing videoHost before layout, liveRect, and rounded outline are all current.
+        if (host.visibility == View.GONE) {
+            videoOutlineValid = false
+            videoDimView?.alpha = 0f
+            host.alpha = 0f
+            host.visibility = View.INVISIBLE
         }
         video.setVideo(vf, vStamp)
         video.activePlayback = true
         updateVideoFrame()
     }
 
+    private fun isVideoHostLayoutReady(): Boolean {
+        val host = videoHost ?: return false
+        val video = liveVideoView ?: return false
+        val lp = host.layoutParams as? LayoutParams ?: return false
+        return host.isLaidOut &&
+            !host.isLayoutRequested &&
+            host.width > 1 && host.height > 1 &&
+            host.width == lp.width && host.height == lp.height &&
+            video.width == host.width && video.height == host.height
+    }
+
+    private fun isVideoHostReady(): Boolean {
+        val host = videoHost ?: return false
+        val video = liveVideoView ?: return false
+        if (host.visibility != View.VISIBLE) return false
+        val clipReady = !liveRect.isEmpty && liveRect.width() >= 2f && liveRect.height() >= 2f
+        return isVideoHostLayoutReady() && clipReady && videoOutlineValid && video.transformReady && video.firstFrameRendered
+    }
+
     private fun updateVideoFrame() {
         val host = videoHost ?: return
-        if (host.visibility != View.VISIBLE) return
+        if (host.visibility == View.GONE) return
         val a = v(3).coerceIn(0f, 1f)
         val grow = growth()
-        // Keep the live video crisp at full grown alpha; music cover wash blends OVER videoHost
-        // in dispatchDraw instead of fading videoHost down over a frozen poster.
-        host.alpha = (a * grow).coerceIn(0f, 1f)
         host.translationX = 0f
         host.translationY = 0f
         liveVideoView?.zoomScale = 1f + 0.055f * (1f - grow)
+        val clipReady = !liveRect.isEmpty && liveRect.width() >= 2f && liveRect.height() >= 2f
         // Continuously adapt the live video crop to the exact animated pill/card dimensions so
         // expanding and collapsing back to a capsule scales smoothly in lockstep without ever
         // resizing the TextureView.
-        if (!liveRect.isEmpty) {
+        if (clipReady) {
             liveVideoView?.setViewport(liveRect.centerX(), liveRect.centerY(), liveRect.width(), liveRect.height())
         }
-        host.invalidateOutline()
+        val layoutReady = isVideoHostLayoutReady()
+        if (layoutReady && clipReady) {
+            host.invalidateOutline()
+            if (host.visibility == View.INVISIBLE && videoOutlineValid) {
+                // Layout, liveRect, and rounded outline are all current: promote to VISIBLE at
+                // alpha 0 so TextureView can decode and render frame 1 at the exact crop.
+                videoDimView?.alpha = 0f
+                host.alpha = 0f
+                host.visibility = View.VISIBLE
+            }
+        } else {
+            videoOutlineValid = false
+        }
+        // Keep alpha strictly 0 until layout, liveRect, outline, crop transform, and first real
+        // decoded frame are all ready so zero square frames can ever flash before the island appears.
+        if (isVideoHostReady()) {
+            videoDimView?.alpha = picDim * (1f - posterFade)
+            host.alpha = (a * grow).coerceIn(0f, 1f)
+        } else {
+            videoDimView?.alpha = 0f
+            host.alpha = 0f
+        }
     }
 
     private var islandShader: BitmapShader? = null
@@ -1682,7 +1746,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         springs[12].to(if (show) 1f else 0f, k * 0.45f, if (show) 0.4f else 0.6f)
         val willAnimate = scale > 0f && isAttachedToWindow
         updateTouchArea()
-        syncLiveMediaPlayback(settled = !willAnimate, animatingNow = willAnimate)
 
         if (!willAnimate) {
             for (s in springs) s.snap(s.target)
@@ -1694,6 +1757,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             invalidate()
             return
         }
+        updateClip()
+        syncLiveMediaPlayback(settled = false, animatingNow = true)
         startFrames()
     }
 
@@ -1813,8 +1878,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         val fillAlpha = 255 - (80 * glass).toInt()
         fillPaint.color = Color.argb((fillAlpha * a).toInt(), (16 * glass).toInt(), (16 * glass).toInt(), (20 * glass).toInt())
-        val hasLiveVideo = videoHost?.let { it.visibility == View.VISIBLE && it.alpha > 0.01f } == true &&
-            liveVideoView?.firstFrameRendered == true
+        val hasLiveVideo = isVideoHostReady() && (videoHost?.alpha ?: 0f) > 0.01f
         if (hasLiveVideo) {
             // Pixel-align the backdrop rect with videoHost's rounded outline and inset by 0.5px
             // so neither black fill nor poster pixels can peek out as a hairline seam around live video.
@@ -1849,15 +1913,30 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     override fun dispatchDraw(canvas: Canvas) {
         val vh = videoHost
-        val vhReady = vh != null &&
+        val vhCanAttach = vh != null &&
             vh.visibility == View.VISIBLE &&
+            videoOutlineValid &&
             !liveRect.isEmpty &&
+            liveRect.width() >= 2f &&
+            liveRect.height() >= 2f &&
             v(3) > 0.01f
-        val hasLiveVideo = vhReady && vh!!.alpha > 0.01f && liveVideoView?.firstFrameRendered == true
-        // Draw vh whenever visible & non-empty (even on the first frame as alpha ramps up) so
-        // TextureView always attaches its SurfaceTexture promptly.
-        if (vhReady && vh != null) {
+        val hasLiveVideo = vhCanAttach && isVideoHostReady() && (vh?.alpha ?: 0f) > 0.01f
+        // Always clip canvas to the exact pill/card rounded path when drawing videoHost so
+        // no GPU/outline-lag square frame can ever appear on cold start or repeat triggers.
+        if (vhCanAttach && vh != null) {
+            videoClipRect.set(
+                liveRect.left.roundToInt().toFloat(),
+                liveRect.top.roundToInt().toFloat(),
+                liveRect.right.roundToInt().toFloat(),
+                liveRect.bottom.roundToInt().toFloat(),
+            )
+            val cr = liveR.coerceAtMost(min(videoClipRect.width(), videoClipRect.height()) / 2f)
+            mediaClipPath.reset()
+            mediaClipPath.addRoundRect(videoClipRect, cr, cr, android.graphics.Path.Direction.CW)
+            val save = canvas.save()
+            canvas.clipPath(mediaClipPath)
             drawChild(canvas, vh, drawingTime)
+            canvas.restoreToCount(save)
         }
         // When live video is rendering, draw the music album cover wash cleanly OVER videoHost
         // (and never over a frozen poster beneath it).
@@ -2041,9 +2120,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         // Once the live video has rendered its first real frame and crossfaded in, STOP drawing
         // the frozen still poster underneath it (zero ghosting / double-exposure).
         val videoOwned = activeVideo(allowClosingFade = animating) != null &&
-            videoHost?.visibility == View.VISIBLE &&
-            (videoState == LivePlaybackState.PLAYING || videoState == LivePlaybackState.PAUSED) &&
-            liveVideoView?.firstFrameRendered == true
+            isVideoHostReady() &&
+            (videoState == LivePlaybackState.PLAYING || videoState == LivePlaybackState.PAUSED)
         val posterAlpha = if (videoOwned) f * posterFade else f
 
         if (mode == Mode.PANEL) {

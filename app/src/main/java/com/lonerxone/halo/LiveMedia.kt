@@ -585,6 +585,13 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     var firstFrameRendered: Boolean = false
         private set
 
+    /** True once a valid crop transform for the current layout and viewport has been applied. */
+    var transformReady: Boolean = false
+        private set
+
+    /** When true (island overlay), never compute a full-view uncropped transform before setViewport(). */
+    var requireExplicitViewport: Boolean = false
+
     var onStateChanged: ((LivePlaybackState) -> Unit)? = null
 
     private fun transitionState(next: LivePlaybackState) {
@@ -627,6 +634,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         currentPath = nextPath
         currentStamp = effectiveStamp
         firstFrameRendered = false
+        transformReady = false
         releasePlayer()
         if (file == null) {
             alpha = 0f
@@ -645,12 +653,25 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         surfaceTextureListener = this
     }
 
+    /**
+     * Prepares the player for hiding without resetting the viewport transform to full size,
+     * preventing a stale or full-frame flash on repeat triggers.
+     */
+    fun prepareForHide() {
+        removeCallbacks(retryPrepare)
+        activePlayback = false
+        animate().cancel()
+        alpha = 0f
+        firstFrameRendered = false
+    }
+
     fun setViewport(cx: Float, cy: Float, vw: Float, vh: Float) {
         if (kotlin.math.abs(viewportCx - cx) < 0.25f &&
             kotlin.math.abs(viewportCy - cy) < 0.25f &&
             kotlin.math.abs(viewportW - vw) < 0.25f &&
             kotlin.math.abs(viewportH - vh) < 0.25f
         ) {
+            if (!transformReady) applyTransform()
             return
         }
         viewportCx = cx
@@ -661,6 +682,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     }
 
     fun clearViewport() {
+        if (requireExplicitViewport || isShown || alpha > 0.001f) return
         if (viewportW == 0f && viewportH == 0f && viewportCx < 0f && viewportCy < 0f) return
         viewportW = 0f
         viewportH = 0f
@@ -699,6 +721,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
         removeCallbacks(retryPrepare)
         firstFrameRendered = false
+        transformReady = false
         releasePlayer()
         transitionState(if (videoFile != null) LivePlaybackState.PAUSED else LivePlaybackState.OFF)
         return true
@@ -706,10 +729,13 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
 
     override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
         if (!prepared || firstFrameRendered) return
+        if (!transformReady) {
+            applyTransform()
+            if (!transformReady) return
+        }
         firstFrameRendered = true
-        applyTransform()
         animate().cancel()
-        if (isAttachedToWindow && visibility == VISIBLE) {
+        if (isAttachedToWindow && isShown) {
             animate().alpha(1f).setDuration(160L).start()
         } else {
             alpha = 1f
@@ -720,6 +746,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     override fun onDetachedFromWindow() {
         removeCallbacks(retryPrepare)
         firstFrameRendered = false
+        transformReady = false
         releasePlayer()
         transitionState(LivePlaybackState.OFF)
         super.onDetachedFromWindow()
@@ -839,7 +866,14 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     fun applyTransform() {
         val tw = width.toFloat()
         val th = height.toFloat()
-        if (tw <= 1f || th <= 1f || videoW <= 0 || videoH <= 0) return
+        if (tw <= 1f || th <= 1f || videoW <= 0 || videoH <= 0) {
+            transformReady = false
+            return
+        }
+        if (requireExplicitViewport && (viewportW <= 1f || viewportH <= 1f || viewportCx < 0f || viewportCy < 0f)) {
+            transformReady = false
+            return
+        }
         val targetW = if (viewportW > 1f) viewportW else tw
         val targetH = if (viewportH > 1f) viewportH else th
         val cx = if (viewportCx >= 0f) viewportCx else tw / 2f
@@ -851,6 +885,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         cropMatrix.setScale(scaleX, scaleY, tw / 2f, th / 2f)
         cropMatrix.postTranslate(cx - tw / 2f, cy - th / 2f)
         setTransform(cropMatrix)
+        transformReady = true
     }
 
     fun releasePlayer() {
