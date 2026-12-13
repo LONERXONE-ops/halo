@@ -114,7 +114,9 @@ class ProgressLine(context: Context) : View(context) {
 
     override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
         val seek = onSeek ?: return false
-        val f = (e.x / width.coerceAtLeast(1)).coerceIn(0f, 1f)
+        val pad = (if (hills) 2.25f else 2f) * density
+        val span = (width - pad * 2f).coerceAtLeast(1f)
+        val f = ((e.x - pad) / span).coerceIn(0f, 1f)
         when (e.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
@@ -176,7 +178,8 @@ class ProgressLine(context: Context) : View(context) {
         style = Paint.Style.STROKE
         color = Color.WHITE
     }
-    private val path = android.graphics.Path()
+    private val fillPath = android.graphics.Path()
+    private val topPath = android.graphics.Path()
 
     override fun onDraw(canvas: Canvas) {
         val shown = if (dragging) dragValue else fraction
@@ -185,12 +188,15 @@ class ProgressLine(context: Context) : View(context) {
             return
         }
         val th = if (dragging) 6f * density else 4f * density
-        val top = (height - th) / 2f
         val r = th / 2f
-        canvas.drawRoundRect(0f, top, width.toFloat(), top + th, r, r, track)
-        val w = width * shown
-        if (w > 0.5f) canvas.drawRoundRect(0f, top, max(w, th), top + th, r, r, bar)
-        if (dragging) canvas.drawCircle(w.coerceIn(r, width - r), height / 2f, 7f * density, thumb)
+        val left = r
+        val right = (width - r).coerceAtLeast(left)
+        val span = right - left
+        val top = (height - th) / 2f
+        canvas.drawRoundRect(left, top, right, top + th, r, r, track)
+        val fillEnd = left + span * shown
+        if (fillEnd - left > 0.5f) canvas.drawRoundRect(left, top, max(fillEnd, left + th).coerceAtMost(right), top + th, r, r, bar)
+        if (dragging) canvas.drawCircle(fillEnd.coerceIn(left, right), height / 2f, 7f * density, thumb)
     }
 
     /** The heights of the hills along the song (smooth, made once per song from [seed]). */
@@ -220,19 +226,24 @@ class ProgressLine(context: Context) : View(context) {
     private val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     /**
-     * Builds the hill outline from x0 to x1 as a smooth curve. [scale] sets
-     * the height; near the thumb the hills lift with the beat (the sound
-     * "coming out" where you are), further back they're calmer.
+     * Builds two hill paths from x0 to x1:
+     * - [topPath]: open top curve tapering smoothly to exact zero height at both x0 and x1
+     *   (used for stroking the rim so closing edges never draw a stray line).
+     * - [fillPath]: closed fill polygon from [topPath] down to baseline [cy].
      */
-    private fun hillPath(x0: Float, x1: Float, cy: Float, maxH: Float, scale: Float, thumbX: Float, live: Float, pk: FloatArray) {
-        path.reset()
-        path.moveTo(x0, cy)
+    private fun hillPaths(x0: Float, x1: Float, cy: Float, maxH: Float, scale: Float, thumbX: Float, live: Float, pk: FloatArray) {
+        topPath.reset()
+        fillPath.reset()
+        val span = x1 - x0
+        if (span <= 1f) return
+        topPath.moveTo(x0, cy)
         val n = pk.size
         val step = 4f * density
-        var px = x0
+        val taperW = kotlin.math.min(16f * density, span * 0.45f).coerceAtLeast(1f)
+        var px = x0 + step
         var lastX = x0
         var lastY = cy
-        while (px <= x1) {
+        while (px < x1) {
             val pos = (px / width.coerceAtLeast(1)) * (n - 1)
             val i0 = pos.toInt().coerceIn(0, n - 1)
             val i1 = (i0 + 1).coerceAtMost(n - 1)
@@ -245,18 +256,22 @@ class ProgressLine(context: Context) : View(context) {
             // Closer to the thumb, the more it moves with the beat.
             val near = (1f - kotlin.math.abs(thumbX - px) / (90f * density)).coerceIn(0f, 1f)
             hgt *= 0.7f + 0.3f * (1f - near) + live * near * 0.6f
-            // Soft start, and it slopes down into the thumb.
-            val edge = kotlin.math.min((px - x0) / (12f * density) + 0.1f, 1f).coerceIn(0f, 1f) *
-                kotlin.math.min(1f, kotlin.math.abs(thumbX - px) / (10f * density) + 0.35f)
+            // Smoothstep taper to exact 0 at both ends x0 and x1 so curves meet the track seamlessly.
+            val lt = ((px - x0) / taperW).coerceIn(0f, 1f)
+            val rt = ((x1 - px) / taperW).coerceIn(0f, 1f)
+            val edge = (lt * lt * (3f - 2f * lt)) * (rt * rt * (3f - 2f * rt))
             val y = cy - maxH * hgt * edge * scale
-            path.quadTo(lastX, lastY, (lastX + px) / 2f, (lastY + y) / 2f)
+            topPath.quadTo(lastX, lastY, (lastX + px) / 2f, (lastY + y) / 2f)
             lastX = px
             lastY = y
             px += step
         }
-        path.lineTo(x1, lastY)
-        path.lineTo(x1, cy)
-        path.close()
+        // Finish the open top curve smoothly right onto the baseline at x1.
+        topPath.quadTo(lastX, lastY, x1, cy)
+        fillPath.set(topPath)
+        fillPath.lineTo(x1, cy)
+        fillPath.lineTo(x0, cy)
+        fillPath.close()
     }
 
     private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -290,8 +305,12 @@ class ProgressLine(context: Context) : View(context) {
         breathe += (beat - breathe) * (1f - kotlin.math.exp(-(if (beat > breathe) 16f else 5f) * dt))
         if (playing) ripple += dt * 1.6f
         val th = 4.5f * density
+        val r = th / 2f
+        val left = r
+        val right = (width - r).coerceAtLeast(left)
+        val span = (right - left).coerceAtLeast(1f)
         val cy = height * 0.68f
-        val x = width * shown
+        val x = left + span * shown
         val maxH = kotlin.math.min(cy - 2f * density, 15f * density)
         val pk = peaksFor(56)
         val c = bar.color
@@ -303,46 +322,46 @@ class ProgressLine(context: Context) : View(context) {
             frontShader = android.graphics.LinearGradient(0f, cy - maxH, 0f, cy, Color.argb(215, Color.red(light), Color.green(light), Color.blue(light)), Color.argb(70, Color.red(c), Color.green(c), Color.blue(c)), android.graphics.Shader.TileMode.CLAMP)
             lineShader = null
         }
-        // The rest of the song: faint, low hills waiting ahead (so the wave is there
-        // from the very first second), gently rippling, over a calm soft line.
-        if (x < width - 2f) {
-            hillPath(x, width.toFloat(), cy, maxH, 0.42f + 0.08f * breathe, x, 0f, pk)
+        // The rest of the song: faint, low hills waiting ahead, tapering smoothly to 0 at both ends.
+        if (right - x > 3f * density) {
+            hillPaths(x, right, cy, maxH, 0.42f + 0.08f * breathe, x, 0f, pk)
             hillPaint.shader = null
             hillPaint.color = Color.argb(34, 255, 255, 255)
-            canvas.drawPath(path, hillPaint)
+            canvas.drawPath(fillPath, hillPaint)
             edgePaint.strokeWidth = 0.8f * density
             edgePaint.color = Color.argb(46, 255, 255, 255)
-            canvas.drawPath(path, edgePaint)
+            canvas.drawPath(topPath, edgePaint)
         }
-        canvas.drawRoundRect(x, cy - th / 2f, width.toFloat(), cy + th / 2f, th / 2f, th / 2f, track)
-        if (x > 2f) {
+        // Full inset track base so round caps finish cleanly at both ends without stray seams.
+        canvas.drawRoundRect(left, cy - r, right, cy + r, r, r, track)
+        if (x - left > 3f * density) {
             val lift = 0.6f + 0.4f * breathe
             // Back: deep and low-contrast, a little taller, so the front reads in front of it.
-            hillPath(0f, x, cy, maxH, lift, x, breathe, pk)
+            hillPaths(left, x, cy, maxH, lift, x, breathe, pk)
             hillPaint.shader = null
             hillPaint.color = Color.argb(55, Color.red(c), Color.green(c), Color.blue(c))
-            canvas.drawPath(path, hillPaint)
+            canvas.drawPath(fillPath, hillPaint)
             // Middle.
-            hillPath(0f, x, cy, maxH, lift * 0.78f, x, breathe, pk)
+            hillPaths(left, x, cy, maxH, lift * 0.78f, x, breathe, pk)
             hillPaint.color = Color.argb(95, Color.red(c), Color.green(c), Color.blue(c))
-            canvas.drawPath(path, hillPaint)
-            // Front: bright at the top, with a fine light edge.
-            hillPath(0f, x, cy, maxH, lift * 0.52f, x, breathe, pk)
+            canvas.drawPath(fillPath, hillPaint)
+            // Front: bright at the top, stroking only the open top curve.
+            hillPaths(left, x, cy, maxH, lift * 0.52f, x, breathe, pk)
             hillPaint.shader = frontShader
-            canvas.drawPath(path, hillPaint)
+            canvas.drawPath(fillPath, hillPaint)
             hillPaint.shader = null
             edgePaint.strokeWidth = 1f * density
             edgePaint.color = Color.argb(110, 255, 255, 255)
-            canvas.drawPath(path, edgePaint)
-            // The played line, brightening toward the thumb.
-            lineShader = android.graphics.LinearGradient(0f, 0f, x.coerceAtLeast(1f), 0f, c, light, android.graphics.Shader.TileMode.CLAMP)
+            canvas.drawPath(topPath, edgePaint)
+            // The played line, brightening toward the thumb, inset cleanly with rounded caps.
+            lineShader = android.graphics.LinearGradient(left, 0f, x.coerceAtLeast(left + 1f), 0f, c, light, android.graphics.Shader.TileMode.CLAMP)
             bar.shader = lineShader
-            canvas.drawRoundRect(0f, cy - th / 2f, x, cy + th / 2f, th / 2f, th / 2f, bar)
+            canvas.drawRoundRect(left, cy - r, max(x, left + th).coerceAtMost(right), cy + r, r, r, bar)
             bar.shader = null
         }
         // The knob.
         val tr = (if (dragging) 8.5f else 7f) * density
-        val tx = x.coerceIn(tr, width - tr)
+        val tx = x.coerceIn(tr, (width - tr).coerceAtLeast(tr))
         val g = tr * (2f + breathe * 0.7f)
         glowPaint.shader = android.graphics.RadialGradient(tx, cy, g, Color.argb((80 + 90 * breathe).toInt().coerceAtMost(190), Color.red(c), Color.green(c), Color.blue(c)), Color.TRANSPARENT, android.graphics.Shader.TileMode.CLAMP)
         canvas.drawCircle(tx, cy, g, glowPaint)
