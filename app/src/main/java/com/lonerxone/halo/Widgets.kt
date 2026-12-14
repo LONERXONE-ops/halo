@@ -112,9 +112,15 @@ class ProgressLine(context: Context) : View(context) {
     var dragging = false
         private set
 
+    private fun trackInset(): Float = when {
+        hills -> 16f * density
+        onSeek != null -> 8f * density
+        else -> 2f * density
+    }
+
     override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
         val seek = onSeek ?: return false
-        val pad = (if (hills) 2.25f else 2f) * density
+        val pad = trackInset()
         val span = (width - pad * 2f).coerceAtLeast(1f)
         val f = ((e.x - pad) / span).coerceIn(0f, 1f)
         when (e.actionMasked) {
@@ -189,8 +195,8 @@ class ProgressLine(context: Context) : View(context) {
         }
         val th = if (dragging) 6f * density else 4f * density
         val r = th / 2f
-        val left = r
-        val right = (width - r).coerceAtLeast(left)
+        val left = max(r, trackInset())
+        val right = (width - left).coerceAtLeast(left)
         val span = right - left
         val top = (height - th) / 2f
         canvas.drawRoundRect(left, top, right, top + th, r, r, track)
@@ -308,12 +314,13 @@ class ProgressLine(context: Context) : View(context) {
         if (playing) ripple += dt * 1.6f
         val th = 4.5f * density
         val r = th / 2f
-        val left = r
-        val right = (width - r).coerceAtLeast(left)
+        val left = max(r, trackInset())
+        val right = (width - left).coerceAtLeast(left)
         val span = (right - left).coerceAtLeast(1f)
-        val cy = height * 0.68f
+        // Center track at 56% height so both the hills above and the full circular thumb glow below fit unclipped.
+        val cy = height * 0.56f
         val x = left + span * shown
-        val maxH = kotlin.math.min(cy - 2f * density, 15f * density)
+        val maxH = kotlin.math.min(cy - 3f * density, 14f * density)
         val pk = peaksFor(56)
         val c = bar.color
         val light = mixWhite(c, 0.45f)
@@ -323,7 +330,16 @@ class ProgressLine(context: Context) : View(context) {
             shaderKey = key
             frontShader = android.graphics.LinearGradient(0f, cy - maxH, 0f, cy, Color.argb(215, Color.red(light), Color.green(light), Color.blue(light)), Color.argb(70, Color.red(c), Color.green(c), Color.blue(c)), android.graphics.Shader.TileMode.CLAMP)
             lineShader = android.graphics.LinearGradient(0f, 0f, 1f, 0f, c, light, android.graphics.Shader.TileMode.CLAMP)
-            glowShader = android.graphics.RadialGradient(0f, 0f, 1f, Color.rgb(Color.red(c), Color.green(c), Color.blue(c)), Color.TRANSPARENT, android.graphics.Shader.TileMode.CLAMP)
+            val cr = Color.red(c)
+            val cg = Color.green(c)
+            val cb = Color.blue(c)
+            // Soft Gaussian-like radial falloff so the outer edge fades completely before the circle boundary.
+            glowShader = android.graphics.RadialGradient(
+                0f, 0f, 1f,
+                intArrayOf(Color.argb(255, cr, cg, cb), Color.argb(115, cr, cg, cb), Color.argb(28, cr, cg, cb), Color.TRANSPARENT),
+                floatArrayOf(0f, 0.44f, 0.76f, 1f),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
         }
         // The rest of the song: faint, low hills waiting ahead, tapering smoothly to 0 at both ends.
         if (right - x > 3f * density) {
@@ -367,10 +383,14 @@ class ProgressLine(context: Context) : View(context) {
             canvas.drawRoundRect(left, cy - r, max(x, left + th).coerceAtMost(right), cy + r, r, r, bar)
             bar.shader = null
         }
-        // The knob.
-        val tr = (if (dragging) 8.5f else 7f) * density
-        val tx = x.coerceIn(tr, (width - tr).coerceAtLeast(tr))
-        val g = tr * (2f + breathe * 0.7f)
+        // The knob: soft full circle glow clamped strictly inside view bounds at start, middle, and end.
+        val tr = (if (dragging) 8f else 6.8f) * density
+        val tx = x.coerceIn(left, right)
+        val availR = kotlin.math.min(
+            kotlin.math.min(tx, width - tx),
+            kotlin.math.min(cy, height - cy),
+        ).coerceAtLeast(tr + 2f * density)
+        val g = kotlin.math.min(tr * (1.9f + breathe * 0.45f), availR)
         glowShader?.let { gs ->
             shaderMatrix.reset()
             shaderMatrix.setScale(g, g)

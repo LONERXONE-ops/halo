@@ -4509,15 +4509,23 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         b.addView(row)
 
         // Samsung's wave scrubber, with previous and next beside it.
-        val seekRow = hRow()
+        val seekRow = hRow().apply {
+            clipChildren = false
+            clipToPadding = false
+        }
         val extras = if (p.getBoolean(Prefs.MP_EXTRAS, true)) customActions(info).take(2) else emptyList()
         extraButtons.clear()
         extras.getOrNull(0)?.let { seekRow.addView(extraButton(info, it), LinearLayout.LayoutParams(dp(34), dp(34))) }
         seekRow.addView(iconButton(R.drawable.ic_prev) { currentMusic()?.controller?.transportControls?.skipToPrevious() })
-        val mid = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val wavyOn = p.getBoolean(Prefs.MP_WAVY, true)
+        val mid = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
         val bar = ProgressLine(context).apply {
             color = lighten(accent)
-            hills = p.getBoolean(Prefs.MP_WAVY, true)
+            hills = wavyOn
             seed = info.trackKey.hashCode()
             playing = info.playing
             onSeek = { f ->
@@ -4526,19 +4534,24 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 if (m != null && m.durationMs > 0) m.controller?.transportControls?.seekTo((f * m.durationMs).toLong())
             }
         }
-        mid.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)))
+        mid.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, if (wavyOn) dp(44) else dp(30)))
         progress = bar
-        val times = FrameLayout(context)
+        val times = FrameLayout(context).apply {
+            val padX = if (wavyOn) dp(16) else dp(8)
+            setPadding(padX, 0, padX, 0)
+        }
         val el = text(10.5f, white55, false).apply { fontFeatureSettings = "tnum" }
         val rem = text(10.5f, white55, false).apply { fontFeatureSettings = "tnum" }
         times.addView(el, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.START))
         times.addView(rem, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.END))
-        mid.addView(times)
+        mid.addView(times, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            if (wavyOn) topMargin = -dp(5)
+        })
         elapsedText = el
         remainText = rem
         seekRow.addView(mid, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginStart = dp(6)
-            marginEnd = dp(6)
+            marginStart = if (wavyOn) 0 else dp(4)
+            marginEnd = if (wavyOn) 0 else dp(4)
         })
         seekRow.addView(iconButton(R.drawable.ic_next) { currentMusic()?.controller?.transportControls?.skipToNext() })
         extras.getOrNull(1)?.let { seekRow.addView(extraButton(info, it), LinearLayout.LayoutParams(dp(34), dp(34))) }
