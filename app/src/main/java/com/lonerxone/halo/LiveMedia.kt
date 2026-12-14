@@ -667,11 +667,15 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         firstFrameRendered = false
     }
 
-    fun setViewport(cx: Float, cy: Float, vw: Float, vh: Float) {
+    fun currentViewportSummary(): String =
+        "cx=${viewportCx.toInt()},cy=${viewportCy.toInt()},w=${viewportW.toInt()},h=${viewportH.toInt()},z=${"%.3f".format(zoomScale)},rdy=$transformReady,f1=$firstFrameRendered"
+
+    fun setViewport(cx: Float, cy: Float, vw: Float, vh: Float, zoom: Float = zoomScale) {
         if (kotlin.math.abs(viewportCx - cx) < 0.25f &&
             kotlin.math.abs(viewportCy - cy) < 0.25f &&
             kotlin.math.abs(viewportW - vw) < 0.25f &&
-            kotlin.math.abs(viewportH - vh) < 0.25f
+            kotlin.math.abs(viewportH - vh) < 0.25f &&
+            kotlin.math.abs(zoomScale - zoom) < 0.0005f
         ) {
             if (!transformReady) applyTransform()
             return
@@ -680,7 +684,11 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         viewportCy = cy
         viewportW = vw
         viewportH = vh
-        applyTransform()
+        if (zoomScale != zoom) {
+            zoomScale = zoom
+        } else {
+            applyTransform()
+        }
     }
 
     fun clearViewport() {
@@ -888,6 +896,12 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         cropMatrix.postTranslate(cx - tw / 2f, cy - th / 2f)
         setTransform(cropMatrix)
         transformReady = true
+        // Critical on HWUI (Android 10+): TextureView.setTransform() only invalidates its parent,
+        // NOT the TextureView itself, so TextureView.draw() -> applyTransformMatrix() wouldn't run
+        // until the next decoded video frame arrives (leaving a pill-sized box inside an expanded
+        // card until a frame arrives and snaps it). Explicitly invalidate this TextureView so the
+        // new cropMatrix applies to TextureLayer on this exact VSync frame.
+        invalidate()
     }
 
     fun releasePlayer() {

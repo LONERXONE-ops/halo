@@ -239,6 +239,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var videoLastH = 0
     private var videoOutlineValid = false
     private var videoDesiredActive = false
+    private val videoOutlineRect = Rect()
     private val mediaClipPath = android.graphics.Path()
     private val videoClipRect = RectF()
     private val animCallback = object : Drawable.Callback {
@@ -377,6 +378,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 override fun getOutline(v: View, outline: Outline) {
                     if (liveRect.isEmpty || v.width <= 1 || v.height <= 1) {
                         videoOutlineValid = false
+                        videoOutlineRect.setEmpty()
                         // Never call setRect(0,0,0,0) (which maps to setEmpty() and disables clipToOutline in HWUI).
                         outline.setRoundRect(0, 0, 1, 1, 0.5f)
                         return
@@ -389,9 +391,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     val b = (liveRect.bottom - oy).roundToInt().coerceIn(t, v.height)
                     if (r - l <= 1 || b - t <= 1) {
                         videoOutlineValid = false
+                        videoOutlineRect.setEmpty()
                         outline.setRoundRect(0, 0, 1, 1, 0.5f)
                         return
                     }
+                    videoOutlineRect.set(l, t, r, b)
                     outline.setRoundRect(l, t, r, b, liveR.coerceAtMost(minOf(r - l, b - t) / 2f))
                     videoOutlineValid = true
                 }
@@ -569,13 +573,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val grow = growth()
         host.translationX = 0f
         host.translationY = 0f
-        liveVideoView?.zoomScale = 1f + 0.055f * (1f - grow)
+        val zoom = 1f + 0.055f * (1f - grow)
         val clipReady = !liveRect.isEmpty && liveRect.width() >= 2f && liveRect.height() >= 2f
-        // Continuously adapt the live video crop to the exact animated pill/card dimensions so
-        // expanding and collapsing back to a capsule scales smoothly in lockstep without ever
-        // resizing the TextureView.
+        // Continuously adapt the live video crop to the exact animated pill/card dimensions in
+        // lockstep with the shape spring, applying the updated TextureView matrix on this same VSync.
         if (clipReady) {
-            liveVideoView?.setViewport(liveRect.centerX(), liveRect.centerY(), liveRect.width(), liveRect.height())
+            liveVideoView?.setViewport(liveRect.centerX(), liveRect.centerY(), liveRect.width(), liveRect.height(), zoom)
         }
         val layoutReady = isVideoHostLayoutReady()
         if (layoutReady && clipReady) {
@@ -603,6 +606,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         } else {
             videoDimView?.alpha = 0f
             host.alpha = 0f
+        }
+        if (android.util.Log.isLoggable("HaloVideo", android.util.Log.VERBOSE)) {
+            android.util.Log.v(
+                "HaloVideo",
+                "mode=$mode owner=$backdropOwner live=[${liveRect.left.toInt()},${liveRect.top.toInt()},${liveRect.right.toInt()},${liveRect.bottom.toInt()}] " +
+                    "vp=(${liveVideoView?.currentViewportSummary()}) outline=[${videoOutlineRect.left},${videoOutlineRect.top},${videoOutlineRect.right},${videoOutlineRect.bottom}] " +
+                    "host=${host.width}x${host.height} hostA=${"%.2f".format(host.alpha)} posterA=${"%.2f".format(posterFade)}",
+            )
         }
     }
 
