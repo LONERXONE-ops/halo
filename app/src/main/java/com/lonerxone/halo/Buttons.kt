@@ -3,8 +3,11 @@ package com.lonerxone.halo
 import android.animation.ArgbEvaluator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -26,6 +29,21 @@ enum class BtnStyle(val bg: Int, val pressedBg: Int, val fg: Int) {
 
 object HaloButtons {
     private val DANGER_WORDS = Regex("\\b(cancel|stop|delete|remove|decline|reject|end|hang ?up|block|discard)\\b", RegexOption.IGNORE_CASE)
+    private var cachedAnimScale = 1f
+    private var animScaleCheckedAt = 0L
+
+    private fun animScale(ctx: Context): Float {
+        val now = SystemClock.uptimeMillis()
+        if (animScaleCheckedAt == 0L || now - animScaleCheckedAt > 3000L) {
+            animScaleCheckedAt = now
+            cachedAnimScale = try {
+                Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+            } catch (_: Throwable) {
+                1f
+            }
+        }
+        return cachedAnimScale
+    }
 
     /** The style for one of an app's own buttons: danger by its words, else main for the first. */
     fun styleFor(label: String, first: Boolean): BtnStyle = when {
@@ -42,8 +60,8 @@ object HaloButtons {
     /**
      * Makes a button feel alive: the moment a finger lands it sinks in,
      * lights up and gives a light tick; let go and it springs back past its
-     * size and settles, with a quick flash. A drag (scroll) just lets it go.
-     * Taps still go to the view's own click listener.
+     * size and settles, with a quick flash. Respects system animation speed.
+     * A drag (scroll) just lets it go. Taps still go to the view's own click listener.
      */
     @SuppressLint("ClickableViewAccessibility")
     fun react(v: View, style: BtnStyle?, haptics: () -> Boolean = { true }, depth: Float = 0.9f) {
@@ -53,6 +71,12 @@ object HaloButtons {
         fun tint(to: Int, ms: Long, back: Int? = null) {
             if (bg == null || style == null) return
             colorAnim?.cancel()
+            val sc = animScale(v.context)
+            if (sc <= 0f) {
+                current = back ?: to
+                bg.setColor(current)
+                return
+            }
             colorAnim = ValueAnimator.ofObject(ArgbEvaluator(), current, to).apply {
                 duration = ms
                 addUpdateListener {
@@ -77,8 +101,15 @@ object HaloButtons {
             if (!down) return
             down = false
             v.animate().cancel()
-            // Liquid release: it springs back past its shape (taller and thinner) and wobbles home.
-            v.animate().scaleX(1f).scaleY(1f).setDuration(460L).setInterpolator(OvershootInterpolator(3.8f)).start()
+            val sc = animScale(v.context)
+            if (sc <= 0f) {
+                v.scaleX = 1f
+                v.scaleY = 1f
+            } else {
+                // Liquid release: springs back past its shape and wobbles home on GPU layer.
+                v.animate().scaleX(1f).scaleY(1f).setDuration(440L)
+                    .setInterpolator(OvershootInterpolator(3.8f)).withLayer().start()
+            }
             if (style != null) {
                 if (flash) tint(style.pressedBg, 60L, back = style.bg) else tint(style.bg, 220L)
             }
@@ -91,9 +122,18 @@ object HaloButtons {
                     x0 = e.x
                     y0 = e.y
                     view.animate().cancel()
-                    // Liquid press: it squashes like a drop under a finger (flatter, a touch wider).
-                    view.animate().scaleX(depth + (1f - depth) * 0.55f).scaleY(depth - (1f - depth) * 0.6f).setDuration(90L).setInterpolator(DecelerateInterpolator(1.6f)).start()
-                    style?.let { tint(it.pressedBg, 90L) }
+                    val sc = animScale(view.context)
+                    if (sc > 0f) {
+                        // Liquid press: squishes gently under the finger on a hardware layer.
+                        view.animate()
+                            .scaleX(depth + (1f - depth) * 0.55f)
+                            .scaleY(depth - (1f - depth) * 0.6f)
+                            .setDuration(85L)
+                            .setInterpolator(DecelerateInterpolator(1.6f))
+                            .withLayer()
+                            .start()
+                    }
+                    style?.let { tint(it.pressedBg, 85L) }
                     if (haptics()) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 }
                 MotionEvent.ACTION_MOVE -> if (kotlin.math.abs(e.x - x0) > slop || kotlin.math.abs(e.y - y0) > slop) release(false)

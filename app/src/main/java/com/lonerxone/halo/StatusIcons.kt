@@ -274,16 +274,19 @@ class StatusIconView(context: Context) : View(context) {
 
         val pk = prevKind
         if (pk != null && animated) {
-            val md = (220f * sc).coerceAtLeast(80f)
+            val md = (230f * sc).coerceAtLeast(80f)
             morphProgress = ((now - morphStartMs) / md).coerceIn(0f, 1f)
             if (morphProgress >= 1f) {
                 prevKind = null
             } else {
-                val outAlpha = (1f - morphProgress).coerceIn(0f, 1f)
-                val outScale = 1f - 0.25f * morphProgress
+                val mSmooth = smooth(morphProgress)
+                val outAlpha = (1f - mSmooth * 0.96f).coerceIn(0f, 1f)
+                val outScale = 1f - 0.28f * mSmooth
+                val outRot = -16f * mSmooth
                 canvas.save()
                 canvas.translate(ox + size / 2f, oy + size / 2f)
                 canvas.scale(outScale, outScale)
+                canvas.rotate(outRot)
                 canvas.translate(-size / 2f, -size / 2f)
                 canvas.scale(unit, unit)
                 drawIcon(canvas, pk, prevColor, 9999L, outAlpha)
@@ -291,27 +294,35 @@ class StatusIconView(context: Context) : View(context) {
             }
         }
 
-        // Subtle bouncy pop-in on first entry (0..220ms), then crisp steady scale 1.0.
+        // Bouncy pop-in on first entry (0..220ms), then crisp steady scale 1.0 as the loop plays.
         val popScale = if (animated && pk == null && elapsedMs < 220L) {
             val u = (elapsedMs / 220f).coerceIn(0f, 1f)
-            overshootScale(u)
+            0.42f + 0.58f * overshootScale(u)
         } else if (pk != null && morphProgress < 1f) {
-            0.72f + 0.28f * overshootScale(morphProgress)
+            0.68f + 0.32f * overshootScale(morphProgress)
         } else {
             1f
         }
+        val inRot = if (pk != null && morphProgress < 1f) 16f * (1f - smooth(morphProgress)) else 0f
         val inAlpha = if (pk != null && morphProgress < 1f) {
-            ((morphProgress - 0.15f) / 0.85f).coerceIn(0f, 1f)
+            smooth(morphProgress).coerceIn(0f, 1f)
         } else {
             1f
+        }
+        // Let continuous icons visibly pop in first, then launch cleanly into their loop.
+        val drawMs = if (animated && pk == null && isContinuousKind(kind)) {
+            (elapsedMs - 140L).coerceAtLeast(0L)
+        } else {
+            elapsedMs
         }
 
         canvas.save()
         canvas.translate(ox + size / 2f, oy + size / 2f)
         canvas.scale(popScale, popScale)
+        if (inRot != 0f) canvas.rotate(inRot)
         canvas.translate(-size / 2f, -size / 2f)
         canvas.scale(unit, unit)
-        drawIcon(canvas, kind, primaryColor, elapsedMs, inAlpha)
+        drawIcon(canvas, kind, primaryColor, drawMs, inAlpha)
         canvas.restore()
 
         if (!shouldAnimate()) {
@@ -321,7 +332,7 @@ class StatusIconView(context: Context) : View(context) {
 
     private fun overshootScale(u: Float): Float {
         val inv = 1f - u
-        return 1f - inv * inv * (cos(u * PI.toFloat() * 1.4f) * 0.65f + 0.35f * inv)
+        return 1f - inv * inv * (cos(u * PI.toFloat() * 1.55f) * 0.78f + 0.22f * inv)
     }
 
     private fun smooth(t: Float): Float {

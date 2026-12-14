@@ -728,6 +728,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var revealed = true
     private var wave: WaveformView? = null
     private var artImage: ImageView? = null
+    private var musicTitleText: TextView? = null
+    private var musicArtistText: TextView? = null
+    private var musicTextGroup: View? = null
+    private var musicTintView: View? = null
+    private var musicBoundTrackKey = ""
+    private var musicSkipDir = 0
+    private var musicSkipAt = 0L
+    private var miniMusicArt: ImageView? = null
+    private var miniMusicTitle: TextView? = null
+    private var miniMusicArtist: TextView? = null
+    private var miniMusicTextGroup: View? = null
+    private var miniMusicTrackKey = ""
     private var playButton: ImageView? = null
     private var progress: ProgressLine? = null
     private var ring: ProgressRing? = null
@@ -1073,11 +1085,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun contentKey(m: Mode): String {
-        // The panel's mini player comes and goes with the song (play and pause update in place).
-        if (m == Mode.PANEL) return "panel:" + host.quickStates().joinToString(",") { it.id + it.label } + "|" + openGroups.sorted().joinToString(",") + "|" + (IslandStore.music?.trackKey ?: "")
+        // The panel's mini player slides cover & title in place on track skips instead of rebuilding the whole panel.
+        if (m == Mode.PANEL) return "panel:" + host.quickStates().joinToString(",") { it.id + it.label } + "|" + openGroups.sorted().joinToString(",") + "|" + if (IslandStore.music != null) "1" else "0"
         return when (val c = content) {
             is Content.None -> "none"
-            is Content.Music -> "m:" + c.info.trackKey
+            // Same player app: slide cover and title smoothly in place on next/prev skip.
+            is Content.Music -> "m:" + c.info.packageName
             is Content.Popup -> "p:" + c.pop.id
             is Content.Note -> "n:" + c.note.id
             // Locked and unlocked are two looks: switching rebuilds, so the island
@@ -1085,10 +1098,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             is Content.Lock -> "lock:" + c.unlocked
             is Content.Call -> "c:" + c.call.key + ":" + c.call.ringing + ":" + c.call.name + ":" + c.call.connecting
             is Content.Timer -> "t:" + c.timer.key + ":" + (c.timer.anchor == 0L) + ":" + c.timer.actions.size
-            // Single vs multi download layout keys: progress and status morphs animate in place.
+            // Single vs multi download layout keys: compact state changes morph smoothly in place (zero blank frame).
             is Content.Transfer -> if (c.transfers.size <= 1) {
                 val t = c.transfer
-                "d:1:" + t.key + ":" + (t.paused && !t.done) + ":" + t.actions.joinToString { it.first }
+                if (m == Mode.COMPACT) "d:1:" + t.key
+                else "d:1:" + t.key + ":" + (t.paused && !t.done) + ":" + t.actions.joinToString { it.first }
             } else {
                 "d:m:" + c.transfers.joinToString(",") { it.key + ":" + (it.paused && !it.done) }
             }
@@ -1097,9 +1111,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             // A new stage rebuilds (so it springs); a new ETA updates in place.
             is Content.Live -> "v:" + c.live.key + ":" + c.live.stage + ":" + c.live.actions.size
             is Content.Torch -> "f:" + c.cameraId
-            is Content.Rec -> "r:" + c.rec.key + ":" + c.rec.paused + ":" + (c.rec.countdownUntil > 0L)
+            is Content.Rec -> if (m == Mode.COMPACT && c.rec.countdownUntil == 0L) {
+                "r:live:" + c.rec.key
+            } else {
+                "r:" + c.rec.key + ":" + c.rec.paused + ":" + (c.rec.countdownUntil > 0L)
+            }
             is Content.Alarm -> "a:" + c.alarm.key + ":" + c.alarm.label
-            is Content.Siphon -> "s:" + c.info.id + ":" + c.info.stage.name + ":" + (c.info.error ?: "")
+            is Content.Siphon -> if (m == Mode.COMPACT && (c.info.stage == SiphonStage.INSPECTING || c.info.stage == SiphonStage.SENDING)) {
+                "s:c:" + c.info.id
+            } else {
+                "s:" + c.info.id + ":" + c.info.stage.name + ":" + (c.info.error ?: "")
+            }
         }
     }
 
@@ -1123,7 +1145,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         recCount?.cancel()
         recCount = null
         wave = null
+        artImage?.animate()?.cancel()
         artImage = null
+        musicTitleText = null
+        musicArtistText = null
+        musicTextGroup?.animate()?.cancel()
+        musicTextGroup = null
+        musicTintView = null
+        musicBoundTrackKey = ""
+        miniMusicArt?.animate()?.cancel()
+        miniMusicArt = null
+        miniMusicTitle = null
+        miniMusicArtist = null
+        miniMusicTextGroup?.animate()?.cancel()
+        miniMusicTextGroup = null
+        miniMusicTrackKey = ""
         playButton = null
         progress = null
         ring = null
@@ -1344,10 +1380,101 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         host.dismissNotification(key)
     }
 
+    private fun recordMusicSkip(dir: Int) {
+        musicSkipDir = dir
+        musicSkipAt = SystemClock.uptimeMillis()
+    }
+
+    private fun consumeMusicSkipDir(): Int {
+        val now = SystemClock.uptimeMillis()
+        val dir = if (musicSkipDir != 0 && now - musicSkipAt <= 2_800L) musicSkipDir else 1
+        musicSkipDir = 0
+        return dir
+    }
+
+    private fun bindMusicArt(img: ImageView, art: Bitmap?, accent: Int) {
+        if (art != null) {
+            img.background = null
+            img.clearColorFilter()
+            img.scaleType = ImageView.ScaleType.CENTER_CROP
+            img.setPadding(0, 0, 0, 0)
+            img.setImageBitmap(art)
+        } else {
+            img.setImageResource(R.drawable.ic_note)
+            img.setColorFilter(Color.WHITE)
+            img.scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val pad = dp(8)
+            img.setPadding(pad, pad, pad, pad)
+            img.setBackgroundColor(if (accent == 0) Colors.GRAPHITE else accent)
+        }
+    }
+
+    /** Slides music cover and title cleanly in the skip direction (+1 next, -1 previous), respecting system animation speed. */
+    private fun animateMusicSkipSlide(art: ImageView?, textGroup: View?, dir: Int, applySwap: () -> Unit) {
+        art?.animate()?.cancel()
+        textGroup?.animate()?.cancel()
+        if (animScale() <= 0f || lowPower || (art == null && textGroup == null)) {
+            applySwap()
+            art?.apply { alpha = 1f; translationX = 0f; scaleX = 1f; scaleY = 1f }
+            textGroup?.apply { alpha = 1f; translationX = 0f }
+            return
+        }
+        val shift = dpf(if (textGroup != null) 26f else 14f)
+        val outDx = -dir * shift
+        val inDx = dir * shift
+        val outInterp = DecelerateInterpolator(1.6f)
+        val inInterp = android.view.animation.OvershootInterpolator(1.35f)
+        var swapped = false
+        fun finishSlideIn() {
+            if (swapped) return
+            swapped = true
+            applySwap()
+            art?.let { a ->
+                a.translationX = inDx
+                a.alpha = 0.25f
+                a.scaleX = 0.90f
+                a.scaleY = 0.90f
+                a.animate().translationX(0f).alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(290L).setInterpolator(inInterp).withLayer().start()
+            }
+            textGroup?.let { tg ->
+                tg.translationX = inDx * 1.15f
+                tg.alpha = 0.15f
+                tg.animate().translationX(0f).alpha(1f)
+                    .setStartDelay(26L).setDuration(300L).setInterpolator(inInterp).withLayer().start()
+            }
+        }
+        if (art != null) {
+            art.animate().translationX(outDx).alpha(0.18f).scaleX(0.92f).scaleY(0.92f)
+                .setDuration(105L).setInterpolator(outInterp).withLayer()
+                .withEndAction { finishSlideIn() }.start()
+            textGroup?.animate()?.translationX(outDx * 1.15f)?.alpha(0.12f)
+                ?.setDuration(95L)?.setInterpolator(outInterp)?.withLayer()?.start()
+        } else {
+            textGroup?.animate()?.translationX(outDx)?.alpha(0.12f)
+                ?.setDuration(105L)?.setInterpolator(outInterp)?.withLayer()
+                ?.withEndAction { finishSlideIn() }?.start()
+        }
+    }
+
     private fun bindInPlace() {
-        // Play or pause shows right everywhere it's drawn (the notification
-        // center's player too, whatever the island itself is showing).
-        if (mode == Mode.PANEL) IslandStore.music?.let { m -> playButton?.setImageResource(if (m.playing) R.drawable.ic_pause else R.drawable.ic_play) }
+        // Play, pause, and track skips animate smoothly in place inside the notification panel too.
+        if (mode == Mode.PANEL) {
+            IslandStore.music?.let { m ->
+                playButton?.setImageResource(if (m.playing) R.drawable.ic_pause else R.drawable.ic_play)
+                if (m.trackKey != miniMusicTrackKey && miniMusicTrackKey.isNotEmpty()) {
+                    miniMusicTrackKey = m.trackKey
+                    val dir = consumeMusicSkipDir()
+                    animateMusicSkipSlide(miniMusicArt, miniMusicTextGroup, dir) {
+                        miniMusicArt?.let { bindMusicArt(it, m.art, m.accent) }
+                        miniMusicTitle?.text = m.title
+                        miniMusicArtist?.text = m.artist.ifEmpty { m.appName }
+                    }
+                } else if (m.art != null) {
+                    miniMusicArt?.let { bindMusicArt(it, m.art, m.accent) }
+                }
+            }
+        }
         if (panelStale()) {
             builtKey = ""
             post { refresh() }
@@ -1357,6 +1484,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             is Content.Lock -> Unit
             is Content.Music -> {
                 val info = c.info
+                val trackChanged = info.trackKey != musicBoundTrackKey && musicBoundTrackKey.isNotEmpty()
+                if (musicBoundTrackKey.isEmpty()) musicBoundTrackKey = info.trackKey
                 wave?.playing = info.playing
                 wave?.color = Colors.INK
                 Beat.ensure(context, info.playing && !lowPower)
@@ -1365,17 +1494,37 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     springs[11].to(coverTarget(), k * 0.22f, 1f)
                     startFrames()
                 }
-                if (info.art != null) artImage?.let { img ->
-                    img.background = null
-                    img.clearColorFilter()
-                    img.scaleType = ImageView.ScaleType.CENTER_CROP
-                    img.setPadding(0, 0, 0, 0)
-                    img.setImageBitmap(info.art)
+                if (trackChanged) {
+                    musicBoundTrackKey = info.trackKey
+                    val dir = consumeMusicSkipDir()
+                    val accent = musicTint(info)
+                    val light = lighten(accent)
+                    musicTintView?.background = GradientDrawable(
+                        GradientDrawable.Orientation.TOP_BOTTOM,
+                        intArrayOf(
+                            Color.argb(130, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                            Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                            Color.argb(70, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                        ),
+                    )
+                    ambient?.color = light
+                    progress?.color = light
+                    progress?.seed = info.trackKey.hashCode()
+                    animateMusicSkipSlide(artImage, musicTextGroup, dir) {
+                        artImage?.let { bindMusicArt(it, info.art, info.accent) }
+                        musicTitleText?.let {
+                            it.text = info.title
+                            it.isSelected = true
+                        }
+                        musicArtistText?.text = info.artist
+                    }
+                } else if (info.art != null) {
+                    artImage?.let { bindMusicArt(it, info.art, info.accent) }
                 }
                 // Right after a tap the player may still report the old state: keep what you pressed.
                 val shownPlaying = if (android.os.SystemClock.uptimeMillis() < optimisticUntil && info.playing != optimisticPlaying) optimisticPlaying else info.playing.also { optimisticUntil = 0L }
                 playButton?.setImageResource(if (shownPlaying) R.drawable.ic_pause else R.drawable.ic_play)
-                ambient?.playing = info.playing
+                ambient?.playing = info.playing && screenActive && !lowPower
                 progress?.playing = info.playing
                 // The app's extra buttons change their look (liked, shuffle on): follow them.
                 syncExtras()
@@ -1392,9 +1541,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         val dispType = EventRegistry.transferDisplayType(t.eventType, t.paused, false)
                         val spec = EventRegistry.specFor(dispType)
                         compactStatusIcon?.morphTo(spec.icon, spec.color, spec.label)
+                        val deleting = t.eventType == HaloEventType.GALLERY_DELETE
+                        val ringCol = if (t.paused) Colors.SILVER else if (deleting) Colors.RED else Colors.INK
+                        transferRing?.color = ringCol
+                        transferCardRing?.color = ringCol
+                        compactTransferPct?.setTextColor(if (t.paused) Colors.SILVER else Color.WHITE)
                         transferStatus?.let { st ->
-                            if (st.text != spec.label) {
-                                st.text = spec.label
+                            val lbl = if (dispType == HaloEventType.UNKNOWN) "Working" else spec.label
+                            if (st.text != lbl) {
+                                st.text = lbl
                                 st.setTextColor(when (dispType) {
                                     HaloEventType.PAUSED -> Colors.ORANGE
                                     HaloEventType.GALLERY_DELETE -> Colors.RED
@@ -1517,8 +1672,49 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 navText?.text = c.nav.primary
                 navSub?.text = c.nav.secondary
             }
+            is Content.Rec -> {
+                val r = c.rec
+                if (mode == Mode.COMPACT && r.countdownUntil == 0L) {
+                    val type = if (r.paused) HaloEventType.RECORDING_PAUSED else HaloEventType.RECORDING
+                    val spec = EventRegistry.specFor(type)
+                    compactStatusIcon?.morphTo(spec.icon, spec.color, spec.label)
+                    timerText?.setTextColor(if (r.paused) Colors.SILVER else Color.WHITE)
+                    if (r.paused) {
+                        recPulse?.pause()
+                        glow = 0.2f
+                    } else if (screenActive && !lowPower) {
+                        if (recPulse == null && animScale() > 0f) {
+                            recPulse = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                                duration = 1_600L
+                                repeatCount = android.animation.ValueAnimator.INFINITE
+                                repeatMode = android.animation.ValueAnimator.REVERSE
+                                interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+                                addUpdateListener {
+                                    glow = 0.25f + 0.55f * (it.animatedValue as Float)
+                                    invalidate()
+                                }
+                                start()
+                            }
+                        } else {
+                            recPulse?.resume()
+                        }
+                    }
+                    invalidate()
+                }
+            }
             is Content.Siphon -> {
                 val info = c.info
+                if (mode == Mode.COMPACT) {
+                    val sending = info.stage == SiphonStage.SENDING
+                    val type = if (sending) HaloEventType.SIPHON_SEND else HaloEventType.SIPHON_SCAN
+                    val spec = EventRegistry.specFor(type)
+                    compactStatusIcon?.morphTo(spec.icon, spec.color, spec.label)
+                    if (sending) {
+                        compactRightIcon?.morphTo(StatusIconKind.DONE, Colors.GREEN, "Sending")
+                    } else {
+                        compactRightIcon?.morphTo(StatusIconKind.PREPARING, Colors.INK, "Scanning link")
+                    }
+                }
                 val bmp = info.thumb
                 if (bmp != null && bmp !== siphonThumbBound) {
                     siphonThumbBound = bmp
@@ -3136,34 +3332,58 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
     }
 
-    /** Collects open-card sections once at build time so [applyMorphContent] cascades them without allocations. */
+    /**
+     * Collects open-card elements once at build time in semantic order (icon -> title -> buttons)
+     * so [applyMorphContent] staggers them cleanly from the single morph spring with zero allocations.
+     */
     private fun collectCascade(view: View) {
-        val root = (view as? ViewGroup) ?: return
+        fun addStep(v: View, dyDp: Float = 10f) {
+            if (cascadeViews.size >= 8 || v.visibility != View.VISIBLE) return
+            v.alpha = 0f
+            v.translationY = dpf(dyDp)
+            v.pivotY = 0f
+            v.scaleX = 0.96f
+            v.scaleY = 1.02f
+            cascadeViews.add(v)
+        }
+        // Unwrap ScrollView or background wrapper FrameLayout (e.g. expanded Music card) to reach the card column.
+        var cardCol: ViewGroup? = view as? ViewGroup
+        if (cardCol is android.widget.ScrollView && cardCol.childCount == 1) {
+            cardCol = cardCol.getChildAt(0) as? ViewGroup
+        }
+        val frame = cardCol as? FrameLayout
+        if (frame != null) {
+            for (i in frame.childCount - 1 downTo 0) {
+                val ch = frame.getChildAt(i)
+                if (ch is LinearLayout && ch.orientation == LinearLayout.VERTICAL) {
+                    cardCol = ch
+                    break
+                }
+            }
+        }
+        val root = cardCol ?: return
         val hasCameraAndBody = root.childCount == 2 && root.getChildAt(1) is LinearLayout
         if (hasCameraAndBody) {
-            val topBar = root.getChildAt(0)
-            if (topBar.visibility == View.VISIBLE) {
-                topBar.alpha = 0f
-                topBar.translationY = dpf(7f)
-                topBar.pivotY = 0f
-                cascadeViews.add(topBar)
-            }
+            addStep(root.getChildAt(0), dyDp = 7f)
         }
         val parts = when {
             hasCameraAndBody -> root.getChildAt(1) as ViewGroup
             root.childCount == 1 && root.getChildAt(0) is ViewGroup && root.getChildAt(0) !is android.widget.ScrollView -> root.getChildAt(0) as ViewGroup
             else -> root
         }
-        val n = parts.childCount.coerceAtMost(8)
-        for (i in 0 until n) {
+        for (i in 0 until parts.childCount) {
+            if (cascadeViews.size >= 8) break
             val c = parts.getChildAt(i)
             if (c.visibility != View.VISIBLE) continue
-            c.alpha = 0f
-            c.translationY = dpf(10f)
-            c.pivotY = 0f
-            c.scaleX = 0.97f
-            c.scaleY = 1.02f
-            cascadeViews.add(c)
+            // Expand the hero header row (e.g. icon/cover + title column + trailing control) so icon,
+            // title, and action buttons visibly stagger in order rather than appearing as one flat slab.
+            if (i == 0 && c is LinearLayout && c.orientation == LinearLayout.HORIZONTAL && c.childCount in 2..4) {
+                for (j in 0 until c.childCount) {
+                    addStep(c.getChildAt(j), dyDp = 9f)
+                }
+            } else {
+                addStep(c, dyDp = 10f)
+            }
         }
     }
 
@@ -3507,6 +3727,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         chip.addView(sized(icon(R.drawable.ic_bell, Color.WHITE), dp(12)))
         chip.addView(spaced(text(11.5f, Color.WHITE, true).apply { text = if (n > 99) "99+" else n.toString() }, 4))
+        HaloButtons.react(chip, null, { hapticsEnabled }, depth = 0.88f)
         chip.setOnClickListener {
             haptic()
             expanded = false
@@ -3601,9 +3822,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun compactMusic(info: MusicInfo): Sides {
         Beat.ensure(context, info.playing && !lowPower)
+        musicBoundTrackKey = info.trackKey
         // Tiny: a round cover on one side, the beat on the other.
         val art = roundImage(info.art, dpf(10f), info.accent, R.drawable.ic_note)
         artImage = art
+        if (animScale() > 0f && !lowPower) {
+            art.scaleX = 0.6f
+            art.scaleY = 0.6f
+            art.animate().scaleX(1f).scaleY(1f).setDuration(300L)
+                .setInterpolator(android.view.animation.OvershootInterpolator(2.4f)).withLayer().start()
+        }
         val w = WaveformView(context).apply {
             color = Colors.INK
             playing = info.playing
@@ -3811,6 +4039,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             post { animateUnlock() }
             return Sides(g, tick, dp(18), dp(20), dp(20))
         }
+        if (animScale() <= 0f) {
+            g.open = 0f
+            return Sides(g, null, dp(18))
+        }
         g.scaleX = 0.3f
         g.scaleY = 0.3f
         g.translationY = -dpf(6f)
@@ -3875,6 +4107,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val g = lockGlyph ?: return
         if (g.tag == "done") return
         g.tag = "done"
+        if (animScale() <= 0f) {
+            g.open = 1f
+            g.color = Colors.GREEN
+            g.invalidate()
+            unlockCheck?.let { t -> t.progress = 1f }
+            haptic()
+            return
+        }
         g.open = 0f
         android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
             startDelay = 60L
@@ -3921,7 +4161,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val label = if (n > 0) n.toString() else "●"
         if (tv.text == label) return
         tv.text = label
-        if (!animate) {
+        if (!animate || animScale() <= 0f) {
             if (n > 0) haptic()
             return
         }
@@ -3981,9 +4221,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             })
         } else if (r.paused) {
             val pausedIcon = eventIcon(HaloEventType.RECORDING_PAUSED, Colors.SILVER, "Recording paused", 17)
+            compactStatusIcon = pausedIcon
             box.addView(pausedIcon, FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER))
         } else {
             val recIcon = eventIcon(HaloEventType.RECORDING, Colors.RED, "Recording", 18)
+            compactStatusIcon = recIcon
             box.addView(recIcon, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
         }
         if (counting) {
@@ -4184,10 +4426,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             transferRing = r
             if (t.done) r.post { finishTransferMorph() }
-            val ringView: View = if (t.paused && !t.done) FrameLayout(context).apply {
-                addView(r, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-                addView(eventIcon(HaloEventType.PAUSED, Colors.SILVER, "Paused", 10), LayoutParams(dp(10), dp(10), Gravity.CENTER))
-            } else r
             val pct = text(11.5f, if (t.paused) Colors.SILVER else Color.WHITE, true).apply {
                 text = if (t.progress >= 0f) pctText(t) else ""
                 visibility = if (!t.done && t.progress >= 0f) View.VISIBLE else View.GONE
@@ -4201,7 +4439,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val right = hRow(
                 pct,
                 sized(waitIcon, dp(16)),
-                sized(ringView, dp(18)).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(5) },
+                sized(r, dp(18)).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(5) },
             )
             return Sides(left, right)
         }
@@ -4255,18 +4493,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val type = if (sending) HaloEventType.SIPHON_SEND else HaloEventType.SIPHON_SCAN
         val left = eventIcon(type, 0, if (sending) "Starting Siphon download" else "Scanning link", 18)
         compactStatusIcon = left
-        if (sending) {
-            val spinner = DoneRing(context).apply {
-                color = Colors.GREEN
-                doneColor = Colors.GREEN
-                thickness = 0.16f
-                progress = -1f
-                contentDescription = "Sending"
-            }
-            spinner.postDelayed({ if (spinner.isAttachedToWindow) spinner.complete(true) }, 120L)
-            return Sides(left, spinner, dp(18), dp(18), dp(18))
-        }
-        val right = eventIcon(HaloEventType.PREPARING, Colors.INK, "Scanning link", 16)
+        val right = eventIcon(
+            if (sending) HaloEventType.DONE else HaloEventType.PREPARING,
+            if (sending) Colors.GREEN else Colors.INK,
+            if (sending) "Sending" else "Scanning link",
+            16,
+        )
+        compactRightIcon = right
         return Sides(left, right, dp(18), dp(16), dp(16))
     }
 
@@ -4297,8 +4530,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             fontFeatureSettings = "tnum"
             letterSpacing = 0.06f
         }
-        key.rotation = -60f
-        key.animate().rotation(0f).setDuration(520L).setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
+        if (animScale() > 0f) {
+            key.rotation = -60f
+            key.animate().rotation(0f).setDuration(520L).setInterpolator(android.view.animation.OvershootInterpolator(3f)).withLayer().start()
+        }
         if (hapticsEnabled) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         return Sides(key, code, dp(16))
     }
@@ -4329,9 +4564,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     cornerRadius = dpf(12f)
                     setStroke(dp(1), Color.argb(26, 255, 255, 255))
                 }
-                alpha = 0f
-                translationY = -dpf(14f)
-                animate().alpha(1f).translationY(0f).setStartDelay(80L + i * 45L).setDuration(420L).setInterpolator(android.view.animation.OvershootInterpolator(2.4f)).start()
+                if (animScale() > 0f) {
+                    alpha = 0f
+                    translationY = -dpf(14f)
+                    animate().alpha(1f).translationY(0f).setStartDelay(80L + i * 45L).setDuration(420L).setInterpolator(android.view.animation.OvershootInterpolator(2.4f)).withLayer().start()
+                }
             }
             tiles.addView(t, LinearLayout.LayoutParams(tileW, dp(52)).apply { if (i > 0) marginStart = dp(6) })
             // A gap in the middle of a 6 digit code, like it's usually read.
@@ -4502,16 +4739,19 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         // The blurred cover is drawn by the island itself (see drawPicture), so it
         // can cross-fade with your island picture as the card opens.
         setCover(info)
+        musicBoundTrackKey = info.trackKey
         val accent = musicTint(info)
         if (p.getBoolean(Prefs.MP_TINT, true)) {
-            root.addView(View(context).apply {
+            val tintV = View(context).apply {
                 background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(
                     Color.argb(130, Color.red(accent), Color.green(accent), Color.blue(accent)),
                     Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent)),
                     Color.argb(70, Color.red(accent), Color.green(accent), Color.blue(accent)),
                 ))
-            }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        }
+            }
+            musicTintView = tintV
+            root.addView(tintV, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        } else musicTintView = null
         if (p.getBoolean(Prefs.MP_AMBIENT, true) && !lowPower) {
             val amb = AmbientWave(context).apply {
                 color = lighten(accent)
@@ -4546,17 +4786,22 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             setPadding(dp(14), 0, dp(12), 0)
             setOnClickListener { openCurrent() }
         }
-        texts.addView(text(16.5f, Color.WHITE, true).apply {
+        val titleTv = text(16.5f, Color.WHITE, true).apply {
             text = info.title
             ellipsize = android.text.TextUtils.TruncateAt.MARQUEE
             marqueeRepeatLimit = -1
             isSelected = true
             isSingleLine = true
-        })
-        texts.addView(text(13.5f, white70, false).apply {
+        }
+        val artistTv = text(13.5f, white70, false).apply {
             text = info.artist
             setPadding(0, dp(4), 0, 0)
-        })
+        }
+        musicTitleText = titleTv
+        musicArtistText = artistTv
+        musicTextGroup = texts
+        texts.addView(titleTv)
+        texts.addView(artistTv)
         row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(wv, LinearLayout.LayoutParams(dp(13), dp(14)).apply { marginEnd = dp(14) })
         val play = ImageView(context).apply {
@@ -4592,7 +4837,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val extras = if (p.getBoolean(Prefs.MP_EXTRAS, true)) customActions(info).take(2) else emptyList()
         extraButtons.clear()
         extras.getOrNull(0)?.let { seekRow.addView(extraButton(info, it), LinearLayout.LayoutParams(dp(34), dp(34))) }
-        seekRow.addView(iconButton(R.drawable.ic_prev) { currentMusic()?.controller?.transportControls?.skipToPrevious() })
+        seekRow.addView(iconButton(R.drawable.ic_prev) {
+            recordMusicSkip(-1)
+            currentMusic()?.controller?.transportControls?.skipToPrevious()
+        })
         val wavyOn = p.getBoolean(Prefs.MP_WAVY, true)
         val mid = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -4629,7 +4877,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             marginStart = if (wavyOn) 0 else dp(4)
             marginEnd = if (wavyOn) 0 else dp(4)
         })
-        seekRow.addView(iconButton(R.drawable.ic_next) { currentMusic()?.controller?.transportControls?.skipToNext() })
+        seekRow.addView(iconButton(R.drawable.ic_next) {
+            recordMusicSkip(1)
+            currentMusic()?.controller?.transportControls?.skipToNext()
+        })
         extras.getOrNull(1)?.let { seekRow.addView(extraButton(info, it), LinearLayout.LayoutParams(dp(34), dp(34))) }
         b.addView(seekRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         col.addView(b)
@@ -5292,13 +5543,19 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         var fresh = false
         fun pop(r: View) {
             r.animate().cancel()
+            if (animScale() <= 0f) {
+                r.scaleX = 1f
+                r.scaleY = 1f
+                return
+            }
             r.scaleX = 0.82f
             r.scaleY = 0.82f
             r.animate().scaleX(1.18f).scaleY(1.18f).setStartDelay(160L).setDuration(220L)
                 .setInterpolator(android.view.animation.DecelerateInterpolator())
+                .withLayer()
                 .withEndAction {
                     r.animate().scaleX(1f).scaleY(1f).setDuration(420L)
-                        .setInterpolator(android.view.animation.OvershootInterpolator(3.5f)).start()
+                        .setInterpolator(android.view.animation.OvershootInterpolator(3.5f)).withLayer().start()
                 }.start()
         }
         transferRing?.let { r ->
@@ -5790,8 +6047,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     setColorFilter(Color.WHITE)
                     setPadding(dp(5), dp(5), dp(5), dp(5))
                     background = HaloButtons.background(BtnStyle.CLEAR, dpf(11f))
+                    HaloButtons.react(this, BtnStyle.CLEAR, { hapticsEnabled }, depth = 0.84f)
                     setOnClickListener {
-                        haptic()
                         host.send(quickAction.second)
                     }
                 }
@@ -5802,8 +6059,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     setColorFilter(Color.WHITE)
                     setPadding(dp(5), dp(5), dp(5), dp(5))
                     background = HaloButtons.background(BtnStyle.CLEAR, dpf(11f))
+                    HaloButtons.react(this, BtnStyle.CLEAR, { hapticsEnabled }, depth = 0.84f)
                     setOnClickListener {
-                        haptic()
                         host.siphonControlDownload(item.siphonId, if (item.paused) "resume" else "pause")
                     }
                 }
@@ -6055,8 +6312,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 text = "$liveCount active"
                 setPadding(dp(8), dp(4), dp(8), dp(4))
                 background = HaloButtons.background(BtnStyle.CLEAR, dpf(12f))
+                HaloButtons.react(this, BtnStyle.CLEAR, { hapticsEnabled }, depth = 0.88f)
                 setOnClickListener {
-                    haptic()
                     host.siphonShowDownloads()
                 }
             }
@@ -6068,8 +6325,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val newLinkBtn = text(12f, white70, true).apply {
             text = "New link"
             setPadding(dp(6), dp(4), dp(4), dp(4))
+            HaloButtons.react(this, null, { hapticsEnabled }, depth = 0.88f)
             setOnClickListener {
-                haptic()
                 host.siphonBackToInput()
             }
         }
@@ -7103,16 +7360,24 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }
             }
         }
-        box.addView(roundImage(m.art, dpf(12f), m.accent, R.drawable.ic_note), LinearLayout.LayoutParams(dp(44), dp(44)))
+        val miniArt = roundImage(m.art, dpf(12f), m.accent, R.drawable.ic_note)
+        miniMusicArt = miniArt
+        miniMusicTrackKey = m.trackKey
+        box.addView(miniArt, LinearLayout.LayoutParams(dp(44), dp(44)))
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), 0, dp(6), 0)
         }
-        texts.addView(text(14.5f, Color.WHITE, true).apply { text = m.title })
-        texts.addView(text(12.5f, white70, false).apply {
+        val mTitle = text(14.5f, Color.WHITE, true).apply { text = m.title }
+        val mArtist = text(12.5f, white70, false).apply {
             text = m.artist.ifEmpty { m.appName }
             setPadding(0, dp(3), 0, 0)
-        })
+        }
+        miniMusicTitle = mTitle
+        miniMusicArtist = mArtist
+        miniMusicTextGroup = texts
+        texts.addView(mTitle)
+        texts.addView(mArtist)
         box.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         fun ctl(res: Int, action: () -> Unit) = ImageView(context).apply {
             setImageResource(res)
@@ -7125,14 +7390,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
         val tc = m.controller?.transportControls
-        box.addView(ctl(R.drawable.ic_prev) { tc?.skipToPrevious() }, LinearLayout.LayoutParams(dp(36), dp(36)))
+        box.addView(ctl(R.drawable.ic_prev) {
+            recordMusicSkip(-1)
+            tc?.skipToPrevious()
+        }, LinearLayout.LayoutParams(dp(36), dp(36)))
         val play = ctl(if (m.playing) R.drawable.ic_pause else R.drawable.ic_play) {
             val now = IslandStore.music
             if (now?.playing == true) tc?.pause() else tc?.play()
         }
         playButton = play
         box.addView(play, LinearLayout.LayoutParams(dp(38), dp(38)))
-        box.addView(ctl(R.drawable.ic_next) { tc?.skipToNext() }, LinearLayout.LayoutParams(dp(36), dp(36)))
+        box.addView(ctl(R.drawable.ic_next) {
+            recordMusicSkip(1)
+            tc?.skipToNext()
+        }, LinearLayout.LayoutParams(dp(36), dp(36)))
         box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
         return box
     }
@@ -7605,7 +7876,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 val tc = currentMusic()?.controller?.transportControls ?: return false
                 skipped = true
                 haptic()
-                if (dx < 0) tc.skipToNext() else tc.skipToPrevious()
+                if (dx < 0) {
+                    recordMusicSkip(1)
+                    tc.skipToNext()
+                } else {
+                    recordMusicSkip(-1)
+                    tc.skipToPrevious()
+                }
                 return true
             }
             return false
@@ -7686,7 +7963,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             if (abs(velocityX) > abs(velocityY) && mode != Mode.PANEL) {
                 val tc = music?.controller?.transportControls ?: return false
                 haptic()
-                if (velocityX < 0) tc.skipToNext() else tc.skipToPrevious()
+                if (velocityX < 0) {
+                    recordMusicSkip(1)
+                    tc.skipToNext()
+                } else {
+                    recordMusicSkip(-1)
+                    tc.skipToPrevious()
+                }
                 return true
             }
             if (velocityY < 0) {
