@@ -879,6 +879,17 @@ class MainActivity : Activity() {
                     setVideo(mediaFile, stamp)
                     activePlayback = true
                 }
+                LiveMedia.migrateSavedWallpaperToVideoOnlyAsync(this, key) {
+                    if (!isDestroyed) {
+                        val nextPath = Prefs.get(this).getString(Prefs.picPathKey(key), null)
+                        val nextStamp = Prefs.get(this).getLong(key, 0L)
+                        val nextFile = nextPath?.let { java.io.File(filesDir, it) }?.takeIf { it.exists() }
+                        if (nextFile != null) {
+                            lv.setVideo(nextFile, nextStamp)
+                            lv.activePlayback = true
+                        }
+                    }
+                }
                 previewVideos += lv
                 previewFrame.addView(lv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
             }

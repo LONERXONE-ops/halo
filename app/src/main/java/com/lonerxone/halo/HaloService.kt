@@ -828,7 +828,14 @@ class HaloService : AccessibilityService(), IslandView.Host {
         }
         backdropCache[key]?.let { if (it.stamp == stamp) return it }
         backdropCache.remove(key)?.animatedDrawable?.stop()
-        return LiveMedia.loadBackdrop(this, p, key)?.also { backdropCache[key] = it }
+        return LiveMedia.loadBackdrop(this, p, key)?.also { loaded ->
+            backdropCache[key] = loaded
+            if (loaded.kind == MediaKind.VIDEO && loaded.videoFile != null) {
+                LiveMedia.migrateSavedWallpaperToVideoOnlyAsync(this, key) {
+                    reloadPrefs()
+                }
+            }
+        }
     }
 
     /** Called by the settings screen after a full preference change. */

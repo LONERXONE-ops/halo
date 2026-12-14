@@ -1172,6 +1172,8 @@ class WallsActivity : Activity() {
                     }
                     return@execute
                 }
+                // Strip any audio track from preview clips so gallery previews stay silent in recordings.
+                LiveMedia.stripAudioInPlace(previewTmp)
                 ui.post {
                     if (sheet !== s || previewGen != myPreviewGen || isDestroyed) {
                         try {

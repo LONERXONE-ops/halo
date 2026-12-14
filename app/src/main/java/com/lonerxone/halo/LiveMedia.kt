@@ -8,17 +8,26 @@ import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.AnimatedImageDrawable
+import android.media.AudioAttributes
+import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.media.MediaPlayer
 import android.media.ThumbnailUtils
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import java.io.File
+import java.nio.ByteBuffer
+import java.util.Collections
+import java.util.concurrent.Executors
 import kotlin.math.max
 
 /** Media type supported for Halo's Island and Notification Center backdrops. */
@@ -60,6 +69,9 @@ data class LoadedBackdrop(
 object LiveMedia {
     private const val MAX_GIF_BYTES = 25L * 1024L * 1024L
     private const val MAX_VIDEO_BYTES = 150L * 1024L * 1024L
+    private val remuxExecutor = Executors.newSingleThreadExecutor()
+    private val remuxInFlight = Collections.synchronizedSet(HashSet<String>())
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     data class ImportResult(
         val ok: Boolean,
@@ -138,6 +150,10 @@ object LiveMedia {
             val poster = extractVideoPoster(tmp)
                 ?: return ImportResult(ok = false, error = "Unsupported video format").also { tmp.delete() }
 
+            // Strip any audio track losslessly so live wallpapers are strictly video-only and
+            // can never leak into screen recordings.
+            stripAudioInPlace(tmp)
+
             if (dst.exists()) dst.delete()
             if (!tmp.renameTo(dst)) {
                 tmp.copyTo(dst, overwrite = true)
@@ -188,6 +204,8 @@ object LiveMedia {
             }
             val poster = extractVideoPoster(tmp) ?: fallbackPoster
                 ?: return ImportResult(ok = false, error = "Unsupported video format").also { tmp.delete() }
+            // Strip any audio track losslessly so downloaded live wallpapers are strictly video-only.
+            stripAudioInPlace(tmp)
             if (dst.exists()) dst.delete()
             if (!tmp.renameTo(dst)) {
                 tmp.copyTo(dst, overwrite = true)
@@ -390,6 +408,225 @@ object LiveMedia {
         }
     } catch (_: Throwable) {
         null
+    }
+
+    /** Returns true if the media container contains at least one audio track. */
+    fun hasAudioTrack(file: File): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) return true
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun readVideoRotation(file: File, videoFormat: MediaFormat): Int {
+        try {
+            if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                return videoFormat.getInteger(MediaFormat.KEY_ROTATION)
+            }
+        } catch (_: Throwable) {
+        }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Losslessly remuxes [src] into [dst] keeping ONLY the video track and its original
+     * rotation metadata, stripping every audio track without re-encoding.
+     */
+    fun remuxVideoOnly(src: File, dst: File): Boolean {
+        if (!src.exists() || src.length() <= 0L) return false
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        return try {
+            extractor.setDataSource(src.absolutePath)
+            var videoTrackIndex = -1
+            var videoFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/")) {
+                    videoTrackIndex = i
+                    videoFormat = fmt
+                    break
+                }
+            }
+            if (videoTrackIndex < 0 || videoFormat == null) return false
+
+            val rotation = readVideoRotation(src, videoFormat)
+            val maxInput = try {
+                if (videoFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    videoFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+                } else {
+                    1024 * 1024
+                }
+            } catch (_: Throwable) {
+                1024 * 1024
+            }
+            val bufSize = maxInput.coerceIn(512 * 1024, 4 * 1024 * 1024)
+            val buffer = ByteBuffer.allocateDirect(bufSize)
+            val info = MediaCodec.BufferInfo()
+
+            if (dst.exists()) dst.delete()
+            muxer = MediaMuxer(dst.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            if (rotation == 90 || rotation == 180 || rotation == 270) {
+                muxer.setOrientationHint(rotation)
+            }
+            val outTrack = muxer.addTrack(videoFormat)
+            muxer.start()
+            muxerStarted = true
+
+            extractor.selectTrack(videoTrackIndex)
+            var sampleCount = 0
+            while (true) {
+                buffer.clear()
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                val pts = extractor.sampleTime
+                if (pts >= 0L) {
+                    val sampleFlags = extractor.sampleFlags
+                    var codecFlags = 0
+                    if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    }
+                    if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0) {
+                        codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+                    }
+                    info.offset = 0
+                    info.size = size
+                    info.presentationTimeUs = pts
+                    info.flags = codecFlags
+                    muxer.writeSampleData(outTrack, buffer, info)
+                    sampleCount++
+                }
+                if (!extractor.advance()) break
+            }
+            muxer.stop()
+            muxerStarted = false
+            muxer.release()
+            muxer = null
+            sampleCount > 0 && dst.exists() && dst.length() > 0L && !hasAudioTrack(dst)
+        } catch (_: Throwable) {
+            try {
+                if (dst.exists()) dst.delete()
+            } catch (_: Throwable) {
+            }
+            false
+        } finally {
+            try {
+                if (muxerStarted) muxer?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                muxer?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Ensures [file] contains no audio tracks by losslessly remuxing it in place if needed.
+     * Safe to call on temporary staging files or preview clips on a background thread.
+     */
+    fun stripAudioInPlace(file: File): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        if (!hasAudioTrack(file)) return true
+        val parent = file.parentFile ?: return false
+        val tmp = File(parent, "staging_mute_${System.nanoTime()}_${file.name}")
+        return try {
+            if (!remuxVideoOnly(file, tmp)) {
+                tmp.delete()
+                return false
+            }
+            if (file.delete() && tmp.renameTo(file)) {
+                true
+            } else {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+                !hasAudioTrack(file)
+            }
+        } catch (_: Throwable) {
+            tmp.delete()
+            false
+        }
+    }
+
+    /**
+     * Automatically migrates an already-saved live wallpaper file to a video-only MP4 in the
+     * background, writing to a new timestamped file atomically so active MediaPlayers are never
+     * disrupted mid-read, then invokes [onMigrated] on the main thread.
+     */
+    fun migrateSavedWallpaperToVideoOnlyAsync(context: Context, key: String, onMigrated: () -> Unit) {
+        val appCtx = context.applicationContext
+        val prefs = Prefs.get(appCtx)
+        val kind = MediaKind.fromPref(prefs.getString(Prefs.picKindKey(key), null))
+        if (kind != MediaKind.VIDEO) return
+        val mediaName = prefs.getString(Prefs.picPathKey(key), null) ?: return
+        val src = File(appCtx.filesDir, mediaName)
+        if (!src.exists() || src.length() <= 0L) return
+        val lockKey = "$key:$mediaName"
+        if (!remuxInFlight.add(lockKey)) return
+        remuxExecutor.execute {
+            try {
+                if (!hasAudioTrack(src)) return@execute
+                val newStamp = System.currentTimeMillis()
+                val dst = Prefs.mediaFile(appCtx, key, "mp4", newStamp)
+                val tmp = File(appCtx.filesDir, "staging_migrate_${key}_${newStamp}.mp4")
+                val ok = remuxVideoOnly(src, tmp)
+                if (!ok) {
+                    tmp.delete()
+                    return@execute
+                }
+                // Confirm the user did not replace this wallpaper while remuxing was running.
+                if (prefs.getString(Prefs.picPathKey(key), null) != mediaName) {
+                    tmp.delete()
+                    return@execute
+                }
+                if (dst.exists()) dst.delete()
+                if (!tmp.renameTo(dst)) {
+                    tmp.copyTo(dst, overwrite = true)
+                    tmp.delete()
+                }
+                if (!dst.exists() || dst.length() <= 0L) return@execute
+                prefs.edit()
+                    .putLong(key, newStamp)
+                    .putString(Prefs.picKindKey(key), MediaKind.VIDEO.prefValue)
+                    .putString(Prefs.picPathKey(key), dst.name)
+                    .commit()
+                Prefs.clearLiveMedia(appCtx, key, keepName = dst.name)
+                mainHandler.post { onMigrated() }
+            } catch (_: Throwable) {
+            } finally {
+                remuxInFlight.remove(lockKey)
+            }
+        }
     }
 
     /** Returns true if the device has a hardware H.264 decoder capable of 3840x2160 playback. */
@@ -771,6 +1008,18 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
             surface = s
             alpha = 0f
             val mp = MediaPlayer().apply {
+                // Never allow playback capture (screen recorders) to pick up wallpaper audio and
+                // never request audio focus so music apps like Spotify play and record untouched.
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+                        }
+                    }
+                    .build()
+                setAudioAttributes(attrs)
                 setSurface(s)
                 setDataSource(file.absolutePath)
                 isLooping = true
@@ -787,6 +1036,16 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                     videoH = p.videoHeight
                     applyTransform()
                     p.setVolume(0f, 0f)
+                    // Belt-and-suspenders: deselect any audio track if a legacy container still has one.
+                    try {
+                        val tracks = p.trackInfo
+                        for (i in tracks.indices) {
+                            if (tracks[i].trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
+                                p.deselectTrack(i)
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
                     if (activePlayback) {
                         try {
                             p.start()
