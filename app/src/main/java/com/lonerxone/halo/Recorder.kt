@@ -419,7 +419,7 @@ class ScreenRecorder : Service() {
 
     private fun fail(why: String) {
         Debug.note("Recorder: $why")
-        IslandStore.showPop("Recording", "Failed", Colors.RED, R.drawable.ic_record, 2_500L)
+        IslandStore.showPop("Recording", "Failed", Colors.RED, R.drawable.ic_record, 2_500L, kind = "failed")
         recording = false
         finishRecording()
     }

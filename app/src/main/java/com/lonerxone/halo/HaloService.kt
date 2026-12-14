@@ -1650,7 +1650,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
                         if (current == null || current.id != id) return@postDelayed
                         IslandStore.setSiphon(null)
                         if (waitlisted) {
-                            IslandStore.showPop("SIPHON", "Waitlisted", Colors.INK, R.drawable.ic_download, 2_400L, "saved")
+                            IslandStore.showPop("SIPHON", "Waitlisted", Colors.INK, R.drawable.ic_download, 2_400L, "preparing")
                         } else if (alreadyDownloading) {
                             // Hand off directly from green SENDING pill into the live Multi-Download island!
                             focus = "d"
@@ -1659,7 +1659,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
                         } else {
                             focus = "d"
                             nudgeSiphonSync()
-                            IslandStore.showPop("SIPHON", "Starting", Colors.GREEN, R.drawable.ic_download, 1_100L, "saved")
+                            IslandStore.showPop("SIPHON", "Starting", Colors.GREEN, R.drawable.ic_download, 1_100L, "preparing")
                         }
                     }, 340L)
                 } else {

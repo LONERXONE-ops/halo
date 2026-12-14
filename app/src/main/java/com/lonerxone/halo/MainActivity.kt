@@ -482,7 +482,7 @@ class MainActivity : Activity() {
             if (svc == null) {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             } else {
-                IslandStore.showPop("Ready", "", Colors.INK, R.drawable.ic_check, 2_500L)
+                IslandStore.showPop("Ready", "", Colors.GREEN, R.drawable.ic_check, 2_500L, kind = "ready")
             }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
         return c
@@ -1123,7 +1123,7 @@ class MainActivity : Activity() {
                             MediaKind.GIF -> "GIF"
                             MediaKind.PHOTO -> "Picture"
                         }
-                        IslandStore.showPop(title, "Set", Colors.INK, R.drawable.ic_image, 2_800L)
+                        IslandStore.showPop(title, "Set", Colors.GREEN, R.drawable.ic_image, 2_800L, kind = "saved")
                     }
                 } else {
                     Toast.makeText(this, res.error ?: "Couldn't open that file", Toast.LENGTH_SHORT).show()
