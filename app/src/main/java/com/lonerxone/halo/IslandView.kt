@@ -215,7 +215,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             videoDimView?.alpha = if (isVideoHostReady()) value * (1f - posterFade) else 0f
             invalidate()
         }
+    private enum class BackdropOwner { ISLAND, PANEL }
+
     private var screenActive = true
+    private var backdropOwner: BackdropOwner = BackdropOwner.ISLAND
+    private var panelBackdropHold = false
+    private var ownerCrossfade = 1f
+    private var ownerCrossfadeFrom: BackdropOwner = BackdropOwner.ISLAND
+    private var ownerCrossfadeAnim: android.animation.ValueAnimator? = null
     private var islandAnim: android.graphics.drawable.AnimatedImageDrawable? = null
     private var panelAnim: android.graphics.drawable.AnimatedImageDrawable? = null
     private var islandVideo: java.io.File? = null
@@ -291,11 +298,66 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val closing = (mode == Mode.IDLE || mode == Mode.HIDDEN)
         if (closing && !allowClosingFade) return null
         return when {
-            mode == Mode.PANEL -> panelVideo?.let { it to panelVideoStamp }
+            backdropOwner == BackdropOwner.PANEL -> panelVideo?.let { it to panelVideoStamp }
             islandVideo != null -> islandVideo?.let { it to islandVideoStamp }
             content is Content.Siphon -> panelVideo?.let { it to panelVideoStamp }
             else -> null
         }
+    }
+
+    private fun isSamePanelAndIslandVideo(): Boolean {
+        val pv = panelVideo?.absolutePath ?: return false
+        val iv = islandVideo?.absolutePath ?: return false
+        return pv == iv && panelVideoStamp == islandVideoStamp
+    }
+
+    private fun updateBackdropOwnerOnModeChange(previous: Mode, next: Mode) {
+        if (next == Mode.PANEL) {
+            ownerCrossfadeAnim?.cancel()
+            ownerCrossfade = 1f
+            panelBackdropHold = false
+            backdropOwner = BackdropOwner.PANEL
+            return
+        }
+        val wasPanel = previous == Mode.PANEL || (panelBackdropHold && backdropOwner == BackdropOwner.PANEL)
+        if (wasPanel) {
+            // Keep PANEL video, poster, GIF, and dim while shrinking from huge panel size so the
+            // island wallpaper never flashes huge on close.
+            backdropOwner = BackdropOwner.PANEL
+            panelBackdropHold = true
+            if (!idleLike(next) && v(1) > 1f && v(1) <= compactH() + dpf(32f)) {
+                handoffPanelBackdropToIsland(animate = animScale() > 0f && isAttachedToWindow)
+            }
+            return
+        }
+        ownerCrossfadeAnim?.cancel()
+        ownerCrossfade = 1f
+        panelBackdropHold = false
+        backdropOwner = BackdropOwner.ISLAND
+    }
+
+    private fun handoffPanelBackdropToIsland(animate: Boolean) {
+        if (backdropOwner == BackdropOwner.ISLAND && !panelBackdropHold) return
+        panelBackdropHold = false
+        backdropOwner = BackdropOwner.ISLAND
+        ownerCrossfadeFrom = BackdropOwner.PANEL
+        ownerCrossfadeAnim?.cancel()
+        if (animate && animScale() > 0f && isAttachedToWindow && !idleLike(mode)) {
+            ownerCrossfade = 0f
+            ownerCrossfadeAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 160L
+                addUpdateListener { a ->
+                    ownerCrossfade = a.animatedValue as Float
+                    updateVideoFrame()
+                    invalidate()
+                }
+                start()
+            }
+        } else {
+            ownerCrossfade = 1f
+        }
+        syncLiveMediaPlayback(settled = !animating, animatingNow = animating)
+        invalidate()
     }
 
     private fun ensureVideoHost(): FrameLayout {
@@ -380,9 +442,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun syncLiveMediaPlayback(settled: Boolean = false, animatingNow: Boolean = animating) {
-        val visible = mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower && screenActive
-        val wantPanelGif = visible && mode == Mode.PANEL && panelAnim != null
-        val wantIslandGif = visible && mode != Mode.PANEL && (islandAnim != null || (content is Content.Siphon && panelAnim != null))
+        val gifVisible = (!idleLike(mode) || (!settled && animatingNow && v(3) > 0.02f)) && !lowPower && screenActive
+        val wantPanelGif = gifVisible && backdropOwner == BackdropOwner.PANEL && panelAnim != null
+        val wantIslandGif = gifVisible && backdropOwner != BackdropOwner.PANEL && (islandAnim != null || (content is Content.Siphon && panelAnim != null))
         val activeGif = when {
             wantPanelGif -> panelAnim
             wantIslandGif -> islandAnim ?: panelAnim
@@ -512,8 +574,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         // Keep alpha strictly 0 until layout, liveRect, outline, crop transform, and first real
         // decoded frame are all ready so zero square frames can ever flash before the island appears.
         if (isVideoHostReady()) {
-            videoDimView?.alpha = picDim * (1f - posterFade)
-            host.alpha = (a * grow).coerceIn(0f, 1f)
+            val blend = if (ownerCrossfade < 0.99f && backdropOwner == BackdropOwner.ISLAND && ownerCrossfadeFrom == BackdropOwner.PANEL && !isSamePanelAndIslandVideo()) {
+                ownerCrossfade
+            } else {
+                1f
+            }
+            videoDimView?.alpha = picDim * (1f - posterFade) * blend
+            host.alpha = (a * grow * blend).coerceIn(0f, 1f)
         } else {
             videoDimView?.alpha = 0f
             host.alpha = 0f
@@ -1063,6 +1130,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         prevMode = previous
         mode = m
         builtKey = key
+        updateBackdropOwnerOnModeChange(previous, m)
         removeCallbacks(ticker)
         glow = 0f
         // Clear BEFORE building: the builders below fill these in for the new content.
@@ -1871,6 +1939,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         updateTouchArea()
 
         if (!willAnimate) {
+            if (panelBackdropHold) {
+                panelBackdropHold = false
+                ownerCrossfadeAnim?.cancel()
+                ownerCrossfade = 1f
+                backdropOwner = if (mode == Mode.PANEL) BackdropOwner.PANEL else BackdropOwner.ISLAND
+            }
             for (s in springs) s.snap(s.target)
             morphSpring.snap(1f)
             morphPeak = 1f
@@ -1959,6 +2033,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         liquidContent()
         if (!pendingClose && !(contentMorphActive && morphHasOutgoing)) fitOutgoing()
         updateClip()
+        // While closing the panel back to a compact pill or shorter card, hold PANEL media until
+        // the shape has shrunk near pill size, then crossfade cleanly to the ISLAND source.
+        if (panelBackdropHold && !idleLike(mode) && v(1) >= 1f) {
+            val handoffH = if (mode == Mode.COMPACT) compactH() + dpf(32f) else max(compactH() + dpf(32f), t(1) + dpf(24f))
+            if (v(1) <= handoffH) {
+                handoffPanelBackdropToIsland(animate = true)
+            }
+        }
         if (moving) {
             Choreographer.getInstance().postFrameCallback(frameCallback)
         } else {
@@ -2002,6 +2084,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         cascadeViews.clear()
         revealed = true
+        if (panelBackdropHold) {
+            if (mode == Mode.PANEL) {
+                panelBackdropHold = false
+                ownerCrossfadeAnim?.cancel()
+                ownerCrossfade = 1f
+                backdropOwner = BackdropOwner.PANEL
+            } else if (idleLike(mode)) {
+                panelBackdropHold = false
+                ownerCrossfadeAnim?.cancel()
+                ownerCrossfade = 1f
+                backdropOwner = BackdropOwner.ISLAND
+            } else {
+                handoffPanelBackdropToIsland(animate = animScale() > 0f && isAttachedToWindow)
+            }
+        }
         updateClip()
         syncLiveMediaPlayback(settled = true)
     }
@@ -2103,7 +2200,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun hasActiveMediaBackdrop(hasLiveVideo: Boolean): Boolean {
         if (hasLiveVideo) return true
-        return if (mode == Mode.PANEL) {
+        return if (backdropOwner == BackdropOwner.PANEL) {
             panelPic != null || panelAnim != null
         } else {
             islandPic != null || islandAnim != null || (content is Content.Siphon && (panelPic != null || panelAnim != null))
@@ -2139,7 +2236,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         // When live video is rendering, draw the music album cover wash cleanly OVER videoHost
         // (and never over a frozen poster beneath it).
-        if (hasLiveVideo && mode != Mode.PANEL) {
+        if (hasLiveVideo && backdropOwner != BackdropOwner.PANEL) {
             drawMusicCoverOverlay(canvas)
         }
         drawForegroundChrome(canvas, hasLiveVideo)
@@ -2312,6 +2409,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         canvas.restore()
     }
 
+    private fun drawPanelCanvasBackdrop(canvas: Canvas, r: Float, alpha: Float, posterAlpha: Float, settleZoom: Float) {
+        val anim = panelAnim?.takeIf { !lowPower && screenActive }
+        if (anim != null) {
+            paintAnimatedDrawable(canvas, anim, r, alpha, settleZoom)
+            dim(canvas, r, picDim * alpha)
+            return
+        }
+        if (posterAlpha <= 0.01f) return
+        val sh = panelShader ?: return
+        val bmp = panelPic ?: return
+        paintCropped(canvas, sh, bmp, r, posterAlpha, settleZoom)
+        dim(canvas, r, picDim * posterAlpha)
+    }
+
     private fun drawPicture(canvas: Canvas, r: Float, a: Float) {
         if ((mode == Mode.IDLE || mode == Mode.HIDDEN) && !animating) return
         val grow = growth()
@@ -2325,32 +2436,31 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             (videoState == LivePlaybackState.PLAYING || videoState == LivePlaybackState.PAUSED)
         val posterAlpha = if (videoOwned) f * posterFade else f
 
-        if (mode == Mode.PANEL) {
-            val anim = panelAnim?.takeIf { !lowPower && screenActive }
-            if (anim != null) {
-                paintAnimatedDrawable(canvas, anim, r, f, settleZoom)
-                dim(canvas, r, picDim * f)
-                return
-            }
-            if (posterAlpha <= 0.01f) return
-            val sh = panelShader ?: return
-            val bmp = panelPic ?: return
-            paintCropped(canvas, sh, bmp, r, posterAlpha, settleZoom)
-            dim(canvas, r, picDim * posterAlpha)
+        if (backdropOwner == BackdropOwner.PANEL) {
+            drawPanelCanvasBackdrop(canvas, r, f, posterAlpha, settleZoom)
             return
         }
+        val handoffBlend = if (ownerCrossfade < 0.99f && ownerCrossfadeFrom == BackdropOwner.PANEL) ownerCrossfade else 1f
+        if (handoffBlend < 0.99f) {
+            val outF = f * (1f - handoffBlend)
+            if (outF > 0.01f) {
+                drawPanelCanvasBackdrop(canvas, r, outF, outF, settleZoom)
+            }
+        }
+        val inF = f * handoffBlend
+        val inPosterAlpha = posterAlpha * handoffBlend
         // Your island picture / animated GIF underneath (or panel media if Siphon is open)...
         val mix = v(11).coerceIn(0f, 1f)
         val activeGif = (islandAnim ?: if (content is Content.Siphon) panelAnim else null)?.takeIf { !lowPower && screenActive }
         if (activeGif != null) {
-            paintAnimatedDrawable(canvas, activeGif, r, f, settleZoom)
-            dim(canvas, r, picDim * f * (1f - mix))
-        } else if (posterAlpha > 0.01f) {
+            paintAnimatedDrawable(canvas, activeGif, r, inF, settleZoom)
+            dim(canvas, r, picDim * inF * (1f - mix))
+        } else if (inPosterAlpha > 0.01f) {
             val ish = islandShader ?: if (content is Content.Siphon) panelShader else null
             val ibmp = if (islandShader != null) islandPic else if (content is Content.Siphon) panelPic else null
             if (ish != null && ibmp != null) {
-                paintCropped(canvas, ish, ibmp, r, posterAlpha, settleZoom)
-                dim(canvas, r, picDim * posterAlpha * (1f - mix))
+                paintCropped(canvas, ish, ibmp, r, inPosterAlpha, settleZoom)
+                dim(canvas, r, picDim * inPosterAlpha * (1f - mix))
             }
         }
         // ...and the music cover washing in over static/GIF/loading backdrops.
@@ -2360,13 +2470,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val cbmp = coverBlur
             val wash = coverWash
             if (mix > 0.01f && csh != null && cbmp != null && wash != null) {
-                paintCropped(canvas, csh, cbmp, r, f * mix)
+                paintCropped(canvas, csh, cbmp, r, inF * mix)
                 coverMatrix.reset()
                 coverMatrix.setScale(1f, rect.height())
                 coverMatrix.postTranslate(0f, rect.top)
                 wash.setLocalMatrix(coverMatrix)
                 washPaint.shader = wash
-                washPaint.alpha = (255 * f * mix).toInt()
+                washPaint.alpha = (255 * inF * mix).toInt()
                 canvas.drawRoundRect(rect, r, r, washPaint)
             }
         }
@@ -2382,7 +2492,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun frameFor(bubbleD: Float, bubbleX: Float, cy: Float) {
         val hasLiveIslandVideo = islandVideo != null && !lowPower && screenActive
-        shareFrame = mode == Mode.COMPACT && bubble?.small == false && v(7) > 0.01f && !hasLiveIslandVideo
+        shareFrame = mode == Mode.COMPACT && backdropOwner != BackdropOwner.PANEL && bubble?.small == false && v(7) > 0.01f && !hasLiveIslandVideo
         if (!shareFrame) return
         picFrame.set(rect)
         picFrame.union(bubbleX - bubbleD / 2f, cy - bubbleD / 2f, bubbleX + bubbleD / 2f, cy + bubbleD / 2f)
@@ -7839,6 +7949,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         panelAnim?.callback = null
         posterFadeAnim?.cancel()
         posterFadeAnim = null
+        ownerCrossfadeAnim?.cancel()
+        ownerCrossfadeAnim = null
         liveVideoView?.releasePlayer()
     }
 }
