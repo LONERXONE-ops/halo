@@ -662,6 +662,7 @@ class AmbientWave(context: Context) : View(context) {
         val hear = playing && Beat.fresh()
         val w = width.toFloat()
         val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
         if (shaders == null || shadersFor != color + height) {
             shadersFor = color + height
             shaders = Array(3) { layer ->
@@ -682,10 +683,11 @@ class AmbientWave(context: Context) : View(context) {
             path.reset()
             path.moveTo(0f, h)
             var x = 0f
-            while (x <= w) {
+            while (x < w) {
                 path.lineTo(x, base - a * kotlin.math.sin(x / wl * 6.2832f + phase[layer]))
                 x += 6f
             }
+            path.lineTo(w, base - a * kotlin.math.sin(w / wl * 6.2832f + phase[layer]))
             path.lineTo(w, h)
             path.close()
             p.shader = shaders!![layer]
