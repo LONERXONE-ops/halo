@@ -238,6 +238,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var videoLastW = 0
     private var videoLastH = 0
     private var videoOutlineValid = false
+    private var videoDesiredActive = false
     private val mediaClipPath = android.graphics.Path()
     private val videoClipRect = RectF()
     private val animCallback = object : Drawable.Callback {
@@ -288,6 +289,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         panelVideoStamp = panel?.stamp ?: 0L
         if (videoChanged) {
             liveVideoView?.setVideo(null, 0L)
+        }
+        // Pre-allocate full-screen videoHost (INVISIBLE, alpha 0) when any live wallpaper exists
+        // so opening the pill, card, or panel never forces a TextureView relayout mid-animation.
+        if (islandVideo != null || panelVideo != null) {
+            ensureVideoHost()
         }
         syncLiveMediaPlayback()
         invalidate()
@@ -362,8 +368,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun ensureVideoHost(): FrameLayout {
         videoHost?.let { return it }
+        val initW = geometry.screenW.coerceAtLeast(1)
+        val initH = geometry.screenH.coerceAtLeast(1)
         val host = FrameLayout(context).apply {
-            visibility = View.GONE
+            visibility = View.INVISIBLE
             alpha = 0f
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(v: View, outline: Outline) {
@@ -434,7 +442,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         host.addView(video, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         host.addView(dim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(host, 0, LayoutParams(1, 1, Gravity.TOP or Gravity.START))
+        // Size videoHost ONCE to full screen so expanding a card or opening the panel never
+        // triggers a TextureView relayout during animation.
+        addView(host, 0, LayoutParams(initW, initH, Gravity.TOP or Gravity.START))
+        videoLastW = initW
+        videoLastH = initH
         videoHost = host
         liveVideoView = video
         videoDimView = dim
@@ -470,11 +482,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val keepWhileClosing = !settled && animatingNow && videoHost?.visibility == View.VISIBLE && v(3) > 0.02f
         val active = activeVideo(allowClosingFade = keepWhileClosing)
         if (active == null) {
+            videoDesiredActive = false
             liveVideoView?.prepareForHide()
             videoOutlineValid = false
             videoDimView?.alpha = 0f
             videoHost?.alpha = 0f
-            videoHost?.visibility = View.GONE
+            // Keep INVISIBLE (not GONE) when a live wallpaper is configured so videoHost retains
+            // its full-screen layout and never triggers a relayout on the next open.
+            val anyConfigured = islandVideo != null || panelVideo != null
+            videoHost?.visibility = if (anyConfigured) View.INVISIBLE else View.GONE
             if (liveVideoView?.videoFile == null) {
                 videoState = LivePlaybackState.OFF
                 posterFadeAnim?.cancel()
@@ -482,42 +498,45 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             return
         }
+        videoDesiredActive = true
         val (vf, vStamp) = active
         val host = ensureVideoHost()
         val video = liveVideoView ?: return
+        // Full-screen once: only updates if screen dimensions change (portrait <-> landscape),
+        // never when switching between pill, expanded card, and notification panel.
         val hostW = geometry.screenW.coerceAtLeast(1)
-        val neededBottom = max(
-            if (liveRect.isEmpty) 0 else liveRect.bottom.roundToInt(),
-            (t(6) + t(1) / 2f).roundToInt(),
-        )
-        val targetH = if (mode == Mode.PANEL) {
-            geometry.screenH.coerceAtLeast(1)
-        } else {
-            (neededBottom + dp(48)).coerceIn(dp(260), geometry.screenH.coerceAtLeast(dp(260)))
-        }
+        val hostH = geometry.screenH.coerceAtLeast(1)
         val lp = host.layoutParams as LayoutParams
-        val nextH = max(lp.height, targetH).coerceAtMost(geometry.screenH.coerceAtLeast(1))
-        if (lp.width != hostW || lp.height != nextH || lp.leftMargin != 0 || lp.topMargin != 0) {
+        if (lp.width != hostW || lp.height != hostH || lp.leftMargin != 0 || lp.topMargin != 0) {
             videoOutlineValid = false
             videoDimView?.alpha = 0f
             host.alpha = 0f
             lp.width = hostW
-            lp.height = nextH
+            lp.height = hostH
             lp.leftMargin = 0
             lp.topMargin = 0
             videoLastW = hostW
-            videoLastH = nextH
+            videoLastH = hostH
             host.layoutParams = lp
         }
         host.translationX = 0f
         host.translationY = 0f
-        // Stage as INVISIBLE first so Android completes layout at (hostW, nextH) without ever
+        // Stage as INVISIBLE first so Android completes layout at (hostW, hostH) without ever
         // showing videoHost before layout, liveRect, and rounded outline are all current.
         if (host.visibility == View.GONE) {
             videoOutlineValid = false
             videoDimView?.alpha = 0f
             host.alpha = 0f
             host.visibility = View.INVISIBLE
+        }
+        // When switching to a different video file, hide immediately until the new source has
+        // decoded its first real frame at the exact current crop.
+        val switchingSource = video.videoFile?.absolutePath != vf.absolutePath || video.currentVideoStamp() != vStamp
+        if (switchingSource) {
+            videoDimView?.alpha = 0f
+            host.alpha = 0f
+            posterFadeAnim?.cancel()
+            posterFade = 1f
         }
         video.setVideo(vf, vStamp)
         video.activePlayback = true
@@ -545,7 +564,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun updateVideoFrame() {
         val host = videoHost ?: return
-        if (host.visibility == View.GONE) return
+        if (!videoDesiredActive || host.visibility == View.GONE) return
         val a = v(3).coerceIn(0f, 1f)
         val grow = growth()
         host.translationX = 0f
@@ -643,6 +662,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var closePrevMode = Mode.IDLE
     private var animating = false
     private var lastFrameNanos = 0L
+    private var pendingSpringListener: android.view.ViewTreeObserver.OnPreDrawListener? = null
     private val frameCallback = Choreographer.FrameCallback { onFrame(it) }
 
     // ---------- drawing ----------
@@ -1699,8 +1719,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private var savedPanelY = 0
     private companion object {
-        /** Groups built right away when the panel opens; the rest follow a moment later. */
-        const val FIRST_GROUPS = 6
+        /** Groups built right away when the panel opens; the rest stream in smoothly in small chunks. */
+        const val FIRST_GROUPS = 4
+        const val PANEL_CHUNK_GROUPS = 4
     }
     private var panelScrollView: ScrollView? = null
 
@@ -1812,6 +1833,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      * right after) and close (content exits first, then pill snaps back into the camera).
      */
     private fun animateTo(w: Float, h: Float, r: Float, a: Float, glass: Float, shadow: Float, edge: Float, cy: Float, grow: Boolean) {
+        // Any new transition cancels a deferred first-layout spring start from an earlier panel open.
+        cancelPendingSpringStart()
         val scale = animScale()
         // Snappier and bouncier: a quick lively overshoot opening, and a
         // small settle-bounce closing too, so nothing ever feels stiff.
@@ -1963,13 +1986,54 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (contentMorphActive) applyMorphContent(0f, 0f)
         updateClip()
         syncLiveMediaPlayback(settled = false, animatingNow = true)
-        startFrames()
+        // When opening the notification panel, wait for its first layout pass to complete before
+        // stepping Choreographer so zero opening frames are skipped even with 30+ notifications.
+        if (mode == Mode.PANEL && !panelQuiet && slot != null) {
+            startFramesAfterFirstLayout()
+        } else {
+            startFrames()
+        }
+    }
+
+    private fun cancelPendingSpringStart() {
+        pendingSpringListener?.let { l ->
+            if (viewTreeObserver.isAlive) viewTreeObserver.removeOnPreDrawListener(l)
+        }
+        pendingSpringListener = null
+    }
+
+    private fun startFramesAfterFirstLayout() {
+        cancelPendingSpringStart()
+        if (!isAttachedToWindow || !viewTreeObserver.isAlive) {
+            startFrames()
+            return
+        }
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        animating = true
+        lastFrameNanos = 0L
+        val listener = object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (pendingSpringListener === this) pendingSpringListener = null
+                if (viewTreeObserver.isAlive) viewTreeObserver.removeOnPreDrawListener(this)
+                lastFrameNanos = 0L
+                Choreographer.getInstance().removeFrameCallback(frameCallback)
+                Choreographer.getInstance().postFrameCallback(frameCallback)
+                return true
+            }
+        }
+        pendingSpringListener = listener
+        viewTreeObserver.addOnPreDrawListener(listener)
+        invalidate()
     }
 
     private fun startFrames() {
+        cancelPendingSpringStart()
         if (!animating) {
             animating = true
             lastFrameNanos = 0L
+            Choreographer.getInstance().postFrameCallback(frameCallback)
+        } else {
+            Choreographer.getInstance().removeFrameCallback(frameCallback)
             Choreographer.getInstance().postFrameCallback(frameCallback)
         }
     }
@@ -6626,10 +6690,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val now = entries.take(FIRST_GROUPS)
             val later = entries.drop(FIRST_GROUPS)
             for ((pkg, group) in now) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
-            if (later.isNotEmpty()) postDelayed({
-                if (panelList !== list) return@postDelayed
-                for ((pkg, group) in later) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
-            }, 320L)
+            if (later.isNotEmpty()) {
+                val chunks = later.chunked(PANEL_CHUNK_GROUPS)
+                chunks.forEachIndexed { ci, chunk ->
+                    postDelayed({
+                        if (panelList !== list) return@postDelayed
+                        for ((pkg, group) in chunk) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
+                    }, 300L + ci * 48L)
+                }
+            }
 
             header.measure(MeasureSpec.makeMeasureSpec(rightW, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
             val rightScrollH = (contentH - header.measuredHeight).coerceAtLeast(dp(100))
@@ -6826,11 +6895,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val now = entries.take(FIRST_GROUPS)
         val later = entries.drop(FIRST_GROUPS)
         for ((pkg, group) in now) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
-        if (later.isNotEmpty()) postDelayed({
-            if (panelList !== list) return@postDelayed
-            for ((pkg, group) in later) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
-            resizePanel()
-        }, 420L)
+        if (later.isNotEmpty()) {
+            val chunks = later.chunked(PANEL_CHUNK_GROUPS)
+            chunks.forEachIndexed { ci, chunk ->
+                postDelayed({
+                    if (panelList !== list) return@postDelayed
+                    for ((pkg, group) in chunk) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
+                    if (ci == chunks.lastIndex) resizePanel()
+                }, 320L + ci * 48L)
+            }
+        }
         val cards = (0 until list.childCount).map { list.getChildAt(it) }.filter { (it.tag as? String)?.let { t -> t.startsWith("g:") || t.startsWith("gc:") } == true }
         // In: the cards rise into place one after another (only when the panel opens).
         if (!panelQuiet) cards.take(8).forEachIndexed { i, v ->
@@ -7939,6 +8013,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        cancelPendingSpringStart()
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         animating = false
         removeCallbacks(ticker)

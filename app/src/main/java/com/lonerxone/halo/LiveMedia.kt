@@ -633,15 +633,17 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         videoFile = file
         currentPath = nextPath
         currentStamp = effectiveStamp
+        videoW = 0
+        videoH = 0
         firstFrameRendered = false
         transformReady = false
+        animate().cancel()
+        alpha = 0f
         releasePlayer()
         if (file == null) {
-            alpha = 0f
             transitionState(LivePlaybackState.OFF)
             return
         }
-        alpha = 0f
         transitionState(LivePlaybackState.LOADING)
         if (isAvailable) {
             startPrepare(surfaceTexture)
@@ -728,7 +730,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     }
 
     override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-        if (!prepared || firstFrameRendered) return
+        if (!prepared || firstFrameRendered || videoW <= 0 || videoH <= 0) return
         if (!transformReady) {
             applyTransform()
             if (!transformReady) return
@@ -890,6 +892,9 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
 
     fun releasePlayer() {
         prepared = false
+        videoW = 0
+        videoH = 0
+        transformReady = false
         try {
             player?.setSurface(null)
             player?.stop()
