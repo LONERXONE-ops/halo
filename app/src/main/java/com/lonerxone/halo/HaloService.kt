@@ -174,7 +174,8 @@ class HaloService : AccessibilityService(), IslandView.Host {
                 android.bluetooth.BluetoothAdapter.ACTION_STATE_CHANGED -> {
                     val st = intent.getIntExtra(android.bluetooth.BluetoothAdapter.EXTRA_STATE, -1)
                     if (st == android.bluetooth.BluetoothAdapter.STATE_ON || st == android.bluetooth.BluetoothAdapter.STATE_OFF) {
-                        if (ev(Prefs.EV_BT)) Moments.toggle("Bluetooth", st == android.bluetooth.BluetoothAdapter.STATE_ON, Colors.BLUE, R.drawable.ic_bluetooth)
+                        val on = st == android.bluetooth.BluetoothAdapter.STATE_ON
+                        if (ev(Prefs.EV_BT)) Moments.toggle("Bluetooth", on, Colors.BLUE, R.drawable.ic_bluetooth, if (on) HaloEventType.BLUETOOTH_ON else HaloEventType.BLUETOOTH_OFF)
                     }
                     return
                 }
@@ -184,7 +185,8 @@ class HaloService : AccessibilityService(), IslandView.Host {
                     if ((st == 13 || st == 11) && st != lastHotspot) {
                         val first = lastHotspot == -1
                         lastHotspot = st
-                        if (!first && ev(Prefs.EV_HOTSPOT)) Moments.toggle("Hotspot", st == 13, Colors.GREEN, R.drawable.ic_hotspot)
+                        val on = st == 13
+                        if (!first && ev(Prefs.EV_HOTSPOT)) Moments.toggle("Hotspot", on, Colors.GREEN, R.drawable.ic_hotspot, if (on) HaloEventType.HOTSPOT_ON else HaloEventType.HOTSPOT_OFF)
                     }
                     return
                 }
@@ -194,7 +196,8 @@ class HaloService : AccessibilityService(), IslandView.Host {
                 }
                 Intent.ACTION_AIRPLANE_MODE_CHANGED -> {
                     if (connectivityOn() && ev(Prefs.EV_AIRPLANE)) {
-                        Moments.toggle("Airplane mode", intent.getBooleanExtra("state", false), Colors.ORANGE, R.drawable.ic_airplane)
+                        val on = intent.getBooleanExtra("state", false)
+                        Moments.toggle("Airplane mode", on, Colors.ORANGE, R.drawable.ic_airplane, if (on) HaloEventType.AIRPLANE_ON else HaloEventType.AIRPLANE_OFF)
                     }
                     return
                 }
@@ -205,7 +208,8 @@ class HaloService : AccessibilityService(), IslandView.Host {
                         it.rebuild()
                     }
                     if (connectivityOn() && ev(Prefs.EV_SAVER)) {
-                        Moments.toggle("Power saving", getSystemService(PowerManager::class.java)?.isPowerSaveMode == true, Colors.YELLOW, R.drawable.ic_leaf)
+                        val on = getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
+                        Moments.toggle("Power saving", on, Colors.YELLOW, R.drawable.ic_leaf, if (on) HaloEventType.POWER_SAVER_ON else HaloEventType.POWER_SAVER_OFF)
                     }
                     return
                 }
@@ -1429,7 +1433,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
         val on = nm.currentInterruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL
         if (on == lastDnd) return
         lastDnd = on
-        Moments.toggle("Do Not Disturb", on, 0xFF7D7AFF.toInt(), R.drawable.ic_moon)
+        Moments.toggle("Do Not Disturb", on, 0xFF7D7AFF.toInt(), R.drawable.ic_moon, if (on) HaloEventType.DND_ON else HaloEventType.DND_OFF)
     }
 
     private fun onCharging() {
@@ -1650,7 +1654,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
                         if (current == null || current.id != id) return@postDelayed
                         IslandStore.setSiphon(null)
                         if (waitlisted) {
-                            IslandStore.showPop("SIPHON", "Waitlisted", Colors.INK, R.drawable.ic_download, 2_400L, "preparing")
+                            IslandStore.showPop("SIPHON", "Waitlisted", Colors.INK, R.drawable.ic_download, 2_400L, "preparing", HaloEventType.PREPARING)
                         } else if (alreadyDownloading) {
                             // Hand off directly from green SENDING pill into the live Multi-Download island!
                             focus = "d"
@@ -1659,7 +1663,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
                         } else {
                             focus = "d"
                             nudgeSiphonSync()
-                            IslandStore.showPop("SIPHON", "Starting", Colors.GREEN, R.drawable.ic_download, 1_100L, "preparing")
+                            IslandStore.showPop("SIPHON", "Starting", Colors.GREEN, R.drawable.ic_download, 1_100L, "preparing", HaloEventType.PREPARING)
                         }
                     }, 340L)
                 } else {

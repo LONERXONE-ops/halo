@@ -408,7 +408,7 @@ class ScreenRecorder : Service() {
             }
             main.post {
                 if (saved && uri != null) {
-                    IslandStore.showPop("Saved to gallery", "", Colors.GREEN, R.drawable.ic_record, 2_600L, kind = "saved")
+                    IslandStore.showPop("Saved to gallery", "", Colors.GREEN, R.drawable.ic_record, 2_600L, kind = "saved", eventType = HaloEventType.SAVED)
                     savedNotice(uri)
                 }
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -419,7 +419,7 @@ class ScreenRecorder : Service() {
 
     private fun fail(why: String) {
         Debug.note("Recorder: $why")
-        IslandStore.showPop("Recording", "Failed", Colors.RED, R.drawable.ic_record, 2_500L, kind = "failed")
+        IslandStore.showPop("Recording", "Failed", Colors.RED, R.drawable.ic_record, 2_500L, kind = "failed", eventType = HaloEventType.FAILED)
         recording = false
         finishRecording()
     }

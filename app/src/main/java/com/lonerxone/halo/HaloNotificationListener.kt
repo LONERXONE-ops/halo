@@ -437,19 +437,10 @@ class HaloNotificationListener : NotificationListenerService() {
     // Timers, downloads, navigation (ongoing notifications)
     // =====================================================================
 
-    private fun isScreenRecording(pkg: String, title: String, text: String): Boolean {
-        val words = (title + " " + text).lowercase()
-        if (words.contains("saved") || words.contains("finished")) return false
-        val known = pkg == "com.samsung.android.app.smartcapture" || pkg == "com.google.android.apps.screenrecorder" ||
-            pkg.contains("screenrecord", true) || pkg.contains("screenrecorder", true)
-        val said = words.contains("screen record") || words.contains("recording screen") || words.contains("recording your screen") ||
-            words.contains("screen recorder")
-        // System UI's recorder (Pixel / AOSP) says so in its text.
-        return said || (known && (words.contains("record") || words.isBlank()))
-    }
+    private fun isScreenRecording(pkg: String, title: String, text: String): Boolean =
+        EventRegistry.isScreenRecorder(pkg, title, text)
 
-    private fun isClockApp(pkg: String) =
-        pkg == "com.sec.android.app.clockpackage" || pkg == "com.google.android.deskclock" || pkg.contains("clock", true)
+    private fun isClockApp(pkg: String) = EventRegistry.isClockPackage(pkg)
 
     /** Returns true when the notification was an ongoing activity the island now shows. */
     private fun handleOngoing(sbn: StatusBarNotification): Boolean {
@@ -668,19 +659,38 @@ class HaloNotificationListener : NotificationListenerService() {
                     Regex("(\\d{1,3})\\s*%").find("$text $sub")?.groupValues?.getOrNull(1)?.toIntOrNull()
                         ?.takeIf { it in 1..100 }?.div(100f)
                 } else null
+                val detailLine = listOf(if (title.isNotEmpty()) text else "", sub).filter { it.isNotEmpty() }.distinct().joinToString(" · ")
+                val resolvedProgress = textPct ?: parsedPct
+                val transferType = EventRegistry.classifyProgressTransfer(
+                    NotificationSample(
+                        packageName = pkg,
+                        category = n.category,
+                        isOngoing = sbn.isOngoing,
+                        isGroupSummary = false,
+                        hasProgressBar = true,
+                        isIndeterminate = indeterminate || resolvedProgress < 0f,
+                        progress = resolvedProgress,
+                        isPaused = sayPaused,
+                        isDone = false,
+                        title = title,
+                        text = detailLine,
+                        actionTitles = actionTitles,
+                    ),
+                )
                 IslandStore.upsertTransfer(
                     TransferInfo(
                         key = transferKey,
                         title = title.ifEmpty { text.ifEmpty { "Working" } },
                         appName = appName(pkg),
                         icon = appIcon(pkg),
-                        progress = textPct ?: parsedPct,
+                        progress = resolvedProgress,
                         contentIntent = n.contentIntent,
-                        detail = listOf(if (title.isNotEmpty()) text else "", sub).filter { it.isNotEmpty() }.distinct().joinToString(" · "),
+                        detail = detailLine,
                         paused = sayPaused,
                         actions = n.actions?.filter { it.actionIntent != null && !it.title.isNullOrBlank() }?.take(3)?.map { it.title.toString() to it.actionIntent }.orEmpty(),
                         packageName = pkg,
                         siphonId = siphonId,
+                        eventType = transferType,
                     ),
                 )
                 if (pkg == SiphonLink.PACKAGE) HaloService.instance?.nudgeSiphonSync()
@@ -694,8 +704,7 @@ class HaloNotificationListener : NotificationListenerService() {
             }
         }
 
-        // Unknown apps without a progress bar: only match live delivery/ride if explicitly stating order/driver/rider/courier.
-        if (!knownLiveApp && tryLiveStatus()) return true
+        // Unknown apps never guess delivery or ride status.
         return false
     }
 

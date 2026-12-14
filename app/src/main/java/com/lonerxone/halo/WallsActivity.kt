@@ -1335,7 +1335,7 @@ class WallsActivity : Activity() {
                         if (finalResult?.ok == true) {
                             releasePreviewResources()
                             HaloService.instance?.reloadPrefs()
-                            if (island) IslandStore.showPop("Live wallpaper", "$usedLabel set", Colors.GREEN, R.drawable.ic_play, 2_400L, kind = "saved")
+                            if (island) IslandStore.showPop("Live wallpaper", "$usedLabel set", Colors.GREEN, R.drawable.ic_play, 2_400L, kind = "saved", eventType = HaloEventType.SAVED)
                             setResult(RESULT_OK)
                             finish()
                         } else {
@@ -1422,7 +1422,7 @@ class WallsActivity : Activity() {
                     if (isDestroyed) return@post
                     if (res.ok) {
                         HaloService.instance?.reloadPrefs()
-                        if (island) IslandStore.showPop("Wallpaper", "Set", Colors.GREEN, R.drawable.ic_image, 2_200L, kind = "saved")
+                        if (island) IslandStore.showPop("Wallpaper", "Set", Colors.GREEN, R.drawable.ic_image, 2_200L, kind = "saved", eventType = HaloEventType.SAVED)
                         setResult(RESULT_OK)
                         finish()
                     } else {

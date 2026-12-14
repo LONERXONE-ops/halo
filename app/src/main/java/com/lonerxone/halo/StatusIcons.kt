@@ -17,51 +17,17 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * Unified set of compact pill status icons drawn on a single 24x24 vector grid
+ * Animated 16dp..18dp compact status icon drawn cleanly on a unified 24x24 grid
  * with identical stroke weight (2.0u), rounded caps and joins, consistent 2.5u
  * padding, and Halo's colour tokens. Zero emojis, zero mixed styles, zero per-frame
  * allocations.
- */
-enum class StatusIconKind {
-    CHARGING,
-    BATTERY_FULL,
-    BATTERY_LOW,
-    CONNECTED,
-    DISCONNECTED,
-    HOTSPOT,
-    WIFI_ON,
-    WIFI_OFF,
-    DOWNLOADING,
-    UPLOADING,
-    INSTALLING,
-    PREPARING,
-    DELETING,
-    MOVING,
-    COPIED,
-    SAVED,
-    DONE,
-    FAILED,
-    SCAN,
-    RECORDING,
-    PAUSED,
-    RINGING,
-    SILENT,
-    VIBRATE,
-    FLASHLIGHT,
-    DELIVERY,
-    RIDE,
-    NEUTRAL,
-}
-
-/**
- * Animated 16dp..18dp compact status icon drawn cleanly on a unified 24x24 grid.
  *
  * Lifecycle guarantees:
  * - Plays a quick elastic pop-in bounce on arrival, then runs its signature animation.
  * - Switching to a new [StatusIconKind] via [setKind] cancels the previous animation and
- *   resets all phase/progress values cleanly (or morphs smoothly when [morphTo] is used).
- * - Automatically pauses all frame callbacks whenever hidden, detached, screen-off,
- *   in low-power mode, or when system animations are disabled.
+ *   resets all phase/progress/transform values cleanly (or morphs smoothly when [morphTo] is used).
+ * - Automatically pauses all frame callbacks whenever hidden, detached, window-hidden,
+ *   screen-off, in low-power mode, or when system animations are disabled.
  */
 class StatusIconView(context: Context) : View(context) {
     private var kind: StatusIconKind = StatusIconKind.NEUTRAL
@@ -115,6 +81,22 @@ class StatusIconView(context: Context) : View(context) {
         scheduleNextFrame()
     }
 
+    /** Cancels any running frame loop or view property animation and resets transform state cleanly. */
+    fun cancelAndReset() {
+        removeCallbacks(frameTick)
+        animate().cancel()
+        running = false
+        prevKind = null
+        morphProgress = 1f
+        morphStartMs = 0L
+        scaleX = 1f
+        scaleY = 1f
+        rotation = 0f
+        translationX = 0f
+        translationY = 0f
+        alpha = 1f
+    }
+
     /** Configures icon type, colour, and accessibility label; cancels & resets prior animation. */
     fun setKind(
         nextKind: StatusIconKind,
@@ -122,16 +104,12 @@ class StatusIconView(context: Context) : View(context) {
         description: String? = null,
         still: Boolean = false,
     ) {
-        removeCallbacks(frameTick)
-        running = false
+        cancelAndReset()
         kind = nextKind
-        prevKind = null
-        morphProgress = 1f
         primaryColor = color
         stillMode = still
         if (description != null) contentDescription = description
         startMs = SystemClock.uptimeMillis()
-        morphStartMs = 0L
         invalidate()
         syncLoop()
     }
@@ -189,16 +167,24 @@ class StatusIconView(context: Context) : View(context) {
         StatusIconKind.SCAN,
         StatusIconKind.RECORDING,
         StatusIconKind.RINGING,
+        StatusIconKind.CALL_ACTIVE,
         StatusIconKind.VIBRATE,
+        StatusIconKind.TIMER,
         StatusIconKind.FLASHLIGHT,
         StatusIconKind.DELIVERY,
         StatusIconKind.RIDE,
+        StatusIconKind.NAVIGATION,
         StatusIconKind.NEUTRAL -> true
         StatusIconKind.BATTERY_FULL,
         StatusIconKind.CONNECTED,
         StatusIconKind.DISCONNECTED,
         StatusIconKind.WIFI_ON,
         StatusIconKind.WIFI_OFF,
+        StatusIconKind.BLUETOOTH,
+        StatusIconKind.HEADPHONES,
+        StatusIconKind.DND,
+        StatusIconKind.AIRPLANE,
+        StatusIconKind.POWER_SAVER,
         StatusIconKind.COPIED,
         StatusIconKind.SAVED,
         StatusIconKind.DONE,
@@ -212,6 +198,8 @@ class StatusIconView(context: Context) : View(context) {
         StatusIconKind.FAILED -> 680L
         StatusIconKind.CONNECTED, StatusIconKind.DISCONNECTED -> 540L
         StatusIconKind.WIFI_ON, StatusIconKind.WIFI_OFF -> 620L
+        StatusIconKind.BLUETOOTH, StatusIconKind.HEADPHONES -> 540L
+        StatusIconKind.DND, StatusIconKind.AIRPLANE, StatusIconKind.POWER_SAVER -> 560L
         StatusIconKind.BATTERY_FULL -> 520L
         StatusIconKind.COPIED -> 560L
         StatusIconKind.DONE -> 520L
@@ -221,7 +209,7 @@ class StatusIconView(context: Context) : View(context) {
     }
 
     private fun shouldAnimate(): Boolean {
-        if (!animationAllowed || stillMode || !isAttachedToWindow || !isShown) return false
+        if (!animationAllowed || stillMode || !isAttachedToWindow || !isShown || windowVisibility != View.VISIBLE) return false
         val sc = animScale()
         if (sc <= 0f) return false
         if (prevKind != null && morphProgress < 1f) return true
@@ -261,6 +249,11 @@ class StatusIconView(context: Context) : View(context) {
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
+        syncLoop()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
         syncLoop()
     }
 
@@ -374,6 +367,11 @@ class StatusIconView(context: Context) : View(context) {
             StatusIconKind.HOTSPOT -> drawHotspot(canvas, color, ms, alpha)
             StatusIconKind.WIFI_ON -> drawWifi(canvas, color, ms, alpha, connected = true)
             StatusIconKind.WIFI_OFF -> drawWifi(canvas, color, ms, alpha, connected = false)
+            StatusIconKind.BLUETOOTH -> drawBluetooth(canvas, color, ms, alpha)
+            StatusIconKind.HEADPHONES -> drawHeadphones(canvas, color, ms, alpha)
+            StatusIconKind.DND -> drawDnd(canvas, color, ms, alpha)
+            StatusIconKind.AIRPLANE -> drawAirplane(canvas, color, ms, alpha)
+            StatusIconKind.POWER_SAVER -> drawPowerSaver(canvas, color, ms, alpha)
             StatusIconKind.DOWNLOADING -> drawDownloading(canvas, color, ms, alpha)
             StatusIconKind.UPLOADING -> drawUploading(canvas, color, ms, alpha)
             StatusIconKind.INSTALLING -> drawInstalling(canvas, color, ms, alpha)
@@ -388,11 +386,14 @@ class StatusIconView(context: Context) : View(context) {
             StatusIconKind.RECORDING -> drawRecording(canvas, color, ms, alpha)
             StatusIconKind.PAUSED -> drawPaused(canvas, color, alpha)
             StatusIconKind.RINGING -> drawRinging(canvas, color, ms, alpha)
+            StatusIconKind.CALL_ACTIVE -> drawCallActive(canvas, color, ms, alpha)
             StatusIconKind.SILENT -> drawSilent(canvas, color, ms, alpha)
             StatusIconKind.VIBRATE -> drawVibrate(canvas, color, ms, alpha)
+            StatusIconKind.TIMER -> drawTimer(canvas, color, ms, alpha)
             StatusIconKind.FLASHLIGHT -> drawFlashlight(canvas, color, ms, alpha)
             StatusIconKind.DELIVERY -> drawDelivery(canvas, color, ms, alpha)
             StatusIconKind.RIDE -> drawRide(canvas, color, ms, alpha)
+            StatusIconKind.NAVIGATION -> drawNavigation(canvas, color, ms, alpha)
             StatusIconKind.NEUTRAL -> drawNeutral(canvas, color, ms, alpha)
         }
     }
@@ -691,23 +692,26 @@ class StatusIconView(context: Context) : View(context) {
         c.restore()
     }
 
-    // 13. Copied: second sheet sliding out cleanly behind the front sheet
+    // 13. Copied: second sheet sliding cleanly out behind the front sheet (transparent strokes)
     private fun drawCopied(c: Canvas, color: Int, ms: Long, alpha: Float) {
         val slide = smooth((ms / 440f).coerceIn(0f, 1f))
-        setupStroke(color, alpha * (0.45f + 0.55f * slide), 2.0f)
-        // Back sheet slides out to top-left
+        val backShift = 3.2f * slide
+        // Back sheet's exposed top-left rim slides out cleanly without opaque masking
+        setupStroke(color, alpha * (0.40f + 0.50f * slide), 2.0f)
         c.save()
-        c.translate(-2.4f * slide, -2.4f * slide)
-        rect.set(7.6f, 7.2f, 17.4f, 18.6f)
-        c.drawRoundRect(rect, 2.2f, 2.2f, strokePaint)
+        c.translate(-backShift, -backShift)
+        path.reset()
+        path.moveTo(8.2f, 17.5f)
+        path.lineTo(8.2f, 8.6f)
+        path.quadTo(8.2f, 6.8f, 10.0f, 6.8f)
+        path.lineTo(16.8f, 6.8f)
+        c.drawPath(path, strokePaint)
         c.restore()
         // Front sheet slides slightly to bottom-right
-        setupFill(Color.BLACK, alpha)
-        c.save()
-        c.translate(2.0f * slide, 2.0f * slide)
-        rect.set(7.2f, 6.8f, 17.0f, 18.2f)
-        c.drawRoundRect(rect, 2.2f, 2.2f, fillPaint)
         setupStroke(color, alpha, 2.0f)
+        c.save()
+        c.translate(1.4f * slide, 1.4f * slide)
+        rect.set(7.8f, 7.2f, 17.8f, 18.8f)
         c.drawRoundRect(rect, 2.2f, 2.2f, strokePaint)
         c.restore()
     }
@@ -932,7 +936,151 @@ class StatusIconView(context: Context) : View(context) {
         c.restore()
     }
 
-    // 26. Neutral: soft rounded ring with gentle pulse for unknown/generic events
+    // 26. Bluetooth: crisp rune with subtle pulse on toggle
+    private fun drawBluetooth(c: Canvas, color: Int, ms: Long, alpha: Float) {
+        val u = (ms / 500f).coerceIn(0f, 1f)
+        val sc = 1f + 0.12f * sin(u * PI.toFloat()) * (1f - u)
+        setupStroke(color, alpha, 2.0f)
+        c.save()
+        c.scale(sc, sc, 12f, 12f)
+        path.reset()
+        path.moveTo(7.2f, 7.5f)
+        path.lineTo(16.8f, 16.5f)
+        path.lineTo(12.0f, 20.6f)
+        path.lineTo(12.0f, 3.4f)
+        path.lineTo(16.8f, 7.5f)
+        path.lineTo(7.2f, 16.5f)
+        c.drawPath(path, strokePaint)
+        c.restore()
+    }
+
+    // 27. Headphones / Earbuds: rounded headband and cups with small pop
+    private fun drawHeadphones(c: Canvas, color: Int, ms: Long, alpha: Float) {
+        val u = (ms / 480f).coerceIn(0f, 1f)
+        val sc = 1f + 0.12f * sin(u * PI.toFloat()) * (1f - u)
+        setupStroke(color, alpha, 2.0f)
+        c.save()
+        c.scale(sc, sc, 12f, 12f)
+        rect.set(4.5f, 4.5f, 19.5f, 19.5f)
+        c.drawArc(rect, 180f, 180f, false, strokePaint)
+        rect.set(3.6f, 12.2f, 7.4f, 18.8f)
+        c.drawRoundRect(rect, 1.8f, 1.8f, strokePaint)
+        rect.set(16.6f, 12.2f, 20.4f, 18.8f)
+        c.drawRoundRect(rect, 1.8f, 1.8f, strokePaint)
+        c.restore()
+    }
+
+    // 28. Do Not Disturb: crescent moon rocking gently into place
+    private fun drawDnd(c: Canvas, color: Int, ms: Long, alpha: Float) {
+        val u = (ms / 520f).coerceIn(0f, 1f)
+        val rock = -28f * (1f - smooth(u)) + sin(u * PI.toFloat() * 2f) * 6f * (1f - u)
+        setupStroke(color, alpha, 2.0f)
+        c.save()
+        c.rotate(rock, 12f, 12f)
+        path.reset()
+        path.moveTo(18.5f, 14.2f)
+        path.cubicTo(17.1f, 17.6f, 13.6f, 19.8f, 9.8f, 19.0f)
+        path.cubicTo(6.0f, 18.2f, 3.8f, 14.6f, 4.6f, 10.8f)
+        path.cubicTo(5.3f, 7.3f, 8.2f, 4.9f, 11.7f, 4.6f)
+        path.cubicTo(9.8f, 7.2f, 10.2f, 10.8f, 12.6f, 12.8f)
+        path.cubicTo(14.3f, 14.2f, 16.5f, 14.7f, 18.5f, 14.2f)
+        path.close()
+        c.drawPath(path, strokePaint)
+        c.restore()
+    }
+
+    // 29. Airplane: crisp minimal jet gliding gently diagonally
+    private fun drawAirplane(c: Canvas, color: Int, ms: Long, alpha: Float) {
+        val u = smooth((ms / 480f).coerceIn(0f, 1f))
+        val shift = (1f - u) * 3.0f
+        setupStroke(color, alpha, 2.0f)
+        c.save()
+        c.translate(-shift, shift)
+        path.reset()
+        path.moveTo(4.2f, 19.4f)
+        path.lineTo(19.6f, 4.4f)
+        path.moveTo(13.2f, 10.8f)
+        path.lineTo(6.0f, 6.4f)
+        path.moveTo(13.2f, 10.8f)
+        path.lineTo(17.6f, 18.0f)
+        path.moveTo(7.4f, 16.2f)
+        path.lineTo(4.4f, 15.2f)
+        path.moveTo(7.4f, 16.2f)
+        path.lineTo(8.4f, 19.2f)
+        c.drawPath(path, strokePaint)
+        c.restore()
+    }
+
+    // 30. Power saving: crisp leaf swaying gently
+    private fun drawPowerSaver(c: Canvas, color: Int, ms: Long, alpha: Float) {
+        val u = (ms / 520f).coerceIn(0f, 1f)
+        val sway = sin(u * PI.toFloat() * 2.5f) * 10f * (1f - u)
+        setupStroke(color, alpha, 2.0f)
+        c.save()
+        c.rotate(sway, 6f, 19f)
+        path.reset()
+        path.moveTo(5.6f, 18.6f)
+        path.cubicTo(5.4f, 10.8f, 10.4f, 5.2f, 19.0f, 5.0f)
+        path.cubicTo(18.8f, 13.6f, 13.4f, 18.6f, 5.6f, 18.6f)
+        path.close()
+        c.drawPath(path, strokePaint)
+        c.drawLine(5.6f, 18.6f, 13.2f, 11.0f, strokePaint)
+        c.restore()
+    }
+
+    // 31. Active call: crisp phone handset with gentle outward wave pulse
+    private fun drawCallActive(c: Canvas, color: Int, ms: Long, alpha: Float) {
+        val pulse = if (ms >= 9000L) 0.5f else (0.5f + 0.5f * sin(ms / 420f))
+        setupStroke(color, alpha, 2.0f)
+        path.reset()
+        path.moveTo(6.6f, 4.8f)
+        path.lineTo(9.2f, 4.8f)
+        path.lineTo(10.6f, 8.6f)
+        path.lineTo(8.6f, 10.2f)
+        path.quadTo(10.2f, 13.8f, 13.8f, 15.4f)
+        path.lineTo(15.4f, 13.4f)
+        path.lineTo(19.2f, 14.8f)
+        path.lineTo(19.2f, 17.4f)
+        path.quadTo(19.2f, 19.6f, 16.8f, 19.4f)
+        path.cubicTo(10.2f, 18.8f, 5.2f, 13.8f, 4.6f, 7.2f)
+        path.quadTo(4.4f, 4.8f, 6.6f, 4.8f)
+        path.close()
+        c.drawPath(path, strokePaint)
+        // Subtle outgoing voice arcs
+        setupStroke(color, alpha * (0.28f + 0.52f * pulse), 1.8f)
+        rect.set(11.6f, 3.8f, 19.6f, 11.8f)
+        c.drawArc(rect, -80f, 70f, false, strokePaint)
+    }
+
+    // 32. Timer: circular dial with sweeping hand
+    private fun drawTimer(c: Canvas, color: Int, ms: Long, alpha: Float) {
+        val angle = if (ms >= 9000L) 45f else ((ms % 2400L) / 2400f) * 360f
+        setupStroke(color, alpha, 2.0f)
+        c.drawLine(9.8f, 3.2f, 14.2f, 3.2f, strokePaint)
+        c.drawCircle(12f, 13.0f, 7.4f, strokePaint)
+        c.save()
+        c.rotate(angle, 12f, 13.0f)
+        c.drawLine(12f, 13.0f, 12f, 8.2f, strokePaint)
+        c.restore()
+    }
+
+    // 33. Navigation: crisp directional arrow gliding subtly forward
+    private fun drawNavigation(c: Canvas, color: Int, ms: Long, alpha: Float) {
+        val glide = if (ms >= 9000L) 0f else sin(ms / 360f) * 1.1f
+        setupStroke(color, alpha, 2.0f)
+        c.save()
+        c.translate(0f, -glide)
+        path.reset()
+        path.moveTo(12f, 4.2f)
+        path.lineTo(18.6f, 19.2f)
+        path.lineTo(12f, 15.8f)
+        path.lineTo(5.4f, 19.2f)
+        path.close()
+        c.drawPath(path, strokePaint)
+        c.restore()
+    }
+
+    // 34. Neutral: soft rounded ring with gentle pulse for unknown/generic events
     private fun drawNeutral(c: Canvas, color: Int, ms: Long, alpha: Float) {
         val pulse = if (ms >= 9000L) 0.5f else (0.5f + 0.5f * sin(ms / 520f))
         setupStroke(color, alpha * (0.45f + 0.45f * pulse), 2.0f)
@@ -946,6 +1094,7 @@ class StatusIconView(context: Context) : View(context) {
             StatusIconKind.CHARGING,
             StatusIconKind.BATTERY_FULL,
             StatusIconKind.CONNECTED,
+            StatusIconKind.CALL_ACTIVE,
             StatusIconKind.SAVED,
             StatusIconKind.DONE,
             StatusIconKind.UPLOADING -> Colors.GREEN
@@ -955,8 +1104,13 @@ class StatusIconView(context: Context) : View(context) {
             StatusIconKind.RECORDING,
             StatusIconKind.SILENT -> Colors.RED
             StatusIconKind.HOTSPOT,
-            StatusIconKind.WIFI_ON -> Colors.BLUE
-            StatusIconKind.VIBRATE -> Colors.PURPLE
+            StatusIconKind.WIFI_ON,
+            StatusIconKind.BLUETOOTH -> Colors.BLUE
+            StatusIconKind.VIBRATE,
+            StatusIconKind.DND -> Colors.PURPLE
+            StatusIconKind.AIRPLANE,
+            StatusIconKind.TIMER -> Colors.ORANGE
+            StatusIconKind.POWER_SAVER -> Colors.YELLOW
             StatusIconKind.DISCONNECTED,
             StatusIconKind.WIFI_OFF,
             StatusIconKind.PAUSED -> Colors.SILVER

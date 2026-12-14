@@ -83,6 +83,8 @@ data class Pop(
     val durationMs: Long,
     /** Tapping grows it into a card (used by charging). */
     val kind: String = "",
+    /** Authoritative event type mapped in [EventRegistry]. Defaults to [HaloEventType.UNKNOWN]. */
+    val eventType: HaloEventType = HaloEventType.UNKNOWN,
 )
 
 /**
@@ -193,6 +195,8 @@ data class TransferInfo(
     val bridgeSynced: Boolean = false,
     /** Stable SIPHON download id when linked via bridge. */
     val siphonId: String = "",
+    /** Authoritative transfer event type classified by [EventRegistry]. */
+    val eventType: HaloEventType = HaloEventType.UNKNOWN,
 )
 
 /** A one-time code (OTP) found in a message, ready to copy from the island. */
@@ -562,6 +566,7 @@ object IslandStore {
                         packageName = SiphonLink.PACKAGE,
                         bridgeSynced = true,
                         siphonId = d.id,
+                        eventType = HaloEventType.DONE,
                     )
                     finishTransfer(key)
                     changed = true
@@ -585,6 +590,7 @@ object IslandStore {
                 packageName = SiphonLink.PACKAGE,
                 bridgeSynced = true,
                 siphonId = d.id,
+                eventType = if (d.status.startsWith("PAUSED")) HaloEventType.PAUSED else HaloEventType.DOWNLOAD,
             )
             if (prev != next) {
                 transferMap[key] = next
@@ -721,14 +727,22 @@ object IslandStore {
             pop = null
             handler.removeCallbacks(clearPop)
             dispatch()
-            handler.postDelayed({ showPop(title, "Halo", Colors.INK, R.drawable.ic_check, 3_500L, kind) }, 520L)
+            handler.postDelayed({ showPop(title, "Halo", Colors.INK, R.drawable.ic_check, 3_500L, kind, HaloEventType.DONE) }, 520L)
             return
         }
-        showPop(title, "Halo", Colors.INK, R.drawable.ic_check, 3_500L, kind)
+        showPop(title, "Halo", Colors.INK, R.drawable.ic_check, 3_500L, kind, HaloEventType.DONE)
     }
 
-    fun showPop(title: String, value: String, accent: Int, icon: Int, durationMs: Long, kind: String = "") {
-        pop = Pop(nextId(), title, value, accent, icon, durationMs, kind)
+    fun showPop(
+        title: String,
+        value: String,
+        accent: Int,
+        icon: Int,
+        durationMs: Long,
+        kind: String = "",
+        eventType: HaloEventType = HaloEventType.UNKNOWN,
+    ) {
+        pop = Pop(nextId(), title, value, accent, icon, durationMs, kind, eventType)
         handler.removeCallbacks(clearPop)
         handler.postDelayed(clearPop, durationMs)
         dispatch()

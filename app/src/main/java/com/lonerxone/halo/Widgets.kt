@@ -67,7 +67,7 @@ class WaveformView(context: Context) : View(context) {
             canvas.drawRoundRect(bar, r, r, paint)
         }
         val settling = (0 until n).any { kotlin.math.abs(shown[it] - lows[it]) > 0.01f }
-        if ((playing && !still || settling) && isShown) postInvalidateOnAnimation()
+        if ((playing && !still || settling) && isShown && windowVisibility == View.VISIBLE) postInvalidateOnAnimation()
     }
 }
 
@@ -478,25 +478,54 @@ class PulseView(context: Context) : View(context) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private var anim: android.animation.ValueAnimator? = null
     private var phase = 0f
+    private var animationAllowed = true
+
+    fun setAnimationAllowed(allowed: Boolean) {
+        if (animationAllowed == allowed) return
+        animationAllowed = allowed
+        syncAnim()
+    }
+
+    private fun syncAnim() {
+        val want = animationAllowed && isAttachedToWindow && isShown && windowVisibility == View.VISIBLE
+        if (want) {
+            if (anim == null) {
+                anim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 1800L
+                    repeatCount = android.animation.ValueAnimator.INFINITE
+                    interpolator = android.view.animation.LinearInterpolator()
+                    addUpdateListener {
+                        phase = it.animatedValue as Float
+                        invalidate()
+                    }
+                    start()
+                }
+            }
+        } else {
+            anim?.cancel()
+            anim = null
+        }
+    }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        anim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 1800L
-            repeatCount = android.animation.ValueAnimator.INFINITE
-            interpolator = android.view.animation.LinearInterpolator()
-            addUpdateListener {
-                phase = it.animatedValue as Float
-                invalidate()
-            }
-            start()
-        }
+        syncAnim()
     }
 
     override fun onDetachedFromWindow() {
         anim?.cancel()
         anim = null
         super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        syncAnim()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        syncAnim()
     }
 
     override fun onDraw(c: Canvas) {
@@ -713,7 +742,7 @@ class AmbientWave(context: Context) : View(context) {
             p.shader = shaders!![layer]
             c.drawPath(path, p)
         }
-        if ((playing || moving) && isShown) postInvalidateOnAnimation() else lastT = 0L
+        if ((playing || moving) && isShown && windowVisibility == View.VISIBLE) postInvalidateOnAnimation() else lastT = 0L
     }
 }
 
@@ -1231,7 +1260,7 @@ class MultiTransferGlyph(context: Context) : View(context) {
             }
         }
 
-        if (!still && isShown) postInvalidateOnAnimation()
+        if (!still && isShown && windowVisibility == View.VISIBLE) postInvalidateOnAnimation()
     }
 }
 
@@ -1545,7 +1574,7 @@ class SiphonRadarView(context: Context) : View(context) {
             c.drawCircle(cx, cy, size * 0.125f * breath, fillPaint)
         }
 
-        if (!still && isShown) postInvalidateOnAnimation()
+        if (!still && isShown && windowVisibility == View.VISIBLE) postInvalidateOnAnimation()
     }
 }
 

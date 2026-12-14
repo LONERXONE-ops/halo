@@ -22,6 +22,8 @@ jobs:
           gradle-version: '8.11.1'
       - name: Restore signing key
         run: base64 -d app/halo.keystore.b64 > app/halo.keystore || true
+      - name: Unit tests
+        run: gradle :app:testDebugUnitTest --no-daemon
       - name: Lint
         run: gradle :app:lintDebug --no-daemon || true
       - name: Publish report

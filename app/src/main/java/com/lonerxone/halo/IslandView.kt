@@ -258,7 +258,24 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (screenActive == active) return
         screenActive = active
         syncLiveMediaPlayback()
-        syncStatusIconActivity()
+        syncAllAnimations()
+        if (!active) {
+            removeCallbacks(ticker)
+            removeCallbacks(timerTick)
+            Beat.ensure(context, false)
+        } else {
+            if (needsTicker()) {
+                removeCallbacks(ticker)
+                postDelayed(ticker, 250L)
+            }
+            if (content is Content.Timer && mode != Mode.HIDDEN && mode != Mode.IDLE) {
+                removeCallbacks(timerTick)
+                post(timerTick)
+            }
+            if (content is Content.Music && mode != Mode.PANEL && mode != Mode.HIDDEN) {
+                Beat.ensure(context, (content as Content.Music).info.playing && !lowPower)
+            }
+        }
     }
 
     fun setBackdrops(island: LoadedBackdrop?, panel: LoadedBackdrop?) {
@@ -467,7 +484,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             wantIslandGif -> islandAnim ?: panelAnim
             else -> null
         }
-        syncStatusIconActivity()
+        syncAllAnimations()
         islandAnim?.let { a ->
             if (a === activeGif) {
                 if (!a.isRunning) a.start()
@@ -722,6 +739,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var compactStatusIcon: StatusIconView? = null
     private var compactRightIcon: StatusIconView? = null
     private val activeStatusIcons = ArrayList<StatusIconView>(4)
+    private val activePulseViews = ArrayList<PulseView>(2)
+    private val activeEventAnimators = ArrayList<android.animation.Animator>(8)
     private var transferActions: View? = null
     private var percentText: TextView? = null
     private var elapsedText: TextView? = null
@@ -1025,7 +1044,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             (c is Content.Popup && c.pop.kind == "charge")
 
     private fun needsTicker() =
-        mode != Mode.HIDDEN && (mode == Mode.EXPANDED || mode == Mode.PANEL || content is Content.Call || content is Content.Timer || content is Content.Rec)
+        screenActive && mode != Mode.HIDDEN && mode != Mode.IDLE &&
+            (mode == Mode.EXPANDED || mode == Mode.PANEL || content is Content.Call || content is Content.Timer || content is Content.Rec)
 
     private fun desiredMode(): Mode {
         if (hidden) return Mode.HIDDEN
@@ -1065,10 +1085,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             is Content.Lock -> "lock:" + c.unlocked
             is Content.Call -> "c:" + c.call.key + ":" + c.call.ringing + ":" + c.call.name + ":" + c.call.connecting
             is Content.Timer -> "t:" + c.timer.key + ":" + (c.timer.anchor == 0L) + ":" + c.timer.actions.size
-            // Single vs multi download layout keys: progress and per-file completions animate in place.
+            // Single vs multi download layout keys: progress and status morphs animate in place.
             is Content.Transfer -> if (c.transfers.size <= 1) {
                 val t = c.transfer
-                "d:1:" + t.key + ":" + (t.paused && !t.done) + ":" + kindIcon(t) + ":" + t.actions.joinToString { it.first }
+                "d:1:" + t.key + ":" + (t.paused && !t.done) + ":" + t.actions.joinToString { it.first }
             } else {
                 "d:m:" + c.transfers.joinToString(",") { it.key + ":" + (it.paused && !it.done) }
             }
@@ -1112,10 +1132,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         multiGlyph = null
         compactTransferPct = null
         compactTransferCount = null
+        jiggling?.cancel()
+        jiggling = null
+        translationX = 0f
+        for (i in 0 until activeEventAnimators.size) activeEventAnimators[i].cancel()
+        activeEventAnimators.clear()
         compactStatusIcon = null
         compactRightIcon = null
-        for (i in 0 until activeStatusIcons.size) activeStatusIcons[i].setAnimationAllowed(false)
+        for (i in 0 until activeStatusIcons.size) {
+            activeStatusIcons[i].setAnimationAllowed(false)
+            activeStatusIcons[i].cancelAndReset()
+        }
         activeStatusIcons.clear()
+        for (i in 0 until activePulseViews.size) activePulseViews[i].setAnimationAllowed(false)
+        activePulseViews.clear()
         transferActions = null
         transferBar = null
         transferCardRing = null
@@ -1282,6 +1312,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
         Debug.island = "mode ${m.name.lowercase()}"
+        syncAllAnimations()
         updateProgress()
         updateTimer()
         updateClock()
@@ -1358,6 +1389,19 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     if (t.done) {
                         finishTransferMorph()
                     } else {
+                        val dispType = EventRegistry.transferDisplayType(t.eventType, t.paused, false)
+                        val spec = EventRegistry.specFor(dispType)
+                        compactStatusIcon?.morphTo(spec.icon, spec.color, spec.label)
+                        transferStatus?.let { st ->
+                            if (st.text != spec.label) {
+                                st.text = spec.label
+                                st.setTextColor(when (dispType) {
+                                    HaloEventType.PAUSED -> Colors.ORANGE
+                                    HaloEventType.GALLERY_DELETE -> Colors.RED
+                                    else -> white70
+                                })
+                            }
+                        }
                         transferRing?.progress = p
                         transferCardRing?.progress = p
                         transferBar?.active = !t.paused && !t.done
@@ -3475,29 +3519,81 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     // Compact content
     // =====================================================================
 
-    private fun syncStatusIconActivity() {
-        val allowed = screenActive && mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower
+    private fun syncAllAnimations() {
+        val visible = screenActive && mode != Mode.IDLE && mode != Mode.HIDDEN
+        val allowed = visible && !lowPower
         for (i in 0 until activeStatusIcons.size) {
             activeStatusIcons[i].setAnimationAllowed(allowed)
         }
+        for (i in 0 until activePulseViews.size) {
+            activePulseViews[i].setAnimationAllowed(allowed)
+        }
+        if (!visible) {
+            jiggling?.cancel()
+            jiggling = null
+            translationX = 0f
+            for (i in 0 until activeEventAnimators.size) activeEventAnimators[i].cancel()
+            activeEventAnimators.clear()
+            recPulse?.pause()
+            alarmShake?.pause()
+            wave?.still = true
+            ambient?.playing = false
+            multiGlyph?.still = true
+            multiCardGlyph?.still = true
+        } else {
+            recPulse?.let { if (it.isPaused && allowed) it.resume() }
+            alarmShake?.let { if (it.isPaused && allowed) it.resume() }
+            wave?.still = !allowed
+            (content as? Content.Music)?.info?.let { m ->
+                ambient?.playing = m.playing && allowed
+            }
+            val stillGlyph = !allowed || animScale() <= 0f
+            multiGlyph?.still = stillGlyph
+            multiCardGlyph?.still = stillGlyph
+        }
     }
 
-    /** Creates a unified 16dp..18dp animated vector status icon with accessibility text and lifecycle tracking. */
-    private fun statusIcon(
-        kind: StatusIconKind,
-        color: Int = StatusIconView.defaultColorFor(kind),
-        description: String,
-        sizeDp: Int = 17,
-    ): StatusIconView = StatusIconView(context).apply {
-        setKind(kind, color, description, still = lowPower)
+    private fun trackAnim(a: android.animation.Animator) {
+        activeEventAnimators.add(a)
+        a.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                activeEventAnimators.remove(animation)
+            }
+            override fun onAnimationCancel(animation: android.animation.Animator) {
+                activeEventAnimators.remove(animation)
+            }
+        })
+    }
+
+    private fun trackedPulse(color: Int, strength: Float): PulseView = PulseView(context).apply {
+        this.color = color
+        this.strength = strength
         setAnimationAllowed(screenActive && mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower)
-        layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
-        activeStatusIcons.add(this)
+        activePulseViews.add(this)
+    }
+
+    /** Creates the single registered compact icon for [type] directly from [EventRegistry]. */
+    private fun eventIcon(
+        type: HaloEventType,
+        colorOverride: Int = 0,
+        descriptionOverride: String? = null,
+        sizeDp: Int = 18,
+    ): StatusIconView {
+        val spec = EventRegistry.specFor(type)
+        val col = if (colorOverride != 0) colorOverride else spec.color
+        val desc = descriptionOverride?.takeIf { it.isNotBlank() } ?: spec.label
+        val still = lowPower || spec.animation == StatusAnimation.STILL
+        return StatusIconView(context).apply {
+            setKind(spec.icon, col, desc, still = still)
+            setAnimationAllowed(screenActive && mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+            activeStatusIcons.add(this)
+        }
     }
 
     private fun compactTorch(): Sides = Sides(
-        statusIcon(StatusIconKind.FLASHLIGHT, Colors.INK, "Flashlight on", 18),
-        statusIcon(StatusIconKind.DONE, Colors.GREEN, "On", 16),
+        eventIcon(HaloEventType.FLASHLIGHT_ON, Colors.INK, "Flashlight on", 18),
+        eventIcon(HaloEventType.DONE, Colors.GREEN, "On", 16),
         dp(18),
         dp(16),
         dp(16),
@@ -3542,85 +3638,69 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         val accent = if (pop.accent == 0) Colors.INK else pop.accent
         val pct = pop.value.removeSuffix("%").toIntOrNull()
-        val fullDesc = listOf(pop.title, pop.value).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Status" }
+        val fullDesc = listOf(pop.title, pop.value).filter { it.isNotBlank() }.joinToString(" ").ifBlank { EventRegistry.specFor(pop.eventType).label }
         fun numericText(t: String, c: Int) = text(12.5f, c, true).apply {
             text = t
             fontFeatureSettings = "tnum"
         }
 
-        when (pop.kind) {
-            "charge" -> {
-                val left = statusIcon(StatusIconKind.CHARGING, Colors.GREEN, fullDesc, 18)
+        when (pop.eventType) {
+            HaloEventType.CHARGING -> {
+                val left = eventIcon(HaloEventType.CHARGING, Colors.GREEN, fullDesc, 18)
                 val right = numericText(if (pct != null) "$pct%" else "", Colors.GREEN)
                 if (pct != null) fill(pct / 100f, delay = 140L, ms = 520L) { right.text = "${(it * 100).toInt()}%" }
                 return Sides(left, right, dp(18))
             }
-            "battery" -> {
-                val isFull = pop.icon == R.drawable.ic_battery_full || (pct != null && pct >= 100)
-                val kind = if (isFull) StatusIconKind.BATTERY_FULL else StatusIconKind.BATTERY_LOW
-                val col = if (isFull) Colors.GREEN else accent
-                val left = statusIcon(kind, col, fullDesc, 18)
+            HaloEventType.BATTERY_FULL, HaloEventType.BATTERY_LOW -> {
+                val col = if (pop.eventType == HaloEventType.BATTERY_FULL) Colors.GREEN else accent
+                val left = eventIcon(pop.eventType, col, fullDesc, 18)
                 val right = numericText(if (pct != null) "$pct%" else "100%", col)
                 return Sides(left, right, dp(18))
             }
-            "ringer" -> {
-                val kind = when (pop.icon) {
-                    R.drawable.ic_bell_off -> StatusIconKind.SILENT
-                    R.drawable.ic_vibrate -> StatusIconKind.VIBRATE
-                    else -> StatusIconKind.RINGING
-                }
-                val left = statusIcon(kind, accent, fullDesc, 18)
-                if (kind == StatusIconKind.VIBRATE) {
+            HaloEventType.RINGER_NORMAL, HaloEventType.RINGER_SILENT, HaloEventType.RINGER_VIBRATE -> {
+                val left = eventIcon(pop.eventType, accent, fullDesc, 18)
+                if (pop.eventType == HaloEventType.RINGER_VIBRATE) {
                     jiggle(dpf(2.5f), 8, 460L)
                     if (hapticsEnabled) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                } else if (kind == StatusIconKind.RINGING) {
+                } else if (pop.eventType == HaloEventType.RINGER_NORMAL) {
                     jiggle(dpf(3f), 5, 520L)
                 }
                 return Sides(left, null, dp(18))
             }
-            "device" -> {
-                val connected = pop.title == "Connected"
-                val left = icon(if (pop.icon != 0) pop.icon else R.drawable.ic_bluetooth, accent).apply {
-                    contentDescription = fullDesc
-                }
-                val right = statusIcon(
-                    if (connected) StatusIconKind.CONNECTED else StatusIconKind.DISCONNECTED,
-                    if (connected) Colors.GREEN else Colors.SILVER,
-                    fullDesc,
-                    18,
-                )
-                return Sides(left, right, dp(17), dp(18), dp(18))
+            HaloEventType.DEVICE_CONNECTED, HaloEventType.DEVICE_DISCONNECTED -> {
+                val connected = pop.eventType == HaloEventType.DEVICE_CONNECTED
+                val left = eventIcon(if (connected) HaloEventType.BLUETOOTH_ON else HaloEventType.BLUETOOTH_OFF, accent, fullDesc, 18)
+                val right = eventIcon(pop.eventType, 0, fullDesc, 17)
+                return Sides(left, right, dp(18), dp(17), dp(17))
             }
-            "wifi" -> {
-                val up = pop.value == "Connected"
-                val left = statusIcon(if (up) StatusIconKind.WIFI_ON else StatusIconKind.WIFI_OFF, accent, fullDesc, 18)
-                val right = statusIcon(
-                    if (up) StatusIconKind.CONNECTED else StatusIconKind.DISCONNECTED,
-                    if (up) Colors.GREEN else Colors.SILVER,
+            HaloEventType.WIFI_CONNECTED, HaloEventType.WIFI_DISCONNECTED -> {
+                val up = pop.eventType == HaloEventType.WIFI_CONNECTED
+                val left = eventIcon(pop.eventType, accent, fullDesc, 18)
+                val right = eventIcon(
+                    if (up) HaloEventType.DEVICE_CONNECTED else HaloEventType.DEVICE_DISCONNECTED,
+                    0,
                     fullDesc,
                     17,
                 )
                 return Sides(left, right, dp(18), dp(17), dp(17))
             }
-            "toggle" -> {
-                val left: View = if (pop.icon == R.drawable.ic_hotspot) {
-                    statusIcon(StatusIconKind.HOTSPOT, accent, fullDesc, 18)
-                } else {
-                    icon(if (pop.icon != 0) pop.icon else R.drawable.ic_info, accent).apply { contentDescription = fullDesc }
-                }
+            HaloEventType.HOTSPOT_ON, HaloEventType.HOTSPOT_OFF,
+            HaloEventType.BLUETOOTH_ON, HaloEventType.BLUETOOTH_OFF,
+            HaloEventType.DND_ON, HaloEventType.DND_OFF,
+            HaloEventType.AIRPLANE_ON, HaloEventType.AIRPLANE_OFF,
+            HaloEventType.POWER_SAVER_ON, HaloEventType.POWER_SAVER_OFF -> {
+                val left = eventIcon(pop.eventType, accent, fullDesc, 18)
                 val sw = MiniSwitch(context).apply {
                     color = accent
                     contentDescription = fullDesc
                     val on = pop.value.equals("On", true)
                     setOn(!on, animate = false)
-                    postDelayed({ setOn(on, animate = true) }, 240L)
+                    postDelayed({ if (isAttachedToWindow) setOn(on, animate = true) }, 240L)
                 }
                 return Sides(left, sw, dp(18))
             }
-            "buds" -> {
-                val left = icon(if (pop.icon != 0) pop.icon else R.drawable.ic_headphones, accent).apply {
-                    contentDescription = fullDesc
-                }
+            HaloEventType.BUDS_BATTERY -> {
+                val left = eventIcon(HaloEventType.BUDS_BATTERY, accent, fullDesc, 18)
                 val col = if (pct != null && pct <= 20) Colors.RED else Color.WHITE
                 val right = hRow().apply {
                     addView(numericText(pop.value, col))
@@ -3630,36 +3710,19 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }
                 return Sides(left, right, dp(18))
             }
-            "saved" -> {
-                val left = statusIcon(StatusIconKind.SAVED, Colors.GREEN, fullDesc, 18)
-                return Sides(left, null, dp(18))
-            }
-            "copied" -> {
-                val left = statusIcon(StatusIconKind.COPIED, Colors.INK, fullDesc, 18)
-                val right = statusIcon(StatusIconKind.DONE, Colors.GREEN, "Copied", 16)
+            HaloEventType.COPIED -> {
+                val left = eventIcon(HaloEventType.COPIED, Colors.INK, fullDesc, 18)
+                val right = eventIcon(HaloEventType.DONE, Colors.GREEN, "Copied", 16)
                 return Sides(left, right, dp(18), dp(16), dp(16))
             }
-            "failed" -> {
-                val left = statusIcon(StatusIconKind.FAILED, Colors.RED, fullDesc, 18)
-                return Sides(left, null, dp(18))
-            }
-            "preparing" -> {
-                val left = statusIcon(StatusIconKind.PREPARING, accent, fullDesc, 18)
-                return Sides(left, null, dp(18))
-            }
-            "done", "ready" -> {
-                val left = statusIcon(StatusIconKind.DONE, if (accent == Colors.INK) Colors.GREEN else accent, fullDesc, 18)
+            HaloEventType.SAVED, HaloEventType.DONE, HaloEventType.FAILED, HaloEventType.PREPARING -> {
+                val left = eventIcon(pop.eventType, if (pop.eventType == HaloEventType.PREPARING) accent else 0, fullDesc, 18)
                 return Sides(left, null, dp(18))
             }
             else -> {
-                // Unknown or generic event: show neutral icon (plus numeric/version token if purely numeric),
+                // Unknown or generic event: strictly show the neutral registry icon (plus numeric token if purely numeric),
                 // never a truncated word and never guessing delivery, call, or download.
-                val leftKind = when {
-                    pop.icon == R.drawable.ic_check -> StatusIconKind.DONE
-                    pop.icon == R.drawable.ic_close -> StatusIconKind.FAILED
-                    else -> StatusIconKind.NEUTRAL
-                }
-                val left = statusIcon(leftKind, accent, fullDesc, 18)
+                val left = eventIcon(HaloEventType.UNKNOWN, accent, fullDesc, 18)
                 val numericVal = pop.value.takeIf { Regex("^[vV]?\\d[\\d.:%\\s]*$").matches(it.trim()) }
                 val right = numericVal?.let { numericText(it, accent) }
                 return Sides(left, right, dp(18))
@@ -3669,121 +3732,60 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     /** Runs a 0..1 value over [ms] after [delay] with an eased stop (for fills and ticks). */
     private fun fill(to: Float, delay: Long = 240L, ms: Long = 620L, set: (Float) -> Unit) {
+        if (animScale() <= 0f || lowPower) {
+            set(to)
+            return
+        }
         set(0f)
         android.animation.ValueAnimator.ofFloat(0f, to).apply {
             startDelay = delay
             duration = ms
             interpolator = DecelerateInterpolator(2.2f)
             addUpdateListener { set(it.animatedValue as Float) }
+            trackAnim(this)
             start()
         }
     }
 
-    /** The badge's icon acts out its event once it has popped in. */
     private var jiggling: android.animation.Animator? = null
 
     /** The whole island shakes side to side [times] times, fading out (for ring and vibrate). */
     private fun jiggle(amount: Float, times: Int, ms: Long) {
-        if (animScale() <= 0f) return
+        if (animScale() <= 0f || !screenActive) return
         jiggling?.cancel()
+        translationX = 0f
         val vals = FloatArray(times + 2)
         for (i in 1..times) vals[i] = (if (i % 2 == 0) amount else -amount) * (1f - (i - 1f) / times)
         jiggling = android.animation.ObjectAnimator.ofFloat(this, View.TRANSLATION_X, *vals).apply {
             duration = ms
             interpolator = android.view.animation.LinearInterpolator()
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    translationX = 0f
+                }
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    translationX = 0f
+                }
+            })
             start()
         }
     }
 
-    private fun actOut(v: View, pop: Pop) {
-        when (pop.icon) {
-            // Ring: the bell swings hard side to side and the whole island sways with it.
-            R.drawable.ic_bell -> {
-                android.animation.ObjectAnimator.ofFloat(v, View.ROTATION, 0f, 32f, -28f, 24f, -18f, 12f, -7f, 3f, 0f).apply {
-                    duration = 760L
-                    start()
-                }
-                jiggle(dpf(4f), 6, 640L)
-            }
-            // Vibrate: the phone icon buzzes, and the whole island buzzes with it (a fast tight shake).
-            R.drawable.ic_vibrate -> {
-                val b = dpf(2.5f)
-                android.animation.ObjectAnimator.ofFloat(v, View.TRANSLATION_X, 0f, -b, b, -b, b, -b, b, -b * 0.6f, b * 0.6f, -b * 0.3f, 0f).apply {
-                    duration = 520L
-                    start()
-                }
-                jiggle(dpf(3f), 10, 560L)
-                if (hapticsEnabled) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            }
-            // Silent: the bell tips over once and settles (no sway: it's quiet).
-            R.drawable.ic_bell_off -> android.animation.ObjectAnimator.ofFloat(v, View.ROTATION, 0f, -28f, 10f, -4f, 0f).apply {
-                duration = 560L
-                start()
-            }
-            // A bolt flashes.
-            R.drawable.ic_bolt -> android.animation.ObjectAnimator.ofPropertyValuesHolder(
-                v,
-                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.3f, 0.92f, 1.08f, 1f),
-                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.3f, 0.92f, 1.08f, 1f),
-                android.animation.PropertyValuesHolder.ofFloat(View.ALPHA, 1f, 0.55f, 1f, 0.8f, 1f),
-            ).apply {
-                duration = 520L
-                start()
-            }
-            // The moon swings in like a crescent settling.
-            R.drawable.ic_moon -> android.animation.ObjectAnimator.ofFloat(v, View.ROTATION, -50f, 12f, -5f, 0f).apply {
-                duration = 560L
-                start()
-            }
-            // The plane takes off a little.
-            R.drawable.ic_airplane -> android.animation.ObjectAnimator.ofPropertyValuesHolder(
-                v,
-                android.animation.PropertyValuesHolder.ofFloat(View.TRANSLATION_X, 0f, dpf(3f), 0f),
-                android.animation.PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, 0f, -dpf(3f), 0f),
-            ).apply {
-                duration = 520L
-                start()
-            }
-            // Leaf: a gentle sway.
-            R.drawable.ic_leaf -> wobble(v, 12f)
-            // Bluetooth and earbuds: a quick double beat.
-            else -> android.animation.ObjectAnimator.ofPropertyValuesHolder(
-                v,
-                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.14f, 1f, 1.08f, 1f),
-                android.animation.PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.14f, 1f, 1.08f, 1f),
-            ).apply {
-                duration = 480L
-                start()
-            }
-        }
-    }
-
-    /** On a call: swinging ring icon while ringing, pulsing dots while dialing, timer once active. */
+    /** On a call: unified swinging ring icon while ringing, pulsing handset while active. */
     private fun compactCall(c: CallInfo): Sides {
         if (c.ringing) {
-            val left = statusIcon(StatusIconKind.RINGING, Colors.GREEN, "Incoming call from ${c.name}", 18)
-            val right = statusIcon(StatusIconKind.PREPARING, Colors.GREEN, "Ringing", 16)
+            val left = eventIcon(HaloEventType.CALL_RINGING, Colors.GREEN, "Incoming call from ${c.name}", 18)
+            val right = eventIcon(HaloEventType.PREPARING, Colors.GREEN, "Ringing", 16)
             return Sides(left, right, dp(18), dp(16), dp(16))
         }
-        val left = FrameLayout(context).apply { contentDescription = "Call with ${c.name}" }
-        left.addView(PulseView(context).apply { color = Colors.GREEN; strength = 0.8f }, LayoutParams(dp(24), dp(24), Gravity.CENTER))
-        left.addView(ImageView(context).apply {
-            setImageResource(R.drawable.ic_call)
-            setColorFilter(Color.BLACK)
-            val pad = dp(3)
-            setPadding(pad, pad, pad, pad)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Colors.GREEN)
-            }
-        }, LayoutParams(dp(17), dp(17), Gravity.CENTER))
+        val left = eventIcon(HaloEventType.CALL_ACTIVE, Colors.GREEN, "Call with ${c.name}", 18)
         if (c.connecting || c.startedAt <= 0L) {
-            val right = statusIcon(StatusIconKind.PREPARING, Colors.GREEN, "Calling ${c.name}", 16)
-            return Sides(left, right, dp(24), dp(16), dp(16))
+            val right = eventIcon(HaloEventType.PREPARING, Colors.GREEN, "Calling ${c.name}", 16)
+            return Sides(left, right, dp(18), dp(16), dp(16))
         }
         val t = text(12.5f, Colors.GREEN, true).apply { fontFeatureSettings = "tnum" }
         timerText = t
-        return Sides(left, t, dp(24))
+        return Sides(left, t, dp(18))
     }
 
     private var lockGlyph: LockGlyph? = null
@@ -3821,6 +3823,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             interpolator = android.view.animation.OvershootInterpolator(4f)
             addUpdateListener { g.open = (it.animatedValue as Float).coerceAtLeast(-0.08f) }
             doOnEndCompat { wobble(g, 7f) }
+            trackAnim(this)
             start()
         }
         return Sides(g, null, dp(18))
@@ -3848,8 +3851,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     /** A quick decaying side-to-side shake. */
     private fun wobble(v: View, deg: Float) {
+        if (animScale() <= 0f) return
         android.animation.ObjectAnimator.ofFloat(v, View.ROTATION, 0f, deg, -deg * 0.7f, deg * 0.4f, -deg * 0.15f, 0f).apply {
             duration = 300L
+            trackAnim(this)
             start()
         }
     }
@@ -3975,10 +3980,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }
             })
         } else if (r.paused) {
-            val pausedIcon = statusIcon(StatusIconKind.PAUSED, Colors.SILVER, "Recording paused", 17)
+            val pausedIcon = eventIcon(HaloEventType.RECORDING_PAUSED, Colors.SILVER, "Recording paused", 17)
             box.addView(pausedIcon, FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER))
         } else {
-            val recIcon = statusIcon(StatusIconKind.RECORDING, Colors.RED, "Recording", 18)
+            val recIcon = eventIcon(HaloEventType.RECORDING, Colors.RED, "Recording", 18)
             box.addView(recIcon, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
         }
         if (counting) {
@@ -4030,10 +4035,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         val tag = hRow()
         val dotBox = FrameLayout(context).apply { clipChildren = false }
-        if (!r.paused) dotBox.addView(PulseView(context).apply {
-            color = Colors.RED
-            strength = 0.9f
-        }, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        if (!r.paused) dotBox.addView(trackedPulse(Colors.RED, 0.9f), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
         dotBox.addView(dot, FrameLayout.LayoutParams(dp(9), dp(9), Gravity.CENTER))
         tag.addView(dotBox, LinearLayout.LayoutParams(dp(18), dp(18)))
         tag.addView(spaced(text(12f, if (r.paused) white70 else Colors.RED, true).apply {
@@ -4078,21 +4080,21 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 val ring = ProgressRing(context).apply { color = Colors.ORANGE }
                 timerRing = ring
                 addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-                addView(icon(R.drawable.ic_timer, Colors.ORANGE), LayoutParams(dp(11), dp(11), Gravity.CENTER))
+                addView(eventIcon(HaloEventType.TIMER, Colors.ORANGE, t.label.ifEmpty { "Timer" }, 13), LayoutParams(dp(13), dp(13), Gravity.CENTER))
             }
         } else {
-            icon(R.drawable.ic_timer, Colors.ORANGE).apply { contentDescription = t?.label?.ifEmpty { "Stopwatch" } ?: "Timer" }
+            eventIcon(HaloEventType.TIMER, Colors.ORANGE, t?.label?.ifEmpty { "Stopwatch" } ?: "Timer", 17)
         }
         if (t != null && t.anchor == 0L && !Regex("\\d+:\\d{2}").containsMatchIn(t.pausedText)) {
-            val right = statusIcon(StatusIconKind.PAUSED, Colors.SILVER, "Timer paused", 17)
-            return Sides(left, right, dp(if (t.countDown) 20 else 16), dp(17), dp(17))
+            val right = eventIcon(HaloEventType.PAUSED, Colors.SILVER, "Timer paused", 17)
+            return Sides(left, right, dp(if (t.countDown) 20 else 17), dp(17), dp(17))
         }
         val tv = text(13f, if (t?.anchor == 0L) Colors.SILVER else Color.WHITE, true).apply { fontFeatureSettings = "tnum" }
         timerText = tv
         updateTimer()
         removeCallbacks(timerTick)
         post(timerTick)
-        return Sides(left, tv, dp(if (t?.countDown == true) 20 else 16))
+        return Sides(left, tv, dp(if (t?.countDown == true) 20 else 17))
     }
 
     // ----- Timer and stopwatch -----
@@ -4160,32 +4162,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return Sides(holder, null, dp(24))
     }
 
-    private fun transferStatusKind(t: TransferInfo): StatusIconKind = when {
-        t.done -> StatusIconKind.DONE
-        t.paused -> StatusIconKind.PAUSED
-        isDeleteTransfer(t) -> StatusIconKind.DELETING
-        kindIcon(t) == R.drawable.ic_apps -> StatusIconKind.INSTALLING
-        kindIcon(t) == R.drawable.ic_update -> StatusIconKind.UPLOADING
-        isMoveOrCopyTransfer(t) -> StatusIconKind.MOVING
-        t.progress < 0f && Regex("\\b(prepar|wait|queue|start|check|load)", RegexOption.IGNORE_CASE).containsMatchIn("${t.title} ${t.detail}") -> StatusIconKind.PREPARING
-        else -> StatusIconKind.DOWNLOADING
-    }
-
     private fun compactTransfer(transfers: List<TransferInfo>): Sides {
         val list = transfers.ifEmpty { return Sides(null, null) }
         if (list.size == 1) {
             val t = list[0]
-            val deleting = isDeleteTransfer(t)
-            val stKind = transferStatusKind(t)
-            val stColor = when {
-                t.done -> Colors.GREEN
-                t.paused -> Colors.SILVER
-                deleting -> Colors.RED
-                else -> Colors.INK
-            }
-            val desc = listOf(t.appName, t.title, t.detail).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Transfer" }
+            val displayType = EventRegistry.transferDisplayType(t.eventType, t.paused, t.done)
+            val spec = EventRegistry.specFor(displayType)
+            val deleting = t.eventType == HaloEventType.GALLERY_DELETE
+            val desc = listOf(t.appName, t.title, t.detail).filter { it.isNotBlank() }.joinToString(" ").ifBlank { spec.label }
             multiGlyph = null
-            val stIcon = statusIcon(stKind, stColor, desc, 17)
+            val stIcon = eventIcon(displayType, spec.color, desc, 17)
             compactStatusIcon = stIcon
             val left = hRow(
                 sized(roundImage(t.icon, dpf(9f), Colors.GRAPHITE, kindIcon(t)), dp(18)),
@@ -4200,7 +4186,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             if (t.done) r.post { finishTransferMorph() }
             val ringView: View = if (t.paused && !t.done) FrameLayout(context).apply {
                 addView(r, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-                addView(icon(R.drawable.ic_pause, Colors.SILVER), LayoutParams(dp(9), dp(9), Gravity.CENTER))
+                addView(eventIcon(HaloEventType.PAUSED, Colors.SILVER, "Paused", 10), LayoutParams(dp(10), dp(10), Gravity.CENTER))
             } else r
             val pct = text(11.5f, if (t.paused) Colors.SILVER else Color.WHITE, true).apply {
                 text = if (t.progress >= 0f) pctText(t) else ""
@@ -4208,7 +4194,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 fontFeatureSettings = "tnum"
             }
             compactTransferPct = pct
-            val waitIcon = statusIcon(StatusIconKind.PREPARING, if (t.paused) Colors.SILVER else Colors.INK, "Preparing", 16).apply {
+            val waitIcon = eventIcon(HaloEventType.PREPARING, if (t.paused) Colors.SILVER else Colors.INK, "Preparing", 16).apply {
                 visibility = if (!t.done && t.progress < 0f) View.VISIBLE else View.GONE
             }
             compactRightIcon = waitIcon
@@ -4266,12 +4252,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun compactSiphon(s: SiphonInfo): Sides {
         val sending = s.stage == SiphonStage.SENDING
-        val left = statusIcon(
-            if (sending) StatusIconKind.UPLOADING else StatusIconKind.SCAN,
-            if (sending) Colors.GREEN else Colors.INK,
-            if (sending) "Starting Siphon download" else "Scanning link",
-            18,
-        )
+        val type = if (sending) HaloEventType.SIPHON_SEND else HaloEventType.SIPHON_SCAN
+        val left = eventIcon(type, 0, if (sending) "Starting Siphon download" else "Scanning link", 18)
         compactStatusIcon = left
         if (sending) {
             val spinner = DoneRing(context).apply {
@@ -4284,7 +4266,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             spinner.postDelayed({ if (spinner.isAttachedToWindow) spinner.complete(true) }, 120L)
             return Sides(left, spinner, dp(18), dp(18), dp(18))
         }
-        val right = statusIcon(StatusIconKind.PREPARING, Colors.INK, "Scanning link", 16)
+        val right = eventIcon(HaloEventType.PREPARING, Colors.INK, "Scanning link", 16)
         return Sides(left, right, dp(18), dp(16), dp(16))
     }
 
@@ -4408,13 +4390,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             liveEta = right
             return Sides(left, right, dp(20))
         }
-        val rightKind = when {
-            l.stage >= 3 -> StatusIconKind.DONE
-            l.stage <= 1 -> StatusIconKind.PREPARING
-            l.ride -> StatusIconKind.RIDE
-            else -> StatusIconKind.DELIVERY
+        val rightType = when {
+            l.stage >= 3 -> HaloEventType.DONE
+            l.stage <= 1 -> HaloEventType.PREPARING
+            l.ride -> HaloEventType.RIDE
+            else -> HaloEventType.FOOD_ORDER
         }
-        val right = statusIcon(rightKind, tint, etaText(l), 17)
+        val right = eventIcon(rightType, tint, etaText(l), 17)
         return Sides(left, right, dp(20), dp(17), dp(17))
     }
 
@@ -4472,8 +4454,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun compactNav(nv: NavInfo): Sides {
-        val arrow = (if (nv.arrow != null) ImageView(context).apply { setImageBitmap(nv.arrow) } else icon(R.drawable.ic_nav, Colors.INK)).apply {
-            contentDescription = listOf(nv.primary, nv.secondary).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Navigation" }
+        val navDesc = listOf(nv.primary, nv.secondary).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Navigation" }
+        val arrow: View = if (nv.arrow != null) {
+            ImageView(context).apply {
+                setImageBitmap(nv.arrow)
+                contentDescription = navDesc
+            }
+        } else {
+            eventIcon(HaloEventType.NAVIGATION, Colors.INK, navDesc, 18)
         }
         val dist = Regex("\\d+(?:[.,]\\d+)?\\s*(?:km|mi|ft|yd|m)\\b", RegexOption.IGNORE_CASE)
             .find("${nv.primary} ${nv.secondary}")?.value
@@ -4486,7 +4474,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             navText = right
             return Sides(arrow, right, dp(20))
         }
-        val right = statusIcon(StatusIconKind.MOVING, Colors.INK, nv.primary.ifEmpty { "Navigation" }, 17)
+        val right = eventIcon(HaloEventType.NAVIGATION, Colors.INK, nv.primary.ifEmpty { "Navigation" }, 17)
         return Sides(arrow, right, dp(20), dp(17), dp(17))
     }
 
@@ -4954,10 +4942,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             clipChildren = false
             clipToPadding = false
         }
-        photo.addView(PulseView(context).apply {
-            color = if (c.ringing) Colors.GREEN else Color.WHITE
-            strength = if (c.ringing) 1f else 0.35f
-        }, LayoutParams(dp(64), dp(64), Gravity.CENTER))
+        photo.addView(trackedPulse(if (c.ringing) Colors.GREEN else Color.WHITE, if (c.ringing) 1f else 0.35f), LayoutParams(dp(64), dp(64), Gravity.CENTER))
         photo.addView(roundImage(c.avatar, dpf(25f), Colors.GRAPHITE, R.drawable.ic_call), LayoutParams(dp(50), dp(50), Gravity.CENTER))
         row.addView(photo, LinearLayout.LayoutParams(dp(64), dp(64)))
         val texts = LinearLayout(context).apply {
@@ -5285,33 +5270,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         else -> "Download over WiFi"
     }
 
-    private fun isDeleteTransfer(t: TransferInfo): Boolean {
-        val txt = "${t.title} ${t.detail}".lowercase()
-        if (Regex("\\b(delet(e|ing|ed)|remov(e|ing|ed)|trash(ing)?|emptying trash|moving to (the )?(trash|recycle bin|bin)|recycle bin)\\b").containsMatchIn(txt)) {
-            return true
-        }
-        val pkg = t.packageName.lowercase()
-        val isMediaOrFileApp = pkg.contains("gallery") || pkg.contains("myfiles") || pkg.contains("photos") || pkg.contains("documentsui")
-        return isMediaOrFileApp && Regex("\\b(trash|bin|delete|deleting)\\b").containsMatchIn(txt)
-    }
-
-    private fun isMoveOrCopyTransfer(t: TransferInfo): Boolean {
-        val txt = "${t.title} ${t.detail}".lowercase()
-        return Regex("\\b(mov(e|ing)|copy(ing)?|transferring|extract(ing)?|compress(ing)?|zipping)\\b").containsMatchIn(txt)
-    }
-
-    /** What kind of file or action it is, from its text: a little picture for the middle of the ring. */
-    private fun kindIcon(t: TransferInfo): Int {
-        if (isDeleteTransfer(t)) return R.drawable.ic_delete
-        val n = "${t.title} ${t.detail}".lowercase()
-        return when {
-            Regex("\\.(mp4|mkv|mov|avi|webm|3gp)\\b").containsMatchIn(n) -> R.drawable.ic_play
-            Regex("\\.(jpe?g|png|gif|webp|heic)\\b").containsMatchIn(n) -> R.drawable.ic_image
-            Regex("\\.(mp3|m4a|aac|wav|flac|ogg|opus)\\b").containsMatchIn(n) -> R.drawable.ic_note
-            Regex("\\.(apk|xapk|apks)\\b").containsMatchIn(n) || n.contains("install") -> R.drawable.ic_apps
-            n.contains("upload") || n.contains("sending") || n.contains("backing up") -> R.drawable.ic_update
-            else -> R.drawable.ic_download
-        }
+    /** Fallback drawable for the expanded card's centre ring, driven strictly by [EventRegistry]. */
+    private fun kindIcon(t: TransferInfo): Int = when (t.eventType) {
+        HaloEventType.GALLERY_DELETE -> R.drawable.ic_delete
+        HaloEventType.APK_INSTALL -> R.drawable.ic_apps
+        HaloEventType.UPLOAD -> R.drawable.ic_update
+        HaloEventType.DOWNLOAD -> R.drawable.ic_download
+        HaloEventType.FILE_MOVE -> R.drawable.ic_info
+        HaloEventType.PREPARING -> R.drawable.ic_info
+        else -> R.drawable.ic_info
     }
 
     /**
@@ -5409,11 +5376,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
         val cur = IslandStore.transfer
-        val doneWord = if (isMulti) "All files saved" else when (cur?.let { kindIcon(it) }) {
-            R.drawable.ic_delete -> "Deleted"
-            R.drawable.ic_update -> "Uploaded"
-            R.drawable.ic_apps -> "Installed"
-            else -> if (cur != null && isMoveOrCopyTransfer(cur)) "Done" else "Saved"
+        val doneWord = if (isMulti) "All files saved" else when (cur?.eventType) {
+            HaloEventType.GALLERY_DELETE -> "Deleted"
+            HaloEventType.UPLOAD -> "Uploaded"
+            HaloEventType.APK_INSTALL -> "Installed"
+            HaloEventType.DOWNLOAD -> "Saved"
+            else -> "Done"
         }
         transferDetail?.let { if (it.text != doneWord) it.text = doneWord }
         // The app's buttons give way to one Open button, in the same place (no gap left behind).
@@ -5479,30 +5447,22 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (list.size == 1) {
             val t = list[0]
             val col = card()
-            val deleting = isDeleteTransfer(t)
-            val moving = !deleting && isMoveOrCopyTransfer(t)
+            val displayType = EventRegistry.transferDisplayType(t.eventType, t.paused, t.done)
+            val spec = EventRegistry.specFor(displayType)
+            val deleting = t.eventType == HaloEventType.GALLERY_DELETE
             val status = text(12f, when {
                 t.done -> Colors.GREEN
                 t.paused -> Colors.ORANGE
                 deleting -> Colors.RED
                 else -> white70
             }, true).apply {
-                text = when {
-                    t.done -> "Done"
-                    t.paused -> "Paused"
-                    deleting -> "Deleting"
-                    moving -> "Moving"
-                    kindIcon(t) == R.drawable.ic_apps -> "Installing"
-                    kindIcon(t) == R.drawable.ic_update -> "Uploading"
-                    t.title.contains("preparing", true) -> "Preparing"
-                    else -> "Downloading"
-                }
+                text = if (displayType == HaloEventType.UNKNOWN) "Working" else spec.label
             }
             transferStatus = status
             col.addView(cameraRow(appTag(t.icon, t.appName, Colors.GRAPHITE), status, w, top))
             val b = body()
 
-            // The ring, with an animated download arrow inside while downloading (or trash icon when deleting).
+            // The ring, with the unified status icon inside while active.
             val ringBox = FrameLayout(context)
             val ring = DoneRing(context).apply {
                 color = if (t.paused && !t.done) Colors.SILVER else if (deleting) Colors.RED else Colors.INK
@@ -5512,7 +5472,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             transferCardRing = ring
             ringBox.addView(ring, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-            val isDownloadKind = !deleting && !moving && kindIcon(t) == R.drawable.ic_download && !t.title.contains("preparing", true)
+            val isDownloadKind = t.eventType == HaloEventType.DOWNLOAD
             if (isDownloadKind) {
                 val animGlyph = MultiTransferGlyph(context).apply {
                     activeCount = 1
@@ -5530,17 +5490,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     animGlyph.alpha = 0f
                 }
             } else {
-                val glyphRes = when {
-                    t.paused && !t.done -> R.drawable.ic_pause
-                    deleting -> R.drawable.ic_delete
-                    else -> kindIcon(t)
-                }
                 val glyphTint = when {
                     t.paused -> Colors.SILVER
                     deleting -> Colors.RED
                     else -> Color.WHITE
                 }
-                val glyph = icon(glyphRes, glyphTint)
+                val glyph = eventIcon(displayType, glyphTint, spec.label, 20)
                 transferGlyph = glyph
                 ringBox.addView(glyph, LayoutParams(dp(20), dp(20), Gravity.CENTER))
                 if (t.done) {
