@@ -1799,7 +1799,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
     }
 
-    /** Engages the shape, bubble, and chrome springs to snap back into the camera circle. */
+    /** Engages the shape, bubble, and chrome springs to shrink smoothly into the camera with a small bounce. */
     private fun fireCloseSnap(useFling: Boolean) {
         val scale = animScale()
         startW[0] = v(0)
@@ -1810,20 +1810,30 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         glassTo = 0f
         edgeFrom = edgeCur
         edgeTo = 0f
+        // Pace large cards/panels gently so tall shapes shrink smoothly instead of slamming shut,
+        // while keeping compact pills snappy and preserving the small settle bounce into the camera.
+        val closeK = when (closePrevMode) {
+            Mode.PANEL -> k * 0.68f
+            Mode.EXPANDED -> k * 0.80f
+            else -> k
+        }
+        val zW = max(zeta, 0.66f)
+        val zH = max(zeta, 0.62f)
+        val zY = max(zeta, 0.64f)
         morphSpring.snap(0f)
         morphPeak = 0f
-        morphSpring.to(1f, k, zeta)
-        springs[0].to(closeW, k, max(zeta, 0.78f))
-        springs[1].to(closeH, k * 1.2f, max(zeta, 0.7f))
-        springs[2].to(closeR, k, zeta)
-        springs[3].to(closeA, k, 0.92f)
-        springs[6].to(closeCy, k, max(zeta, 0.7f))
-        springs[10].to(anchorXFor(mode), k, zeta)
-        springs[11].to(0f, k * 0.5f, 1f)
+        morphSpring.to(1f, closeK, zH)
+        springs[0].to(closeW, closeK, zW)
+        springs[1].to(closeH, closeK * 1.1f, zH)
+        springs[2].to(closeR, closeK, zH)
+        springs[3].to(closeA, closeK * 0.9f, 0.92f)
+        springs[6].to(closeCy, closeK, zY)
+        springs[10].to(anchorXFor(mode), closeK, zW)
+        springs[11].to(0f, closeK * 0.55f, 1f)
         val bZeta = (HaloTheme.DAMP_SHRINK + motionBounce).coerceIn(0.36f, 0.88f)
-        springs[7].to(0f, k, 0.82f)
-        springs[8].to(bubbleD() * 0.45f, k, bZeta)
-        springs[12].to(0f, k, bZeta)
+        springs[7].to(0f, closeK, 0.85f)
+        springs[8].to(bubbleD() * 0.45f, closeK, bZeta)
+        springs[12].to(0f, closeK, bZeta)
         if (scale > 0f) {
             if (useFling && flingVy != 0f) {
                 springs[6].kick(flingVy)
@@ -1831,7 +1841,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 flingVy = 0f
             } else if (closePrevMode == Mode.COMPACT) {
                 // Leaving: a quick lively bulge, then it tucks cleanly back into the lens.
-                springs[0].kick(v(0) * 1.6f)
+                springs[0].kick(v(0) * 1.4f)
+            } else if (closePrevMode == Mode.PANEL || closePrevMode == Mode.EXPANDED) {
+                // Subtle anticipation breath before the card shrinks smoothly into the camera.
+                springs[0].kick(dpf(45f))
+                springs[1].kick(dpf(32f))
             }
         }
         prevMode = mode
@@ -1931,21 +1945,19 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             springs[1].kick(-h * 1.25f)
         }
         // Opening: width leads height. Closing: height leads width. Both read as one organic motion.
-        // Tucking back into the camera, the width mustn't dip below the height
-        // (a thin upright sliver): it settles with less swing; the height keeps its bounce.
-        springs[0].to(w, if (grow) k * 1.15f else k, if (idleLike(mode)) max(zeta, 0.78f) else zeta)
-        // Closing a big card, the height and centre mustn't swing past the pill (a thin
-        // sliver rising above the camera): they settle firmly; the liquid wobble stays.
-        springs[1].to(h, if (grow) k else k * 1.2f, if (grow) zeta else max(zeta, 0.7f))
-        springs[2].to(r, k, zeta)
-        // Overall alpha shares the exact same spring stiffness k as shape.
-        springs[3].to(a, k, 0.92f)
-        springs[6].to(cy, k, if (grow) zeta else max(zeta, 0.7f))
-        springs[10].to(anchorXFor(mode), k, zeta)
-        // Master progress spring stepped with the exact same stiffness k and bouncy damping zeta.
+        // Pace large panel/card collapses gently so shrinking back to pill size feels fluid, not abrupt.
+        val shapeK = if (!grow && prevMode == Mode.PANEL) k * 0.80f else if (!grow && prevMode == Mode.EXPANDED) k * 0.88f else k
+        springs[0].to(w, if (grow) shapeK * 1.15f else shapeK, if (idleLike(mode)) max(zeta, 0.66f) else zeta)
+        springs[1].to(h, if (grow) shapeK else shapeK * 1.12f, if (grow) zeta else max(zeta, 0.62f))
+        springs[2].to(r, shapeK, zeta)
+        // Overall alpha shares the exact same spring stiffness as shape.
+        springs[3].to(a, shapeK, 0.92f)
+        springs[6].to(cy, shapeK, if (grow) zeta else max(zeta, 0.64f))
+        springs[10].to(anchorXFor(mode), shapeK, zeta)
+        // Master progress spring stepped with the exact same stiffness and bouncy damping.
         morphSpring.snap(0f)
         morphPeak = 0f
-        morphSpring.to(1f, k, zeta)
+        morphSpring.to(1f, shapeK, zeta)
         if (scale > 0f) {
             // Swiped away: it carries the flick up into the camera.
             if (flingVy != 0f) {
@@ -2054,26 +2066,27 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         lastFrameNanos = nanos
         var moving = false
 
-        // Close-first choreography: clear outgoing content first, then fire the bouncy snap back.
+        // Close-first choreography: fade outgoing content smoothly first, then shrink card + wallpaper together.
         if (pendingClose) {
-            val durBase = if (closeFast) 0.038f else 0.068f
+            val durBase = if (closeFast) 0.048f else 0.095f
             val scale = animScale().coerceAtLeast(0.1f)
-            val exitDur = (durBase * scale / kotlin.math.sqrt(motionSpeed)).coerceIn(0.028f, 0.15f)
+            val exitDur = (durBase * scale / kotlin.math.sqrt(motionSpeed)).coerceIn(0.036f, 0.18f)
             closeExit = (closeExit + dt / exitDur).coerceAtMost(1f)
             outgoing?.let { o ->
-                val rem = (1f - closeExit).coerceIn(0f, 1f)
-                o.alpha = outgoingStartAlpha * rem * rem
-                val sc = 1f - 0.10f * closeExit
+                val e = closeExit.coerceIn(0f, 1f)
+                val smoothOut = 1f - e * e * (3f - 2f * e)
+                o.alpha = outgoingStartAlpha * smoothOut
+                val sc = 1f - 0.08f * e
                 o.scaleX = sc
                 o.scaleY = sc
                 if (v(0) >= 1f && v(1) >= 1f) {
                     val oCx = if (o.width > 1) o.left + o.width / 2f else (o.layoutParams as? LayoutParams)?.let { it.leftMargin + outW / 2f } ?: 0f
                     val oCy = if (o.height > 1) o.top + o.height / 2f else (o.layoutParams as? LayoutParams)?.let { it.topMargin + outH / 2f } ?: 0f
-                    o.translationY = v(6) - oCy - dpf(5f) * closeExit
+                    o.translationY = v(6) - oCy - dpf(6f) * e
                     o.translationX = clampCx(v(10), v(0)) - oCx
                 }
             }
-            if (closeExit >= 0.72f && !closeSnapFired) {
+            if (closeExit >= 0.65f && !closeSnapFired) {
                 closeSnapFired = true
                 fireCloseSnap(useFling = false)
             }
@@ -2457,8 +2470,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val d = idleD()
         val curW = if (v(0) >= 1f) v(0) * lqW else rect.width()
         val curH = if (v(1) >= 1f) v(1) * lqH else rect.height()
-        val refW = if (idleLike(mode)) startW[0] else t(0)
-        val spanW = min(dpf(68f), max(dpf(28f), refW - d))
+        if (idleLike(mode)) {
+            // While closing into the camera, dissolve wallpaper and glass rim smoothly over the
+            // final stretch (never pinned at 1.0 until a 6dp cliff on the last frame).
+            val spanW = min(dpf(120f), max(dpf(36f), startW[0] - d))
+            val spanH = min(dpf(120f), max(dpf(28f), startW[1] - d))
+            val raw = max((curW - d) / spanW, (curH - d) / spanH).coerceIn(0f, 1f)
+            return raw * raw * (3f - 2f * raw)
+        }
+        val spanW = min(dpf(68f), max(dpf(28f), t(0) - d))
         val byH = (curH - d) / max(dpf(6f), compactH() - d)
         val byW = (curW - d) / spanW
         return max(byH, byW).coerceIn(0f, 1f)
