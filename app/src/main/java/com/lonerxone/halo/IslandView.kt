@@ -761,6 +761,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var compactTransferCount: TextView? = null
     private var compactStatusIcon: StatusIconView? = null
     private var compactRightIcon: StatusIconView? = null
+    private var musicBell: MusicBellView? = null
     private val activeStatusIcons = ArrayList<StatusIconView>(4)
     private val activePulseViews = ArrayList<PulseView>(2)
     private val activeEventAnimators = ArrayList<android.animation.Animator>(8)
@@ -1184,6 +1185,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         activeEventAnimators.clear()
         compactStatusIcon = null
         compactRightIcon = null
+        musicBell?.setAnimationAllowed(false)
+        musicBell?.cancelAndReset()
+        musicBell = null
         for (i in 0 until activeStatusIcons.size) {
             activeStatusIcons[i].setAnimationAllowed(false)
             activeStatusIcons[i].cancelAndReset()
@@ -1529,6 +1533,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 // Right after a tap the player may still report the old state: keep what you pressed.
                 val shownPlaying = if (android.os.SystemClock.uptimeMillis() < optimisticUntil && info.playing != optimisticPlaying) optimisticPlaying else info.playing.also { optimisticUntil = 0L }
                 playButton?.setImageResource(if (shownPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+                musicBell?.setNotifCount(IslandStore.notifCount, animate = true)
                 musicWave.playing = info.playing && screenActive && !lowPower && mode == Mode.EXPANDED
                 progress?.playing = info.playing
                 invalidate()
@@ -3778,27 +3783,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return row
     }
 
-    /** Bell with the waiting count, sized like the app tag so the camera row stays balanced. */
-    private fun bellChip(): View? {
-        val n = IslandStore.notifCount
-        if (n <= 0) return null
-        val chip = hRow()
-        chip.setPadding(dp(8), dp(3), dp(9), dp(3))
-        chip.background = GradientDrawable().apply {
-            setColor(Color.argb(38, 255, 255, 255))
-            cornerRadius = dpf(11f)
-        }
-        chip.addView(sized(icon(R.drawable.ic_bell, Color.WHITE), dp(12)))
-        chip.addView(spaced(text(11.5f, Color.WHITE, true).apply { text = if (n > 99) "99+" else n.toString() }, 4))
-        HaloButtons.react(chip, null, { hapticsEnabled }, depth = 0.88f)
-        chip.setOnClickListener {
-            haptic()
-            expanded = false
-            openPanel()
-        }
-        return chip
-    }
-
     // =====================================================================
     // Compact content
     // =====================================================================
@@ -3809,6 +3793,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         for (i in 0 until activeStatusIcons.size) {
             activeStatusIcons[i].setAnimationAllowed(allowed)
         }
+        musicBell?.setAnimationAllowed(allowed)
         for (i in 0 until activePulseViews.size) {
             activePulseViews[i].setAnimationAllowed(allowed)
         }
@@ -4811,12 +4796,37 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             still = lowPower
         }
         wave = wv
-        val left: View = if (p.getBoolean(Prefs.MP_DEVICE, true)) deviceChip() else appTag(info.appIcon, info.appName.ifEmpty { "Now playing" }, info.accent)
-        // Right: the app's icon (tap to open it) when the device is on the left; otherwise the bell.
-        val right: View? = if (p.getBoolean(Prefs.MP_DEVICE, true)) hRow().apply {
-            addView(sized(roundImage(info.appIcon, dpf(5f), info.accent, R.drawable.ic_note), dp(17)))
-            setOnClickListener { openCurrent() }
-        } else bellChip()
+        val sideRoom = ((w - wrapW()) / 2 - dp(34)).coerceIn(dp(64), dp(140))
+        val left: View = if (p.getBoolean(Prefs.MP_DEVICE, true)) {
+            deviceChip(sideRoom)
+        } else {
+            appTag(info.appIcon, info.appName.ifEmpty { "Now playing" }, info.accent)
+        }
+        // Glass bell button: sleek glass circle at 0 notifications, morphs seamlessly in place
+        // into the notification count indicator when 1+ notifications arrive (never covers app icon or device chip).
+        val bell = MusicBellView(context).apply {
+            initCount(IslandStore.notifCount, still = lowPower)
+            setAnimationAllowed(screenActive && mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower)
+            HaloButtons.react(this, null, { hapticsEnabled }, depth = 0.84f)
+            setOnClickListener {
+                expanded = false
+                openPanel()
+            }
+        }
+        musicBell = bell
+        val right: View = if (p.getBoolean(Prefs.MP_DEVICE, true)) {
+            val appBadge = sized(roundImage(info.appIcon, dpf(5f), info.accent, R.drawable.ic_note), dp(18)).apply {
+                contentDescription = info.appName.ifEmpty { "Open music app" }
+                HaloButtons.react(this, null, { hapticsEnabled }, depth = 0.84f)
+                setOnClickListener { openCurrent() }
+            }
+            hRow(
+                bell,
+                appBadge.apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(7) },
+            )
+        } else {
+            bell
+        }
         col.addView(cameraRow(left, right, w, top))
 
         val b = body()
@@ -5006,7 +5016,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      * Where the music is playing: your Bluetooth earbuds or speaker by name,
      * wired headphones, casting, or this phone.
      */
-    private fun deviceChip(): View {
+    private fun deviceChip(maxChipW: Int = dp(148)): View {
         val am = context.getSystemService(android.media.AudioManager::class.java)
         val outs = try {
             am?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).orEmpty().toList()
@@ -5029,12 +5039,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             wired != null -> R.drawable.ic_headphones to "Headphones"
             else -> R.drawable.ic_phone to "This phone"
         }
+        val textMaxW = (maxChipW - dp(32)).coerceIn(dp(44), dp(120))
         // A small chip, the height of the app tag so the top row stays level.
         return hRow().apply {
             addView(sized(icon(icon, white70), dp(11)))
             addView(spaced(text(10.5f, white70, true).apply {
                 text = name
-                maxWidth = dp(120)
+                maxWidth = textMaxW
                 includeFontPadding = false
             }, 4))
             setPadding(dp(7), dp(3), dp(8), dp(3))
@@ -7048,20 +7059,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             listRef = list
             IslandStore.music?.let { list.addView(miniPlayer(it)) }
             if (items.isEmpty()) {
-                val empty = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER
-                    setPadding(0, dp(24), 0, dp(16))
-                }
-                val bell = icon(R.drawable.ic_bell, white55)
-                empty.addView(bell, LinearLayout.LayoutParams(dp(24), dp(24)))
-                empty.addView(text(13f, white55, false).apply {
-                    text = "You're all caught up"
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    setPadding(0, dp(6), 0, 0)
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                list.addView(empty, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-                wobble(bell, 14f)
+                list.addView(
+                    panelEmptyState(compact = true),
+                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(10)
+                    },
+                )
             }
             val groups = LinkedHashMap<String, MutableList<PanelItem>>()
             ghosts.clear()
@@ -7249,20 +7252,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         listRef = list
         IslandStore.music?.let { list.addView(miniPlayer(it)) }
         if (items.isEmpty()) {
-            val empty = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, dp(20), 0, dp(16))
-            }
-            val bell = icon(R.drawable.ic_bell, white55)
-            empty.addView(bell, LinearLayout.LayoutParams(dp(26), dp(26)))
-            empty.addView(text(14f, white55, false).apply {
-                text = "You're all caught up"
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, dp(8), 0, 0)
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            list.addView(empty, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            wobble(bell, 14f)
+            list.addView(
+                panelEmptyState(compact = false),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(10)
+                },
+            )
         }
         // Grouped by app, newest app first. One notification from an app is
         // a plain card; more stack up behind it with "+N" until you tap to fan
@@ -7331,6 +7326,51 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24)))
         return col
+    }
+
+    /** Glass empty state card shown when the notification center opens with zero notifications. */
+    private fun panelEmptyState(compact: Boolean): View {
+        val cardBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            val padV = if (compact) dp(18) else dp(22)
+            setPadding(dp(18), padV, dp(18), padV)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(24, 255, 255, 255))
+                cornerRadius = dpf(20f)
+                setStroke(dp(1), Color.argb(28, 255, 255, 255))
+            }
+        }
+        val medallion = FrameLayout(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(34, 255, 255, 255))
+                setStroke(dp(1), Color.argb(36, 255, 255, 255))
+            }
+        }
+        val bell = icon(R.drawable.ic_bell, Color.WHITE)
+        medallion.addView(bell, LayoutParams(dp(19), dp(19), Gravity.CENTER))
+        val medSize = if (compact) dp(38) else dp(42)
+        cardBox.addView(medallion, LinearLayout.LayoutParams(medSize, medSize))
+        cardBox.addView(
+            text(if (compact) 13.5f else 14.5f, Color.WHITE, true).apply {
+                text = "All caught up"
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, dp(10), 0, 0)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        cardBox.addView(
+            text(if (compact) 11.5f else 12f, white55, false).apply {
+                text = "New notifications will appear here"
+                gravity = Gravity.CENTER_HORIZONTAL
+                maxLines = 2
+                setPadding(0, dp(4), 0, 0)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        if (animScale() > 0f) wobble(bell, 12f)
+        return cardBox
     }
 
     /** Clear all: every card sweeps off to the right, one after another, then the center closes. */
