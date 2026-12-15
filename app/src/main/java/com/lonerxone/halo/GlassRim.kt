@@ -48,7 +48,7 @@ object GlassRim {
             float2 L = normalize(float2(-1.0, -1.0));
             float facing = dot(dir, L);
             float lit = pow(abs(facing), 1.2) * (facing > 0.0 ? 1.0 : 0.5);
-            float edgeLine = 1.0 - smoothstep(0.0, 1.5, inside);
+            float edgeLine = 1.0 - smoothstep(0.0, 0.95, abs(inside - 0.75));
             float glow = 1.0 - smoothstep(0.0, rimH, inside);
             float a = (edgeLine * 0.62 + glow * glow * 0.15) * lit;
             float y = p.y / size.y;

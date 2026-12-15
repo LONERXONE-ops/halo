@@ -704,27 +704,48 @@ class AmbientWave(context: Context) : View(context) {
     private var shaders: Array<android.graphics.Shader>? = null
     private var shadersFor = 0
 
-    override fun onDraw(c: Canvas) {
+    private var shadersForH = 0
+
+    /**
+     * Draws the audio-reactive ambient waves directly into the bottom [waveH] strip
+     * of [bounds] (in exact parent float coordinates, clipped by the caller's single
+     * card path so zero right-edge seam can ever appear). Returns true if another
+     * animation frame should be scheduled.
+     */
+    fun drawInRect(c: Canvas, bounds: RectF, waveH: Float, alphaFactor: Float = 1f, animate: Boolean = true): Boolean {
+        val w = bounds.width()
+        val h = minOf(waveH, bounds.height())
+        if (w <= 1f || h <= 1f || alphaFactor <= 0.01f) {
+            lastT = 0L
+            return false
+        }
         val now = SystemClock.uptimeMillis()
-        val dt = if (lastT == 0L) 0.016f else ((now - lastT) / 1000f).coerceIn(0f, 0.05f)
-        lastT = now
-        val hear = playing && Beat.fresh()
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
-        if (shaders == null || shadersFor != color + height) {
-            shadersFor = color + height
+        val dt = if (!animate || lastT == 0L) 0.016f else ((now - lastT) / 1000f).coerceIn(0f, 0.05f)
+        if (animate) lastT = now else lastT = 0L
+        val hear = animate && playing && Beat.fresh()
+        val hi = h.toInt().coerceAtLeast(1)
+        if (shaders == null || shadersFor != color || shadersForH != hi) {
+            shadersFor = color
+            shadersForH = hi
             shaders = Array(3) { layer ->
-                android.graphics.LinearGradient(0f, h * 0.2f, 0f, h, Color.argb(75 - layer * 15, Color.red(color), Color.green(color), Color.blue(color)), Color.argb(8, Color.red(color), Color.green(color), Color.blue(color)), android.graphics.Shader.TileMode.CLAMP)
+                android.graphics.LinearGradient(
+                    0f, h * 0.2f, 0f, h,
+                    Color.argb(75 - layer * 15, Color.red(color), Color.green(color), Color.blue(color)),
+                    Color.argb(8, Color.red(color), Color.green(color), Color.blue(color)),
+                    android.graphics.Shader.TileMode.CLAMP,
+                )
             }
         }
         var moving = false
+        val save = c.save()
+        c.translate(bounds.left, bounds.bottom - h)
+        val aInt = (255 * alphaFactor.coerceIn(0f, 1f)).toInt().coerceIn(0, 255)
         for (layer in 0 until 3) {
             // Each wave follows its own part of the sound; quick up, slower down, like a meter.
-            val level = if (hear) Beat.levels[layer].coerceIn(0f, 1f) else if (playing) 0.45f + 0.1f * kotlin.math.sin(now / 900f + layer) else 0.2f
+            val level = if (hear) Beat.levels[layer].coerceIn(0f, 1f) else if (playing && animate) 0.45f + 0.1f * kotlin.math.sin(now / 900f + layer) else 0.2f
             val rate = if (level > lift[layer]) 14f else 4f
             lift[layer] += (level - lift[layer]) * (1f - kotlin.math.exp(-rate * dt))
-            if (playing) phase[layer] += dt * (1.2f + layer * 0.5f + lift[layer] * 1.5f)
+            if (playing && animate) phase[layer] += dt * (1.2f + layer * 0.5f + lift[layer] * 1.5f)
             if (kotlin.math.abs(level - lift[layer]) > 0.01f) moving = true
             val a = h * 0.28f * lift[layer]
             val base = h * (0.5f + layer * 0.12f)
@@ -740,9 +761,21 @@ class AmbientWave(context: Context) : View(context) {
             path.lineTo(w, h)
             path.close()
             p.shader = shaders!![layer]
+            p.alpha = aInt
             c.drawPath(path, p)
         }
-        if ((playing || moving) && isShown && windowVisibility == View.VISIBLE) postInvalidateOnAnimation() else lastT = 0L
+        c.restoreToCount(save)
+        val keepRunning = animate && (playing || moving)
+        if (!keepRunning) lastT = 0L
+        return keepRunning
+    }
+
+    private val selfBounds = RectF()
+
+    override fun onDraw(c: Canvas) {
+        selfBounds.set(0f, 0f, width.toFloat(), height.toFloat())
+        val keepRunning = drawInRect(c, selfBounds, height.toFloat(), 1f, animate = isShown && windowVisibility == View.VISIBLE)
+        if (keepRunning) postInvalidateOnAnimation()
     }
 }
 

@@ -658,7 +658,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     // 10 = the x the pill is centred on (before it is kept on screen).
     // 11 = how much of the music cover shows (0 = your island picture, 1 = the cover).
     // 12 = how far the side bubble has split off the pill (0 inside it, 1 apart), for the droplet neck.
-    private val springs = Array(13) { i -> Spring(0f, if (i in setOf(0, 1, 2, 6, 8, 10)) 0.4f else 0.002f) }
+    // 13 = expanded music card backdrop overlay mix (tint + ambient wave, shared spring).
+    private val springs = Array(14) { i -> Spring(0f, if (i in setOf(0, 1, 2, 6, 8, 10)) 0.4f else 0.002f) }
     private val morphSpring = Spring(1f, 0.002f)
     private var morphPeak = 1f
     private fun v(i: Int) = springs[i].value
@@ -697,6 +698,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     // ---------- drawing ----------
     private val rect = RectF()
+    private val cardRect = RectF()
+    private var cardR = 0f
+    private val cardClipPath = android.graphics.Path()
+    private val shadowCasterRect = RectF()
+    private var musicTintEnabled = false
+    private var musicTintColor = 0
+    private var musicTintShader: LinearGradient? = null
+    private val musicTintMatrix = Matrix()
+    private val musicTintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var musicAmbientEnabled = false
+    private val musicWave = AmbientWave(context)
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -731,7 +743,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var musicTitleText: TextView? = null
     private var musicArtistText: TextView? = null
     private var musicTextGroup: View? = null
-    private var musicTintView: View? = null
     private var musicBoundTrackKey = ""
     private var musicSkipDir = 0
     private var musicSkipAt = 0L
@@ -1131,7 +1142,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         liveEta = null
         liveStatus = null
         transferDetail = null
-        ambient = null
         extraButtons.clear()
         alarmShake?.cancel()
         alarmShake = null
@@ -1151,7 +1161,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         musicArtistText = null
         musicTextGroup?.animate()?.cancel()
         musicTextGroup = null
-        musicTintView = null
         musicBoundTrackKey = ""
         miniMusicArt?.animate()?.cancel()
         miniMusicArt = null
@@ -1282,15 +1291,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     is Content.Siphon -> compactSiphon(c.info).also { glowColor = Colors.INK; glow = 0.45f }
                     else -> Sides(null, null)
                 }
-                val w = compactWidthFor(sides)
-                val cy = cyFor(m, h)
-                swapContent(sides.build(w), w.toInt(), h.toInt(), h / 2f, cy)
-                animateTo(w, h, h / 2f, 1f, glassStrength, 0f, 0f, cy, grow = previous.ordinal < Mode.COMPACT.ordinal || content is Content.Popup)
+                val w = compactWidthFor(sides).roundToInt().toFloat()
+                val hInt = h.roundToInt()
+                val hF = hInt.toFloat()
+                val cy = cyFor(m, hF)
+                swapContent(sides.build(w), w.toInt(), hInt, hF / 2f, cy)
+                animateTo(w, hF, hF / 2f, 1f, glassStrength, 0f, 0f, cy, grow = previous.ordinal < Mode.COMPACT.ordinal || content is Content.Popup)
                 if (previous == Mode.EXPANDED || previous == Mode.PANEL || content is Content.Popup) haptic()
                 if (content is Content.Note && (content as Content.Note).note.silent.not() && previous != Mode.EXPANDED) haptic()
             }
             Mode.EXPANDED, Mode.PANEL -> {
-                val w = expandedW(m)
+                val w = expandedW(m).roundToInt().toFloat()
                 val top = gapTop() + effectiveOffsetY()
                 // Rebuilding the open panel (a group fanned out, a card cleared):
                 // swap instantly and keep your place, no fade-out/fade-in blink.
@@ -1336,7 +1347,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 } else {
                     rawView
                 }
-                val h = min(rawView.measuredHeight.toFloat(), maxH)
+                val h = min(rawView.measuredHeight.toFloat(), maxH).roundToInt().toFloat()
                 val r = min(dpf(if (geometry.isLandscape) 26f else 32f), h / 2f)
                 val cy = cyFor(m, h)
                 swapContent(view, w.toInt(), h.toInt(), r, cy)
@@ -1491,7 +1502,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 Beat.ensure(context, info.playing && !lowPower)
                 if (mode == Mode.EXPANDED) {
                     setCover(info)
+                    configureMusicBackdrop(info)
                     springs[11].to(coverTarget(), k * 0.22f, 1f)
+                    springs[13].to(musicOverlayTarget(), k * 0.35f, 1f)
                     startFrames()
                 }
                 if (trackChanged) {
@@ -1499,15 +1512,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     val dir = consumeMusicSkipDir()
                     val accent = musicTint(info)
                     val light = lighten(accent)
-                    musicTintView?.background = GradientDrawable(
-                        GradientDrawable.Orientation.TOP_BOTTOM,
-                        intArrayOf(
-                            Color.argb(130, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                            Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                            Color.argb(70, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                        ),
-                    )
-                    ambient?.color = light
+                    configureMusicBackdrop(info)
                     progress?.color = light
                     progress?.seed = info.trackKey.hashCode()
                     animateMusicSkipSlide(artImage, musicTextGroup, dir) {
@@ -1524,8 +1529,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 // Right after a tap the player may still report the old state: keep what you pressed.
                 val shownPlaying = if (android.os.SystemClock.uptimeMillis() < optimisticUntil && info.playing != optimisticPlaying) optimisticPlaying else info.playing.also { optimisticUntil = 0L }
                 playButton?.setImageResource(if (shownPlaying) R.drawable.ic_pause else R.drawable.ic_play)
-                ambient?.playing = info.playing && screenActive && !lowPower
+                musicWave.playing = info.playing && screenActive && !lowPower && mode == Mode.EXPANDED
                 progress?.playing = info.playing
+                invalidate()
                 // The app's extra buttons change their look (liked, shuffle on): follow them.
                 syncExtras()
                 updateProgress()
@@ -2086,6 +2092,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         springs[6].to(closeCy, closeK, zY)
         springs[10].to(anchorXFor(mode), closeK, zW)
         springs[11].to(0f, closeK * 0.55f, 1f)
+        springs[13].to(0f, closeK * 0.55f, 1f)
         val bZeta = (HaloTheme.DAMP_SHRINK + motionBounce).coerceIn(0.36f, 0.88f)
         springs[7].to(0f, closeK, 0.85f)
         springs[8].to(bubbleD() * 0.45f, closeK, bZeta)
@@ -2231,8 +2238,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             // One kick per change (later resizes don't repeat it).
             prevMode = mode
         }
-        // Smooth, responsive cover cross-fade (no bounce), blending cleanly over your wallpaper.
+        // Smooth, responsive cover and music backdrop cross-fade on the shared spring loop.
         springs[11].to(coverTarget(), k * 0.45f, 1f)
+        springs[13].to(musicOverlayTarget(), k * 0.45f, 1f)
         val show = bubble != null && mode == Mode.COMPACT
         val bZeta = ((if (show) HaloTheme.DAMP_GROW else HaloTheme.DAMP_SHRINK) + motionBounce).coerceIn(0.32f, 0.85f)
         springs[7].to(if (show) 1f else 0f, k, 0.82f)
@@ -2487,58 +2495,93 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     // Drawing (no allocations per frame)
     // =====================================================================
 
+    /**
+     * Computes ONE canonical card shape ([cardRect], [cardR], [cardClipPath]) shared by every
+     * backdrop layer (fill, wallpaper, live video, music cover, music tint, ambient wave, and
+     * glass rim). No layer can ever be narrower or misaligned against the card path.
+     */
+    private fun computeCardGeometry(hasLiveVideo: Boolean): Boolean {
+        if (v(0) < 1f || v(1) < 1f) return false
+        computeLiquid()
+        val w = v(0) * lqW
+        val h = v(1) * lqH
+        pillRect(w, h, v(6), cardRect)
+        if (!animating || hasLiveVideo) {
+            cardRect.set(
+                cardRect.left.roundToInt().toFloat(),
+                cardRect.top.roundToInt().toFloat(),
+                cardRect.right.roundToInt().toFloat(),
+                cardRect.bottom.roundToInt().toFloat(),
+            )
+        }
+        cardR = min(max(v(2), 0f), min(cardRect.width(), cardRect.height()) / 2f)
+        rect.set(cardRect)
+        cardClipPath.reset()
+        if (liquidBent() && !hasLiveVideo) {
+            cardClipPath.set(liquidPath(cardRect, cardR))
+        } else {
+            cardClipPath.addRoundRect(cardRect, cardR, cardR, android.graphics.Path.Direction.CW)
+        }
+        return true
+    }
+
+    private fun musicOverlayTarget(): Float =
+        if (content is Content.Music && mode == Mode.EXPANDED) 1f else 0f
+
+    private fun configureMusicBackdrop(info: MusicInfo) {
+        val p = Prefs.get(context)
+        val accent = musicTint(info)
+        musicTintEnabled = p.getBoolean(Prefs.MP_TINT, true)
+        if (musicTintEnabled && (musicTintShader == null || musicTintColor != accent)) {
+            musicTintColor = accent
+            musicTintShader = LinearGradient(
+                0f, 0f, 0f, 1f,
+                intArrayOf(
+                    Color.argb(130, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                    Color.argb(70, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                ),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        musicAmbientEnabled = p.getBoolean(Prefs.MP_AMBIENT, true) && !lowPower
+        musicWave.color = lighten(accent)
+        musicWave.playing = info.playing && screenActive && !lowPower && mode == Mode.EXPANDED
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val a = v(3).coerceIn(0f, 1f)
         if (a <= 0.01f || v(0) < 1f || v(1) < 1f) return
-        computeLiquid()
-        val w = v(0) * lqW
-        val h = v(1) * lqH
-        pillRect(w, h, v(6), rect)
-        val r = min(max(v(2), 0f), h / 2f)
-        val glass = glassCur.coerceIn(0f, 1f)
+        val hasLiveVideo = isVideoHostReady() && (videoHost?.alpha ?: 0f) > 0.01f
+        if (!computeCardGeometry(hasLiveVideo)) return
+        val w = cardRect.width()
+        val r = cardR
 
         val shadow = shadowCur.coerceIn(0f, 1f)
-        // A real blurred shadow is costly to redraw every frame at a new size
-        // (that's what made slower phones stutter as the island opened). While
-        // the shape moves, a few soft layers stand in for it; the blur comes
-        // back once it settles.
+        // Outer drop shadow draws outside the card clip; keep the shadow caster inset by 0.5px
+        // when settled so zero dark anti-aliased fringe leaks outside the unified card path.
         if (shadow > 0.02f && !animating) {
+            fillPaint.color = Color.argb((255 * a).toInt(), 0, 0, 0)
             fillPaint.setShadowLayer(dpf(22f), 0f, dpf(8f), Color.argb((150 * shadow * a).toInt(), 0, 0, 0))
+            shadowCasterRect.set(cardRect)
+            shadowCasterRect.inset(0.5f, 0.5f)
+            val sr = (r - 0.5f).coerceAtLeast(0f)
+            canvas.drawRoundRect(shadowCasterRect, sr, sr, fillPaint)
+            fillPaint.clearShadowLayer()
         } else {
             fillPaint.clearShadowLayer()
             if (shadow > 0.02f) {
                 for (i in 1..3) {
                     val g = dpf(5f) * i
-                    shadowRect.set(rect.left - g * 0.6f, rect.top + g * 0.4f, rect.right + g * 0.6f, rect.bottom + g * 1.3f)
+                    shadowRect.set(cardRect.left - g * 0.6f, cardRect.top + g * 0.4f, cardRect.right + g * 0.6f, cardRect.bottom + g * 1.3f)
                     shadowPaint.color = Color.argb((34 * shadow * a / i).toInt(), 0, 0, 0)
                     canvas.drawRoundRect(shadowRect, r + g, r + g, shadowPaint)
                 }
             }
         }
-        val fillAlpha = 255 - (80 * glass).toInt()
-        fillPaint.color = Color.argb((fillAlpha * a).toInt(), (16 * glass).toInt(), (16 * glass).toInt(), (20 * glass).toInt())
-        val hasLiveVideo = isVideoHostReady() && (videoHost?.alpha ?: 0f) > 0.01f
-        if (hasLiveVideo) {
-            // Pixel-align the backdrop rect with videoHost's rounded outline and inset by 0.5px
-            // so neither black fill nor poster pixels can peek out as a hairline seam around live video.
-            rect.set(
-                rect.left.roundToInt().toFloat(),
-                rect.top.roundToInt().toFloat(),
-                rect.right.roundToInt().toFloat(),
-                rect.bottom.roundToInt().toFloat(),
-            )
-            rect.inset(0.5f, 0.5f)
-            val ir = (r - 0.5f).coerceAtLeast(0f)
-            canvas.drawRoundRect(rect, ir, ir, fillPaint)
-            frameFor(v(8), bubbleCenterX(w, v(8)), v(6))
-            drawPicture(canvas, ir, a)
-            rect.inset(-0.5f, -0.5f)
-        } else {
-            if (liquidBent()) canvas.drawPath(liquidPath(rect, r), fillPaint) else canvas.drawRoundRect(rect, r, r, fillPaint)
-            frameFor(v(8), bubbleCenterX(w, v(8)), v(6))
-            drawPicture(canvas, r, a)
-        }
+        frameFor(v(8), bubbleCenterX(w, v(8)), v(6))
         drawBubble(canvas, w, a)
     }
 
@@ -2553,42 +2596,91 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     override fun dispatchDraw(canvas: Canvas) {
         val vh = videoHost
+        val a = v(3).coerceIn(0f, 1f)
         val vhCanAttach = vh != null &&
             vh.visibility == View.VISIBLE &&
             videoOutlineValid &&
             !liveRect.isEmpty &&
             liveRect.width() >= 2f &&
             liveRect.height() >= 2f &&
-            v(3) > 0.01f
+            a > 0.01f
         val hasLiveVideo = vhCanAttach && isVideoHostReady() && (vh?.alpha ?: 0f) > 0.01f
-        // Always clip canvas to the exact pill/card rounded path when drawing videoHost so
-        // no GPU/outline-lag square frame can ever appear on cold start or repeat triggers.
-        if (vhCanAttach && vh != null) {
-            videoClipRect.set(
-                liveRect.left.roundToInt().toFloat(),
-                liveRect.top.roundToInt().toFloat(),
-                liveRect.right.roundToInt().toFloat(),
-                liveRect.bottom.roundToInt().toFloat(),
-            )
-            val cr = liveR.coerceAtMost(min(videoClipRect.width(), videoClipRect.height()) / 2f)
-            mediaClipPath.reset()
-            mediaClipPath.addRoundRect(videoClipRect, cr, cr, android.graphics.Path.Direction.CW)
-            val save = canvas.save()
-            canvas.clipPath(mediaClipPath)
-            drawChild(canvas, vh, drawingTime)
-            canvas.restoreToCount(save)
+
+        // ONE unified backdrop container clipped by ONE shared cardClipPath with identical float bounds:
+        // dark fill, wallpaper/poster/GIF, live video, music cover blur, music tint, ambient wave,
+        // and inset Liquid Glass rim all share the exact same bounds so no edge seam can ever form.
+        if (a > 0.01f && computeCardGeometry(hasLiveVideo)) {
+            val glass = glassCur.coerceIn(0f, 1f)
+            val fillAlpha = 255 - (80 * glass).toInt()
+            fillPaint.clearShadowLayer()
+            fillPaint.color = Color.argb((fillAlpha * a).toInt(), (16 * glass).toInt(), (16 * glass).toInt(), (20 * glass).toInt())
+
+            val bgSave = canvas.save()
+            canvas.clipPath(cardClipPath)
+
+            // 1. Base dark card fill across exact cardRect.
+            canvas.drawRect(cardRect, fillPaint)
+
+            // 2. Island/panel picture, GIF, or loading poster (and cover wash when static).
+            frameFor(v(8), bubbleCenterX(cardRect.width(), v(8)), v(6))
+            drawPicture(canvas, cardR, a)
+
+            // 3. Live video surface (never resized; clipped to the exact shared cardClipPath).
+            if (vhCanAttach && vh != null) {
+                drawChild(canvas, vh, drawingTime)
+            }
+
+            // 4. Blurred music album cover wash over live video when live video is playing.
+            if (hasLiveVideo && backdropOwner != BackdropOwner.PANEL) {
+                drawMusicCoverOverlay(canvas)
+            }
+
+            // 5 & 6. Expanded music accent tint + ambient wave over exact full cardRect bounds.
+            drawMusicBackdropOverlay(canvas, a)
+
+            // 7. Liquid Glass sheen and rim (stroke strictly inset by half its width inside cardRect).
+            drawForegroundChrome(canvas, hasLiveVideo)
+
+            canvas.restoreToCount(bgSave)
+
+            if (mode == Mode.IDLE && previewing()) {
+                previewPaint.color = Colors.INK
+                val inset = previewPaint.strokeWidth / 2f
+                canvas.drawCircle(cardRect.centerX(), cardRect.centerY(), min(cardRect.width(), cardRect.height()) / 2f + inset, previewPaint)
+            }
         }
-        // When live video is rendering, draw the music album cover wash cleanly OVER videoHost
-        // (and never over a frozen poster beneath it).
-        if (hasLiveVideo && backdropOwner != BackdropOwner.PANEL) {
-            drawMusicCoverOverlay(canvas)
-        }
-        drawForegroundChrome(canvas, hasLiveVideo)
+
         for (i in 0 until childCount) {
             val child = getChildAt(i)
             if (child !== vh && (child.visibility == View.VISIBLE || child.animation != null)) {
                 drawChild(canvas, child, drawingTime)
             }
+        }
+    }
+
+    /** Draws music accent tint and ambient audio waves inside the unified clipped card container. */
+    private fun drawMusicBackdropOverlay(canvas: Canvas, a: Float) {
+        val mMix = v(13).coerceIn(0f, 1f)
+        if (mMix <= 0.01f || backdropOwner == BackdropOwner.PANEL) return
+        val grow = growth()
+        val f = a * grow * mMix
+        if (f <= 0.01f) return
+        if (musicTintEnabled) {
+            val sh = musicTintShader
+            if (sh != null) {
+                musicTintMatrix.reset()
+                musicTintMatrix.setScale(1f, cardRect.height())
+                musicTintMatrix.postTranslate(0f, cardRect.top)
+                sh.setLocalMatrix(musicTintMatrix)
+                musicTintPaint.shader = sh
+                musicTintPaint.alpha = (255 * f).toInt().coerceIn(0, 255)
+                canvas.drawRect(cardRect, musicTintPaint)
+            }
+        }
+        if (musicAmbientEnabled && !lowPower) {
+            val allowWave = screenActive && mode == Mode.EXPANDED && content is Content.Music && animScale() > 0f
+            val needsNext = musicWave.drawInRect(canvas, cardRect, dpf(96f), f, animate = allowWave)
+            if (needsNext && !animating) postInvalidateOnAnimation()
         }
     }
 
@@ -2600,55 +2692,33 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val csh = coverShader ?: return
         val cbmp = coverBlur ?: return
         val wash = coverWash ?: return
-        if (f <= 0.01f || mix <= 0.01f || v(0) < 1f || v(1) < 1f) return
-        val w = v(0) * lqW
-        val h = v(1) * lqH
-        pillRect(w, h, v(6), rect)
-        rect.set(
-            rect.left.roundToInt().toFloat(),
-            rect.top.roundToInt().toFloat(),
-            rect.right.roundToInt().toFloat(),
-            rect.bottom.roundToInt().toFloat(),
-        )
-        val r = min(max(v(2), 0f), rect.height() / 2f)
-        paintCropped(canvas, csh, cbmp, r, f * mix)
+        if (f <= 0.01f || mix <= 0.01f || cardRect.width() < 1f || cardRect.height() < 1f) return
+        rect.set(cardRect)
+        paintCropped(canvas, csh, cbmp, cardR, f * mix)
         coverMatrix.reset()
-        coverMatrix.setScale(1f, rect.height())
-        coverMatrix.postTranslate(0f, rect.top)
+        coverMatrix.setScale(1f, cardRect.height())
+        coverMatrix.postTranslate(0f, cardRect.top)
         wash.setLocalMatrix(coverMatrix)
         washPaint.shader = wash
         washPaint.alpha = (255 * f * mix).toInt().coerceIn(0, 255)
-        canvas.drawRoundRect(rect, r, r, washPaint)
+        canvas.drawRect(cardRect, washPaint)
     }
 
     /**
-     * Draws Liquid Glass rim, subtle glow, and camera preview outline cleanly OVER the live video
-     * surface (and beneath interactive UI slots), eliminating the hairline edge seam caused by
-     * integer video clipping over an underlying border stroke.
+     * Draws Liquid Glass rim and subtle glow inside the unified clipped card container using
+     * exact [cardRect] bounds, with all rim strokes inset by half their width so no edge seam forms.
      */
     private fun drawForegroundChrome(canvas: Canvas, hasLiveVideo: Boolean) {
         val a = v(3).coerceIn(0f, 1f)
-        if (a <= 0.01f || v(0) < 1f || v(1) < 1f) return
-        val w = v(0) * lqW
-        val h = v(1) * lqH
-        pillRect(w, h, v(6), rect)
-        if (hasLiveVideo) {
-            rect.set(
-                rect.left.roundToInt().toFloat(),
-                rect.top.roundToInt().toFloat(),
-                rect.right.roundToInt().toFloat(),
-                rect.bottom.roundToInt().toFloat(),
-            )
-        }
-        val r = min(max(v(2), 0f), rect.height() / 2f)
+        if (a <= 0.01f || cardRect.width() < 1f || cardRect.height() < 1f) return
+        rect.set(cardRect)
+        val r = cardR
         val edge = edgeCur.coerceIn(0f, 1f)
         val mediaActive = hasActiveMediaBackdrop(hasLiveVideo)
         val grow = growth()
         val glassAmt = glassCur.coerceIn(0f, 1f)
 
         if ((mode != Mode.IDLE && mode != Mode.HIDDEN) || (animating && glassAmt > 0.02f && grow > 0.02f)) {
-            // On live wallpapers / rich backdrops, keep the glass rim whisper-soft so no stark
-            // white wireframe line frames the video; dark islands keep their full Liquid Glass rim.
             val mediaAtten = if (hasLiveVideo) 0.22f else if (mediaActive) 0.45f else 1f
             val shine = a * grow * glassAmt * (0.6f + 0.4f * edge) * mediaAtten
             if (shine > 0.02f) drawShine(canvas, r, shine)
@@ -2656,7 +2726,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             edgePaint.color = Color.argb((26 * edge * a).toInt(), 255, 255, 255)
             val inset = edgePaint.strokeWidth / 2f
             rect.inset(inset, inset)
-            canvas.drawRoundRect(rect, r - inset, r - inset, edgePaint)
+            val ir = (r - inset).coerceAtLeast(0f)
+            canvas.drawRoundRect(rect, ir, ir, edgePaint)
             rect.inset(-inset, -inset)
         }
 
@@ -2664,14 +2735,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             glowPaint.color = Color.argb((100 * glow * a).toInt(), Color.red(glowColor), Color.green(glowColor), Color.blue(glowColor))
             val inset = glowPaint.strokeWidth / 2f
             rect.inset(inset, inset)
-            canvas.drawRoundRect(rect, r - inset, r - inset, glowPaint)
+            val ir = (r - inset).coerceAtLeast(0f)
+            canvas.drawRoundRect(rect, ir, ir, glowPaint)
             rect.inset(-inset, -inset)
-        }
-
-        if (mode == Mode.IDLE && previewing()) {
-            previewPaint.color = Colors.INK
-            val inset = previewPaint.strokeWidth / 2f
-            canvas.drawCircle(rect.centerX(), rect.centerY(), min(rect.width(), rect.height()) / 2f + inset, previewPaint)
         }
     }
 
@@ -2706,7 +2772,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         rimPaint.strokeWidth = sw
         rimPaint.alpha = al
         rect.inset(sw / 2f, sw / 2f)
-        canvas.drawRoundRect(rect, r - sw / 2f, r - sw / 2f, rimPaint)
+        val ir = (r - sw / 2f).coerceAtLeast(0f)
+        canvas.drawRoundRect(rect, ir, ir, rimPaint)
         rect.inset(-sw / 2f, -sw / 2f)
     }
 
@@ -2740,24 +2807,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return max(byH, byW).coerceIn(0f, 1f)
     }
 
-    private fun paintAnimatedDrawable(canvas: Canvas, dr: android.graphics.drawable.AnimatedImageDrawable, r: Float, alpha: Float, zoom: Float = 1f) {
+    private fun paintAnimatedDrawable(canvas: Canvas, dr: android.graphics.drawable.AnimatedImageDrawable, @Suppress("UNUSED_PARAMETER") r: Float, alpha: Float, zoom: Float = 1f) {
         val iw = dr.intrinsicWidth
         val ih = dr.intrinsicHeight
         if (iw <= 0 || ih <= 0) return
-        val f = if (shareFrame) picFrame else rect
+        val f = if (shareFrame) picFrame else cardRect
         val s = max(f.width() / iw, f.height() / ih) * zoom
         val dw = iw * s
         val dh = ih * s
         val dl = (f.centerX() - dw / 2f).toInt()
         val dt = (f.centerY() - dh / 2f).toInt()
-        mediaClipPath.reset()
-        mediaClipPath.addRoundRect(rect, r, r, android.graphics.Path.Direction.CW)
-        canvas.save()
-        canvas.clipPath(mediaClipPath)
+        // Already clipped by dispatchDraw's single unified cardClipPath.
         dr.setBounds(dl, dt, (dl + dw).toInt(), (dt + dh).toInt())
         dr.alpha = (255 * alpha).toInt().coerceIn(0, 255)
         dr.draw(canvas)
-        canvas.restore()
     }
 
     private fun drawPanelCanvasBackdrop(canvas: Canvas, r: Float, alpha: Float, posterAlpha: Float, settleZoom: Float) {
@@ -2823,12 +2886,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             if (mix > 0.01f && csh != null && cbmp != null && wash != null) {
                 paintCropped(canvas, csh, cbmp, r, inF * mix)
                 coverMatrix.reset()
-                coverMatrix.setScale(1f, rect.height())
-                coverMatrix.postTranslate(0f, rect.top)
+                coverMatrix.setScale(1f, cardRect.height())
+                coverMatrix.postTranslate(0f, cardRect.top)
                 wash.setLocalMatrix(coverMatrix)
                 washPaint.shader = wash
                 washPaint.alpha = (255 * inF * mix).toInt()
-                canvas.drawRoundRect(rect, r, r, washPaint)
+                canvas.drawRect(cardRect, washPaint)
             }
         }
     }
@@ -2857,18 +2920,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         picMatrix.postTranslate(f.centerX() - bmp.width * s / 2f, f.centerY() - bmp.height * s / 2f)
     }
 
-    private fun paintCropped(canvas: Canvas, shader: BitmapShader, bmp: Bitmap, r: Float, alpha: Float, zoom: Float = 1f) {
+    private fun paintCropped(canvas: Canvas, shader: BitmapShader, bmp: Bitmap, @Suppress("UNUSED_PARAMETER") r: Float, alpha: Float, zoom: Float = 1f) {
         cropMatrix(bmp, zoom)
         shader.setLocalMatrix(picMatrix)
         picPaint.shader = shader
         picPaint.alpha = (255 * alpha).toInt().coerceIn(0, 255)
-        canvas.drawRoundRect(rect, r, r, picPaint)
+        canvas.drawRect(cardRect, picPaint)
     }
 
-    private fun dim(canvas: Canvas, r: Float, amount: Float) {
+    private fun dim(canvas: Canvas, @Suppress("UNUSED_PARAMETER") r: Float, amount: Float) {
         if (amount <= 0.01f) return
         dimPaint.color = Color.argb((255 * amount).toInt().coerceIn(0, 255), 0, 0, 0)
-        canvas.drawRoundRect(rect, r, r, dimPaint)
+        canvas.drawRect(cardRect, dimPaint)
     }
 
     // ----- Music cover backdrop -----
@@ -3234,8 +3297,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         }
         val lp = LayoutParams(w, h, Gravity.TOP or Gravity.START).apply {
-            leftMargin = (clampCx(anchorXFor(mode), w.toFloat()) - w / 2f).toInt()
-            topMargin = (cy - h / 2f).toInt()
+            leftMargin = (clampCx(anchorXFor(mode), w.toFloat()) - w / 2f).roundToInt()
+            topMargin = (cy - h / 2f).roundToInt()
         }
         addView(s, lp)
         slot = s
@@ -3758,16 +3821,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             recPulse?.pause()
             alarmShake?.pause()
             wave?.still = true
-            ambient?.playing = false
+            musicWave.playing = false
             multiGlyph?.still = true
             multiCardGlyph?.still = true
         } else {
             recPulse?.let { if (it.isPaused && allowed) it.resume() }
             alarmShake?.let { if (it.isPaused && allowed) it.resume() }
             wave?.still = !allowed
-            (content as? Content.Music)?.info?.let { m ->
-                ambient?.playing = m.playing && allowed
-            }
+            val playingMusic = (content as? Content.Music)?.info?.playing == true
+            musicWave.playing = playingMusic && allowed && mode == Mode.EXPANDED
+            if (musicWave.playing) invalidate()
             val stillGlyph = !allowed || animScale() <= 0f
             multiGlyph?.still = stillGlyph
             multiCardGlyph?.still = stillGlyph
@@ -4735,31 +4798,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun buildExpandedMusic(info: MusicInfo, w: Int, top: Float): View {
         Beat.ensure(context, info.playing && !lowPower)
         val p = Prefs.get(context)
-        val root = FrameLayout(context)
-        // The blurred cover is drawn by the island itself (see drawPicture), so it
-        // can cross-fade with your island picture as the card opens.
+        // Blurred cover, accent tint, and ambient waves all render inside IslandView's single
+        // unified clipped backdrop container (zero per-layer seams or width mismatches).
         setCover(info)
+        configureMusicBackdrop(info)
         musicBoundTrackKey = info.trackKey
         val accent = musicTint(info)
-        if (p.getBoolean(Prefs.MP_TINT, true)) {
-            val tintV = View(context).apply {
-                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(
-                    Color.argb(130, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                    Color.argb(55, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                    Color.argb(70, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                ))
-            }
-            musicTintView = tintV
-            root.addView(tintV, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        } else musicTintView = null
-        if (p.getBoolean(Prefs.MP_AMBIENT, true) && !lowPower) {
-            val amb = AmbientWave(context).apply {
-                color = lighten(accent)
-                playing = info.playing
-            }
-            ambient = amb
-            root.addView(amb, LayoutParams(LayoutParams.MATCH_PARENT, dp(96), Gravity.BOTTOM))
-        } else ambient = null
         val col = card()
         val wv = WaveformView(context).apply {
             color = Colors.INK
@@ -4884,16 +4928,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         extras.getOrNull(1)?.let { seekRow.addView(extraButton(info, it), LinearLayout.LayoutParams(dp(34), dp(34))) }
         b.addView(seekRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         col.addView(b)
-
-        root.addView(col, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        return root
+        return col
     }
 
     /** Play/pause shown before the player confirms it (so the button answers at once). */
     private var optimisticPlaying = false
     private var optimisticUntil = 0L
 
-    private var ambient: AmbientWave? = null
     private val extraButtons = ArrayList<Pair<ImageView, String>>()
 
     /** The album's colour, deep enough for white text over it. */
