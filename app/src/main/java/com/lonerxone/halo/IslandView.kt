@@ -127,6 +127,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     /** On the lock screen: the notification center stays shut (your notifications are private). */
     var onLockScreen = false
 
+    /** Authoritative activity kind for split bubble progress rings, equaliser, breathing dot, and badges. */
+    enum class BubbleKind {
+        GENERIC, MUSIC, TIMER, DOWNLOAD, RECORDING, CALL, LIVE, NAV, TORCH, ALARM, OTP, BELL,
+    }
+
     /** A second live activity shown as a small circle beside the pill. */
     class Bubble(
         val key: String,
@@ -136,6 +141,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val progress: Float,
         /** A small companion (the bell), rather than a full second activity. */
         val small: Boolean = false,
+        /** Authoritative task kind (never guessed from free text). */
+        val kind: BubbleKind = BubbleKind.GENERIC,
+        /** Optional item count for a compact corner badge. */
+        val count: Int = 0,
+        /** Whether the background activity is actively running. */
+        val active: Boolean = false,
         /** Hold it: open the app behind it. */
         val onHold: (() -> Unit)? = null,
         val onTap: () -> Unit,
@@ -240,8 +251,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private var videoOutlineValid = false
     private var videoDesiredActive = false
     private val videoOutlineRect = Rect()
-    private val mediaClipPath = android.graphics.Path()
     private val videoClipRect = RectF()
+    private var videoClipR = 0f
     private val animCallback = object : Drawable.Callback {
         override fun invalidateDrawable(who: Drawable) {
             invalidate()
@@ -272,8 +283,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 removeCallbacks(timerTick)
                 post(timerTick)
             }
-            if (content is Content.Music && mode != Mode.PANEL && mode != Mode.HIDDEN) {
-                Beat.ensure(context, (content as Content.Music).info.playing && !lowPower)
+            val musicPlayingMain = content is Content.Music && (content as Content.Music).info.playing && mode != Mode.PANEL && mode != Mode.HIDDEN
+            val musicPlayingBubble = mode == Mode.COMPACT && bubble?.kind == BubbleKind.MUSIC && bubble?.active == true
+            if (musicPlayingMain || musicPlayingBubble) {
+                Beat.ensure(context, !lowPower && !isRecordingLight())
             }
         }
     }
@@ -402,7 +415,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             alpha = 0f
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(v: View, outline: Outline) {
-                    if (liveRect.isEmpty || v.width <= 1 || v.height <= 1) {
+                    if (videoClipRect.isEmpty || v.width <= 1 || v.height <= 1) {
                         videoOutlineValid = false
                         videoOutlineRect.setEmpty()
                         // Never call setRect(0,0,0,0) (which maps to setEmpty() and disables clipToOutline in HWUI).
@@ -411,10 +424,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     }
                     val ox = v.left + v.translationX
                     val oy = v.top + v.translationY
-                    val l = (liveRect.left - ox).roundToInt().coerceIn(0, v.width)
-                    val t = (liveRect.top - oy).roundToInt().coerceIn(0, v.height)
-                    val r = (liveRect.right - ox).roundToInt().coerceIn(l, v.width)
-                    val b = (liveRect.bottom - oy).roundToInt().coerceIn(t, v.height)
+                    val l = (videoClipRect.left - ox).roundToInt().coerceIn(0, v.width)
+                    val t = (videoClipRect.top - oy).roundToInt().coerceIn(0, v.height)
+                    val r = (videoClipRect.right - ox).roundToInt().coerceIn(l, v.width)
+                    val b = (videoClipRect.bottom - oy).roundToInt().coerceIn(t, v.height)
                     if (r - l <= 1 || b - t <= 1) {
                         videoOutlineValid = false
                         videoOutlineRect.setEmpty()
@@ -422,7 +435,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         return
                     }
                     videoOutlineRect.set(l, t, r, b)
-                    outline.setRoundRect(l, t, r, b, liveR.coerceAtMost(minOf(r - l, b - t) / 2f))
+                    outline.setRoundRect(l, t, r, b, videoClipR.coerceAtMost(minOf(r - l, b - t) / 2f))
                     videoOutlineValid = true
                 }
             }
@@ -589,7 +602,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val host = videoHost ?: return false
         val video = liveVideoView ?: return false
         if (host.visibility != View.VISIBLE) return false
-        val clipReady = !liveRect.isEmpty && liveRect.width() >= 2f && liveRect.height() >= 2f
+        val clipReady = !videoClipRect.isEmpty && videoClipRect.width() >= 2f && videoClipRect.height() >= 2f
         return isVideoHostLayoutReady() && clipReady && videoOutlineValid && video.transformReady && video.firstFrameRendered
     }
 
@@ -601,17 +614,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         host.translationX = 0f
         host.translationY = 0f
         val zoom = 1f + 0.055f * (1f - grow)
-        val clipReady = !liveRect.isEmpty && liveRect.width() >= 2f && liveRect.height() >= 2f
-        // Continuously adapt the live video crop to the exact animated pill/card dimensions in
-        // lockstep with the shape spring, applying the updated TextureView matrix on this same VSync.
+        val clipReady = !videoClipRect.isEmpty && videoClipRect.width() >= 2f && videoClipRect.height() >= 2f
+        // Continuously adapt the live video crop to the exact animated pill/card+bubble dimensions
+        // in lockstep with the shape spring, applying the updated TextureView matrix on this VSync.
         if (clipReady) {
-            liveVideoView?.setViewport(liveRect.centerX(), liveRect.centerY(), liveRect.width(), liveRect.height(), zoom)
+            liveVideoView?.setViewport(videoClipRect.centerX(), videoClipRect.centerY(), videoClipRect.width(), videoClipRect.height(), zoom)
         }
         val layoutReady = isVideoHostLayoutReady()
         if (layoutReady && clipReady) {
             host.invalidateOutline()
             if (host.visibility == View.INVISIBLE && videoOutlineValid) {
-                // Layout, liveRect, and rounded outline are all current: promote to VISIBLE at
+                // Layout, videoClipRect, and rounded outline are all current: promote to VISIBLE at
                 // alpha 0 so TextureView can decode and render frame 1 at the exact crop.
                 videoDimView?.alpha = 0f
                 host.alpha = 0f
@@ -620,7 +633,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         } else {
             videoOutlineValid = false
         }
-        // Keep alpha strictly 0 until layout, liveRect, outline, crop transform, and first real
+        // Keep alpha strictly 0 until layout, videoClipRect, outline, crop transform, and first real
         // decoded frame are all ready so zero square frames can ever flash before the island appears.
         if (isVideoHostReady()) {
             val blend = if (ownerCrossfade < 0.99f && backdropOwner == BackdropOwner.ISLAND && ownerCrossfadeFrom == BackdropOwner.PANEL && !isSamePanelAndIslandVideo()) {
@@ -637,7 +650,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (android.util.Log.isLoggable("HaloVideo", android.util.Log.VERBOSE)) {
             android.util.Log.v(
                 "HaloVideo",
-                "mode=$mode owner=$backdropOwner live=[${liveRect.left.toInt()},${liveRect.top.toInt()},${liveRect.right.toInt()},${liveRect.bottom.toInt()}] " +
+                "mode=$mode owner=$backdropOwner clip=[${videoClipRect.left.toInt()},${videoClipRect.top.toInt()},${videoClipRect.right.toInt()},${videoClipRect.bottom.toInt()}] " +
                     "vp=(${liveVideoView?.currentViewportSummary()}) outline=[${videoOutlineRect.left},${videoOutlineRect.top},${videoOutlineRect.right},${videoOutlineRect.bottom}] " +
                     "host=${host.width}x${host.height} hostA=${"%.2f".format(host.alpha)} posterA=${"%.2f".format(posterFade)}",
             )
@@ -656,10 +669,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         private set
     private var content: Content = Content.None
     private var bubble: Bubble? = null
+    /** Retained while the split bubble flows back into the capsule or shrinks on task end (no hard cut). */
+    private var drawnBubble: Bubble? = null
+    private var bubbleEnding = false
+    private var bubbleAbsorbKicked = false
+    private var bubbleDetachedKicked = false
+    private var bubblePressed = false
     private var hidden = false
     private var expanded = false
     private var panelOpen = false
     private var builtKey: String? = null
+
+    private fun activeBubble(): Bubble? = bubble ?: drawnBubble
 
     // ---------- springs ----------
     // 0 w, 1 h, 2 radius, 3 alpha, 4 glass, 5 shadow, 6 centre y, 7 bubble alpha, 8 bubble size, 9 edge
@@ -667,7 +688,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     // 11 = how much of the music cover shows (0 = your island picture, 1 = the cover).
     // 12 = how far the side bubble has split off the pill (0 inside it, 1 apart), for the droplet neck.
     // 13 = expanded music card backdrop overlay mix (tint + ambient wave, shared spring).
-    private val springs = Array(14) { i -> Spring(0f, if (i in setOf(0, 1, 2, 6, 8, 10)) 0.4f else 0.002f) }
+    // 14 = bubble press squish scale (1 = resting, ~0.83 = pressed down, bounces back on release).
+    private val springs = Array(15) { i ->
+        Spring(if (i == 14) 1f else 0f, if (i in setOf(0, 1, 2, 6, 8, 10)) 0.4f else 0.002f)
+    }
     private val morphSpring = Spring(1f, 0.002f)
     private var morphPeak = 1f
     private fun v(i: Int) = springs[i].value
@@ -709,6 +733,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private val cardRect = RectF()
     private var cardR = 0f
     private val cardClipPath = android.graphics.Path()
+    private val bubblePath = android.graphics.Path()
+    private val combinedClipPath = android.graphics.Path()
+    private val combinedRect = RectF()
+    private val bubbleShapeRect = RectF()
+    private var bubbleVisible = false
+    private var bubbleNeckActive = false
+    private var bubbleLiveX = 0f
+    private var bubbleLiveY = 0f
+    private var bubbleLiveRx = 0f
+    private var bubbleLiveRy = 0f
+    private var bubbleAlphaCur = 0f
+    private var bubbleContentAlpha = 0f
     private val shadowCasterRect = RectF()
     private var musicTintEnabled = false
     private var musicTintColor = 0
@@ -728,14 +764,32 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         style = Paint.Style.STROKE
         strokeWidth = dpf(1.5f)
     }
-    private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
     private val bubbleImagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val bubbleScrimPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val bubbleTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
     private val bubbleRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
-        strokeWidth = dpf(2.2f)
+        strokeWidth = dpf(2.1f)
+    }
+    private val bubbleBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val bubbleDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val bubbleBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val bubbleBadgeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dpf(1.4f)
+    }
+    private val bubbleBadgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
     private val bubbleRect = RectF()
+    private val bubbleArcRect = RectF()
+    private val bubbleBarRect = RectF()
+    private val bubbleBadgeRect = RectF()
     private val matrix = Matrix()
     private val iconCache = HashMap<Int, Drawable?>()
     private var bubbleShaderFor: Bitmap? = null
@@ -799,6 +853,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             updateTimer()
             updateClock()
             updateCharge()
+            if (mode == Mode.COMPACT && bubble?.kind == BubbleKind.TIMER && bubble?.active == true) invalidate()
             if (mode == Mode.EXPANDED && content is Content.Popup) IslandStore.holdPop(4_000L)
             val idleFor = SystemClock.uptimeMillis() - lastTouch
             if (mode == Mode.PANEL && idleFor > 15_000L) {
@@ -873,10 +928,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         // The bubble's activity is becoming the main one (you tapped the bubble):
         // remember where the bubble is so the pill grows out of it, and the old
         // main one shrinks into the new bubble.
-        val oldBubble = bubble
+        val prevB = bubble ?: drawnBubble
         val newKey = keyOf(newContent)
-        if (oldBubble != null && !oldBubble.small && newKey != null && newKey == oldBubble.key && v(7) > 0.3f && mode == Mode.COMPACT) {
-            swapFrom = floatArrayOf(bubbleCenterX(v(0), v(8)), v(8))
+        if (prevB != null && !prevB.small && newKey != null && newKey == prevB.key && v(7) > 0.15f && (mode == Mode.COMPACT || prevMode == Mode.COMPACT)) {
+            val sx = if (bubbleVisible) bubbleLiveX else bubbleCenterX(v(0), v(8))
+            val sd = max(v(8), dpf(18f))
+            swapFrom = floatArrayOf(sx, sd)
         }
         if (!canExpand(newContent)) expanded = false
         if (newContent is Content.Call && !wasCall) expanded = false
@@ -998,15 +1055,27 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         else -> geometry.screenW / 2f + offsetX
     }
 
-    /** Space the round bubble takes to the right of the pill. */
-    private fun bubbleExtra(): Float =
-        if (bubble != null && mode == Mode.COMPACT) (if (bubble?.small == true) dpf(5f) else dpf(6f)) + bubbleD() else 0f
+    private fun bubbleGap(b: Bubble? = activeBubble()): Float =
+        if (b?.small == true) dpf(5.5f) else dpf(7f)
+
+    /** Space the round bubble takes to the right of the pill (scaled smoothly on live frames). */
+    private fun bubbleExtra(forTarget: Boolean = false): Float {
+        if (forTarget) {
+            val b = bubble ?: return 0f
+            return if (mode == Mode.COMPACT) bubbleGap(b) + bubbleD(b) else 0f
+        }
+        val b = activeBubble() ?: return 0f
+        if (idleLike(mode) || v(7) <= 0.01f) return 0f
+        val sp = v(12).coerceIn(0f, 1f)
+        if (sp <= 0.01f) return 0f
+        return (bubbleGap(b) + max(v(8), 0f)) * sp
+    }
 
     /** Keeps a [w]-wide pill (and its bubble) fully on screen, inside side cutouts and edges. */
-    private fun clampCx(anchor: Float, w: Float): Float {
+    private fun clampCx(anchor: Float, w: Float, forTarget: Boolean = false): Float {
         val mLeft = if (idleLike(mode) && !geometry.isLandscape) 0f else safeMarginLeft()
         val mRight = if (idleLike(mode) && !geometry.isLandscape) 0f else safeMarginRight()
-        val extra = bubbleExtra()
+        val extra = bubbleExtra(forTarget)
         val lo = mLeft + w / 2f
         val hi = geometry.screenW - mRight - w / 2f - extra
         return if (lo > hi) (mLeft + geometry.screenW - mRight - extra) / 2f else anchor.coerceIn(lo, hi)
@@ -1062,16 +1131,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
     }
 
-    private fun pillRect(w: Float, h: Float, cy: Float, out: RectF, anchor: Float = v(10)) {
-        val l = clampCx(anchor, w) - w / 2f
+    private fun pillRect(w: Float, h: Float, cy: Float, out: RectF, anchor: Float = v(10), forTarget: Boolean = false) {
+        val l = clampCx(anchor, w, forTarget) - w / 2f
         out.set(l, cy - h / 2f, l + w, cy + h / 2f)
     }
 
     /** The bell is a small companion; a second activity gets a full pill-height circle. */
-    private fun bubbleD(): Float = if (bubble?.small == true) dpf(26f) * sizeScale else compactH()
+    private fun bubbleD(b: Bubble? = activeBubble()): Float =
+        if (b?.small == true) dpf(28f) * sizeScale else compactH()
 
-    private fun bubbleCenterX(pillW: Float, d: Float, anchor: Float = v(10)): Float =
-        clampCx(anchor, pillW) + pillW / 2f + (if (bubble?.small == true) dpf(5f) else dpf(6f)) + d / 2f
+    private fun bubbleCenterX(pillW: Float, d: Float, anchor: Float = v(10), forTarget: Boolean = false): Float {
+        val b = if (forTarget) bubble else activeBubble()
+        val raw = clampCx(anchor, pillW, forTarget) + pillW / 2f + bubbleGap(b) + d / 2f
+        return min(raw, geometry.screenW - safeMarginRight() - d / 2f)
+    }
 
     // =====================================================================
     // State machine
@@ -1084,7 +1157,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun needsTicker() =
         screenActive && mode != Mode.HIDDEN && mode != Mode.IDLE &&
-            (mode == Mode.EXPANDED || mode == Mode.PANEL || content is Content.Call || content is Content.Timer || content is Content.Rec)
+            (mode == Mode.EXPANDED || mode == Mode.PANEL || content is Content.Call || content is Content.Timer || content is Content.Rec ||
+                (mode == Mode.COMPACT && bubble?.kind == BubbleKind.TIMER && bubble?.active == true))
 
     private fun desiredMode(): Mode {
         if (hidden) return Mode.HIDDEN
@@ -1271,8 +1345,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         clearRefs()
         // Keyboard input focus is only active during the Siphon paste-link stage.
         host.setInputFocus(m == Mode.EXPANDED && (content as? Content.Siphon)?.info?.stage == SiphonStage.INPUT)
-        // The beat listener only runs while the bars are actually on screen.
-        if (content !is Content.Music || m == Mode.PANEL || m == Mode.HIDDEN) Beat.ensure(context, false)
+        // The beat listener only runs while music bars are actually on screen (main pill/card or split bubble).
+        val wantsBeat = (content is Content.Music && m != Mode.PANEL && m != Mode.HIDDEN) ||
+            (m == Mode.COMPACT && bubble?.kind == BubbleKind.MUSIC && bubble?.active == true)
+        if (!wantsBeat || isRecordingLight()) {
+            Beat.ensure(context, false)
+        } else if (m == Mode.COMPACT && bubble?.kind == BubbleKind.MUSIC && bubble?.active == true && screenActive && !lowPower) {
+            Beat.ensure(context, true)
+        }
 
         when (m) {
             Mode.HIDDEN -> {
@@ -2049,17 +2129,110 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     /** The mode before the current morph (for arrival and leaving kicks). */
     private var prevMode = Mode.IDLE
 
+    /**
+     * Drives the split bubble's liquid appear (capsule bulge -> neck stretch -> elastic snap -> bounce),
+     * flow-back disappear (flows along concave neck into a swelling capsule), and task-end shrink
+     * (shrinks into itself and is absorbed) from the shared spring system with full interruptibility.
+     */
+    private fun syncBubbleSprings(show: Boolean, stiffness: Float, isClose: Boolean = false) {
+        val b = bubble
+        val curDrawn = drawnBubble
+        val wasShowing = t(7) > 0.5f
+        val targetD = bubbleD(b ?: curDrawn)
+        if (show && b != null) {
+            val swappedKey = curDrawn != null && curDrawn.key != b.key && v(7) > 0.35f
+            drawnBubble = b
+            bubbleEnding = false
+            if (!wasShowing) {
+                bubbleAbsorbKicked = false
+                bubbleDetachedKicked = false
+                // Fresh pop-out starts nestled inside the capsule's right semicircle;
+                // mid-animation reversals continue seamlessly from current position & velocity.
+                if (v(7) <= 0.02f && v(12) <= 0.02f) {
+                    springs[8].snap(targetD * 0.42f)
+                    springs[12].snap(0f)
+                }
+                if (animScale() > 0f && mode == Mode.COMPACT && v(0) > dpf(40f)) {
+                    springs[0].kick(dpf(38f))
+                }
+            } else if (swappedKey && animScale() > 0f) {
+                springs[8].kick(dpf(34f))
+                springs[14].kick(0.95f)
+            }
+            val bZeta = (HaloTheme.DAMP_GROW + motionBounce).coerceIn(0.32f, 0.78f)
+            val splitZeta = (HaloTheme.DAMP_GROW + motionBounce - 0.04f).coerceIn(0.30f, 0.72f)
+            springs[7].to(1f, stiffness * 1.15f, 0.84f)
+            springs[8].to(targetD, stiffness * 1.05f, bZeta)
+            springs[12].to(1f, stiffness * 0.92f, splitZeta)
+        } else {
+            if (curDrawn != null) {
+                if (wasShowing) {
+                    bubbleAbsorbKicked = false
+                    bubbleDetachedKicked = false
+                }
+                val shrinkingEnd = !isClose && mode == Mode.COMPACT && b == null
+                bubbleEnding = shrinkingEnd
+                val endZeta = (HaloTheme.DAMP_SHRINK + motionBounce).coerceIn(0.38f, 0.86f)
+                if (shrinkingEnd) {
+                    springs[7].to(0f, stiffness * 1.1f, 0.88f)
+                    springs[8].to(dpf(2f), stiffness * 1.15f, 0.78f)
+                    springs[12].to(0f, stiffness * 0.95f, endZeta)
+                } else {
+                    springs[7].to(0f, stiffness * 0.92f, 0.88f)
+                    springs[8].to(targetD * 0.54f, stiffness, endZeta)
+                    springs[12].to(0f, stiffness * 1.05f, endZeta)
+                }
+            } else {
+                bubbleEnding = false
+                springs[7].to(0f, stiffness, 0.88f)
+                springs[8].to(targetD * 0.45f, stiffness, 0.82f)
+                springs[12].to(0f, stiffness, 0.82f)
+            }
+            if (bubblePressed) {
+                bubblePressed = false
+                springs[14].to(1f, stiffness, 0.65f)
+            }
+        }
+    }
+
     private fun bubbleOnly() {
         val show = bubble != null && mode == Mode.COMPACT
         val before = t(7)
-        val bZeta = ((if (show) HaloTheme.DAMP_GROW else HaloTheme.DAMP_SHRINK) + motionBounce).coerceIn(0.32f, 0.85f)
-        springs[7].to(if (show) 1f else 0f, k, 0.82f)
-        springs[8].to(if (show) bubbleD() else bubbleD() * 0.45f, k, bZeta)
-        springs[12].to(if (show) 1f else 0f, k, bZeta)
-        if (before != t(7)) {
+        val beforeD = t(8)
+        val beforeSplit = t(12)
+        syncBubbleSprings(show, k)
+        val wantsBeat = (content is Content.Music && mode != Mode.PANEL && mode != Mode.HIDDEN) ||
+            (mode == Mode.COMPACT && bubble?.kind == BubbleKind.MUSIC && bubble?.active == true)
+        if (!wantsBeat || isRecordingLight()) {
+            Beat.ensure(context, false)
+        } else if (mode == Mode.COMPACT && bubble?.kind == BubbleKind.MUSIC && bubble?.active == true && screenActive && !lowPower) {
+            Beat.ensure(context, true)
+        }
+        if (needsTicker()) {
+            removeCallbacks(ticker)
+            postDelayed(ticker, 500L)
+        }
+        val changed = before != t(7) || abs(beforeD - t(8)) > 0.5f || beforeSplit != t(12) ||
+            !springs[0].atRest || !springs[7].atRest || !springs[8].atRest || !springs[12].atRest || !springs[14].atRest
+        if (changed) {
             updateTouchArea()
-            syncLiveMediaPlayback()
-            startFrames()
+            if (animScale() <= 0f || !isAttachedToWindow) {
+                springs[7].snap(t(7))
+                springs[8].snap(t(8))
+                springs[12].snap(t(12))
+                springs[14].snap(1f)
+                if (bubble == null) {
+                    drawnBubble = null
+                    bubbleEnding = false
+                }
+                updateClip()
+                syncLiveMediaPlayback()
+                invalidate()
+            } else {
+                updateClip()
+                syncLiveMediaPlayback(settled = false, animatingNow = true)
+                startFrames()
+            }
         } else {
             invalidate()
         }
@@ -2097,10 +2270,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         springs[10].to(anchorXFor(mode), closeK, zW)
         springs[11].to(0f, closeK * 0.55f, 1f)
         springs[13].to(0f, closeK * 0.55f, 1f)
-        val bZeta = (HaloTheme.DAMP_SHRINK + motionBounce).coerceIn(0.36f, 0.88f)
-        springs[7].to(0f, closeK, 0.85f)
-        springs[8].to(bubbleD() * 0.45f, closeK, bZeta)
-        springs[12].to(0f, closeK, bZeta)
+        syncBubbleSprings(show = false, stiffness = closeK, isClose = true)
         if (scale > 0f) {
             if (useFling && flingVy != 0f) {
                 springs[6].kick(flingVy)
@@ -2153,7 +2323,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             springs[2].snap(sf[1] / 2f)
             springs[10].snap(sf[0])
             springs[7].snap(0f)
-            springs[8].snap(sf[1] * 0.3f)
+            springs[8].snap(sf[1] * 0.38f)
+            springs[12].snap(0f)
+            springs[14].snap(1f)
+            bubblePressed = false
+            bubbleAbsorbKicked = false
+            bubbleDetachedKicked = false
+            if (mode != Mode.COMPACT) {
+                drawnBubble = null
+                bubbleEnding = false
+            }
         }
         if (springs[10].value == 0f) springs[10].snap(notchCx())
 
@@ -2246,10 +2425,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         springs[11].to(coverTarget(), k * 0.45f, 1f)
         springs[13].to(musicOverlayTarget(), k * 0.45f, 1f)
         val show = bubble != null && mode == Mode.COMPACT
-        val bZeta = ((if (show) HaloTheme.DAMP_GROW else HaloTheme.DAMP_SHRINK) + motionBounce).coerceIn(0.32f, 0.85f)
-        springs[7].to(if (show) 1f else 0f, k, 0.82f)
-        springs[8].to(if (show) bubbleD() else bubbleD() * 0.45f, k, bZeta)
-        springs[12].to(if (show) 1f else 0f, k, bZeta)
+        syncBubbleSprings(show = show, stiffness = k, isClose = idleLike(mode))
         updateTouchArea()
 
         if (!willAnimate) {
@@ -2260,6 +2436,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 backdropOwner = if (mode == Mode.PANEL) BackdropOwner.PANEL else BackdropOwner.ISLAND
             }
             for (s in springs) s.snap(s.target)
+            springs[14].snap(1f)
+            if (!show) {
+                drawnBubble = null
+                bubbleEnding = false
+            }
             morphSpring.snap(1f)
             morphPeak = 1f
             shadowCur = shadowTo
@@ -2371,6 +2552,32 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
         for (s in springs) if (s.step(dt)) moving = true
         if (morphSpring.step(dt)) moving = true
+
+        // Liquid split bubble milestones driven directly on the shared spring (no separate timers).
+        val activeB = activeBubble()
+        if (activeB != null && animScale() > 0f && mode == Mode.COMPACT) {
+            val spNow = v(12)
+            // 1. Elastic snap recoil right as the stretching neck detaches.
+            if (!bubbleDetachedKicked && t(12) > 0.5f && springs[12].velocity > 0f && spNow >= 0.80f) {
+                bubbleDetachedKicked = true
+                springs[8].kick(dpf(34f))
+                springs[0].kick(-dpf(18f))
+                moving = true
+            }
+            // 2. Capsule absorption swell as the bubble flows back or shrinks into the pill.
+            if (!bubbleAbsorbKicked && t(12) <= 0.1f && springs[12].velocity < 0f && spNow <= 0.36f) {
+                bubbleAbsorbKicked = true
+                val swell = if (bubbleEnding) 0.72f else 1f
+                springs[0].kick(dpf(38f) * swell)
+                springs[1].kick(dpf(22f) * swell)
+                moving = true
+            }
+        }
+        if (bubble == null && drawnBubble != null && t(7) <= 0.01f && v(7) <= 0.015f && v(12) <= 0.02f) {
+            drawnBubble = null
+            bubbleEnding = false
+        }
+
         val mp = morphSpring.value
         if (mp > morphPeak) morphPeak = mp
         val mpc = morphPeak.coerceIn(0f, 1f)
@@ -2383,7 +2590,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         slot?.let { s ->
             s.translationY = v(6) - t(6)
-            s.translationX = clampCx(v(10), v(0)) - clampCx(t(10), t(0))
+            val sCx = if (s.width > 1) s.left + s.width / 2f
+            else (s.layoutParams as? LayoutParams)?.let { it.leftMargin + it.width / 2f }
+                ?: clampCx(t(10), t(0), forTarget = true)
+            s.translationX = clampCx(v(10), v(0)) - sCx
         }
         computeLiquid()
         liquidContent()
@@ -2419,11 +2629,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         glassCur = glassTo
         edgeCur = edgeTo
         removeOutgoingNow()
+        if (bubble == null && v(7) <= 0.02f) {
+            drawnBubble = null
+            bubbleEnding = false
+            bubblePressed = false
+            springs[14].snap(1f)
+        }
         slot?.let { s ->
             s.alpha = 1f
             s.scaleX = 1f
             s.scaleY = 1f
-            s.translationX = 0f
+            val sCx = if (s.width > 1) s.left + s.width / 2f
+            else (s.layoutParams as? LayoutParams)?.let { it.leftMargin + it.width / 2f }
+                ?: clampCx(t(10), t(0), forTarget = true)
+            s.translationX = clampCx(v(10), v(0)) - sCx
             s.translationY = 0f
             s.getChildAt(0)?.let { root ->
                 root.translationY = 0f
@@ -2466,10 +2685,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             host.setTouchArea(null)
             return
         }
-        pillRect(t(0), t(1), t(6), touchRect, t(10))
+        pillRect(t(0), t(1), t(6), touchRect, t(10), forTarget = true)
         if (t(7) > 0.5f) {
             val d = t(8)
-            touchRect.right = bubbleCenterX(t(0), d, t(10)) + d / 2f
+            touchRect.right = bubbleCenterX(t(0), d, t(10), forTarget = true) + d / 2f
         }
         // Comfortable fingertip touch margins on Android so tapping the camera circle or swiping music/alerts is effortless.
         val extra = when {
@@ -2500,9 +2719,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     // =====================================================================
 
     /**
-     * Computes ONE canonical card shape ([cardRect], [cardR], [cardClipPath]) shared by every
-     * backdrop layer (fill, wallpaper, live video, music cover, music tint, ambient wave, and
-     * glass rim). No layer can ever be narrower or misaligned against the card path.
+     * Computes ONE canonical card shape ([cardRect], [cardR], [cardClipPath]) plus the liquid split
+     * bubble geometry ([bubbleShapeRect], [bubblePath], [bubbleNeckActive], [combinedClipPath],
+     * [combinedRect]) shared by every backdrop layer (fill, wallpaper, GIF, live video, music cover,
+     * music tint, ambient wave, and glass rim). No layer can ever be narrower or misaligned.
      */
     private fun computeCardGeometry(hasLiveVideo: Boolean): Boolean {
         if (v(0) < 1f || v(1) < 1f) return false
@@ -2526,7 +2746,111 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         } else {
             cardClipPath.addRoundRect(cardRect, cardR, cardR, android.graphics.Path.Direction.CW)
         }
+        computeBubbleState(cardRect, cardR, v(3).coerceIn(0f, 1f))
+        combinedClipPath.reset()
+        if (bubbleVisible) {
+            if (bubbleNeckActive) {
+                combinedClipPath.set(cardClipPath)
+                combinedClipPath.op(neckPath, android.graphics.Path.Op.UNION)
+                combinedClipPath.op(bubblePath, android.graphics.Path.Op.UNION)
+            } else {
+                combinedClipPath.set(cardClipPath)
+                combinedClipPath.addPath(bubblePath)
+            }
+        } else {
+            combinedClipPath.set(cardClipPath)
+        }
         return true
+    }
+
+    /**
+     * Computes the split bubble's live position, elastic droplet stretch, press squish, liquid
+     * metaball neck, content fade order, and union bounds against [baseRect] (zero allocations).
+     */
+    private fun computeBubbleState(baseRect: RectF, baseR: Float, a: Float) {
+        val b = activeBubble()
+        val g = growth()
+        val ba = if (b != null) (v(7) * a * g).coerceIn(0f, 1f) else 0f
+        val rawD = v(8)
+        val sp = (v(12) * g).coerceIn(-0.15f, 1.38f)
+        bubbleAlphaCur = ba
+        bubbleNeckActive = false
+        if (b == null || ba <= 0.01f || rawD <= 1.5f || sp <= 0.01f || baseRect.width() < 2f || baseRect.height() < 2f) {
+            bubbleVisible = false
+            bubbleContentAlpha = 0f
+            bubbleShapeRect.setEmpty()
+            bubblePath.reset()
+            combinedRect.set(baseRect)
+            return
+        }
+        val rBase = rawD / 2f
+        val pressSc = v(14).coerceIn(0.76f, 1.14f)
+        val fullGap = bubbleGap(b)
+        // Anchor Y to the top capsule strip so expanding into a tall card pulls the bubble
+        // cleanly sideways into the top-right curve rather than plunging down the card side.
+        val topCapHalf = max(baseR, min(compactH() / 2f, baseRect.height() / 2f))
+        val by = if (baseRect.height() > compactH() + dpf(4f)) {
+            baseRect.top + topCapHalf
+        } else {
+            baseRect.centerY()
+        }
+        val r1 = min(baseR, min(baseRect.width(), baseRect.height()) / 2f).coerceAtLeast(1f)
+        val fromX = baseRect.right - min(r1, rBase) - dpf(1f)
+        val targetBx = min(
+            baseRect.right + fullGap + rBase,
+            geometry.screenW - safeMarginRight() - rBase,
+        )
+        // Elastic area-conserving droplet stretch while pulling out on the neck or snapping back
+        // (task-ending shrink stays circular so it shrinks cleanly into itself).
+        val stretchAmt = if (bubbleEnding) {
+            0f
+        } else {
+            val velStretch = (abs(springs[12].velocity) * 0.028f).coerceIn(0f, 0.14f)
+            val neckStretch = if (sp in 0.05f..0.88f) {
+                0.12f * kotlin.math.sin(((sp - 0.05f) / 0.83f).coerceIn(0f, 1f) * Math.PI.toFloat())
+            } else {
+                0f
+            }
+            (velStretch + neckStretch).coerceAtMost(0.18f)
+        }
+        val sx = 1f + stretchAmt
+        val sy = 1f / kotlin.math.sqrt(sx)
+        val rx = (rBase * sx * pressSc).coerceAtLeast(1f)
+        val ry = (rBase * sy * pressSc).coerceAtLeast(1f)
+        val bx = (fromX + (targetBx - fromX) * sp).coerceAtMost(geometry.screenW - dpf(2f) - rx)
+
+        bubbleVisible = true
+        bubbleLiveX = bx
+        bubbleLiveY = by
+        bubbleLiveRx = rx
+        bubbleLiveRy = ry
+        bubbleShapeRect.set(bx - rx, by - ry, bx + rx, by + ry)
+        bubblePath.reset()
+        bubblePath.addOval(bubbleShapeRect, android.graphics.Path.Direction.CW)
+
+        // Content choreography: fade in after droplet emerges; fade out before droplet absorbs.
+        val appearFade = ((sp - 0.34f) / 0.44f).coerceIn(0f, 1f)
+        val disappearFade = ((sp - 0.50f) / 0.38f).coerceIn(0f, 1f)
+        val rawContent = if (t(12) > 0.5f) appearFade else disappearFade
+        bubbleContentAlpha = (rawContent * ba).coerceIn(0f, 1f)
+
+        // Concave metaball neck between capsule's right semicircle and the droplet.
+        val x1 = baseRect.right - r1
+        val dist = bx - x1
+        val edgeGap = dist - (r1 + rx)
+        val maxBridgeGap = if (bubbleEnding) fullGap * 0.22f else fullGap * 0.78f
+        val minDist = abs(r1 - ry) + dpf(0.8f)
+        if (dist > minDist && edgeGap < maxBridgeGap) {
+            val span = (r1 + rx + maxBridgeGap - minDist).coerceAtLeast(dpf(4f))
+            val frac = ((dist - minDist) / span).coerceIn(0f, 1f)
+            val spread = 0.86f * Math.pow((1f - frac).toDouble(), 1.25).toFloat()
+            if (spread > 0.03f && metaball(x1, by, r1, bx, by, ry, spread) != null) {
+                bubbleNeckActive = true
+            }
+        }
+
+        combinedRect.set(baseRect)
+        combinedRect.union(bubbleShapeRect)
     }
 
     private fun musicOverlayTarget(): Float =
@@ -2560,13 +2884,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (a <= 0.01f || v(0) < 1f || v(1) < 1f) return
         val hasLiveVideo = isVideoHostReady() && (videoHost?.alpha ?: 0f) > 0.01f
         if (!computeCardGeometry(hasLiveVideo)) return
-        val w = cardRect.width()
         val r = cardR
 
         val shadow = shadowCur.coerceIn(0f, 1f)
         // Outer drop shadow draws outside the card clip; keep the shadow caster inset by 0.5px
         // when settled so zero dark anti-aliased fringe leaks outside the unified card path.
-        if (shadow > 0.02f && !animating) {
+        if (shadow > 0.02f && !animating && !bubbleVisible) {
             fillPaint.color = Color.argb((255 * a).toInt(), 0, 0, 0)
             fillPaint.setShadowLayer(dpf(22f), 0f, dpf(8f), Color.argb((150 * shadow * a).toInt(), 0, 0, 0))
             shadowCasterRect.set(cardRect)
@@ -2582,11 +2905,22 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     shadowRect.set(cardRect.left - g * 0.6f, cardRect.top + g * 0.4f, cardRect.right + g * 0.6f, cardRect.bottom + g * 1.3f)
                     shadowPaint.color = Color.argb((34 * shadow * a / i).toInt(), 0, 0, 0)
                     canvas.drawRoundRect(shadowRect, r + g, r + g, shadowPaint)
+                    if (bubbleVisible) {
+                        val bShadowA = (34 * shadow * a * bubbleAlphaCur / i).toInt()
+                        if (bShadowA > 0) {
+                            shadowPaint.color = Color.argb(bShadowA, 0, 0, 0)
+                            shadowRect.set(
+                                bubbleShapeRect.left - g * 0.5f,
+                                bubbleShapeRect.top + g * 0.35f,
+                                bubbleShapeRect.right + g * 0.5f,
+                                bubbleShapeRect.bottom + g * 1.15f,
+                            )
+                            canvas.drawOval(shadowRect, shadowPaint)
+                        }
+                    }
                 }
             }
         }
-        frameFor(v(8), bubbleCenterX(w, v(8)), v(6))
-        drawBubble(canvas, w, a)
     }
 
     private fun hasActiveMediaBackdrop(hasLiveVideo: Boolean): Boolean {
@@ -2604,32 +2938,34 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val vhCanAttach = vh != null &&
             vh.visibility == View.VISIBLE &&
             videoOutlineValid &&
-            !liveRect.isEmpty &&
-            liveRect.width() >= 2f &&
-            liveRect.height() >= 2f &&
+            !videoClipRect.isEmpty &&
+            videoClipRect.width() >= 2f &&
+            videoClipRect.height() >= 2f &&
             a > 0.01f
         val hasLiveVideo = vhCanAttach && isVideoHostReady() && (vh?.alpha ?: 0f) > 0.01f
 
-        // ONE unified backdrop container clipped by ONE shared cardClipPath with identical float bounds:
-        // dark fill, wallpaper/poster/GIF, live video, music cover blur, music tint, ambient wave,
-        // and inset Liquid Glass rim all share the exact same bounds so no edge seam can ever form.
+        // ONE unified backdrop container clipped by ONE shared combinedClipPath (capsule + neck +
+        // bubble) with identical float bounds: dark fill, wallpaper/poster/GIF, live video, music
+        // cover blur, music tint, ambient wave, bubble visuals, and Liquid Glass rim stay continuous
+        // with zero seams or frozen posters beside a playing live video pill.
         if (a > 0.01f && computeCardGeometry(hasLiveVideo)) {
             val glass = glassCur.coerceIn(0f, 1f)
             val fillAlpha = 255 - (80 * glass).toInt()
             fillPaint.clearShadowLayer()
             fillPaint.color = Color.argb((fillAlpha * a).toInt(), (16 * glass).toInt(), (16 * glass).toInt(), (20 * glass).toInt())
+            val backdropBounds = if (bubbleVisible && backdropOwner != BackdropOwner.PANEL) combinedRect else cardRect
 
             val bgSave = canvas.save()
-            canvas.clipPath(cardClipPath)
+            canvas.clipPath(combinedClipPath)
 
-            // 1. Base dark card fill across exact cardRect.
-            canvas.drawRect(cardRect, fillPaint)
+            // 1. Base dark fill continuously across capsule, neck, and bubble.
+            canvas.drawRect(backdropBounds, fillPaint)
 
-            // 2. Island/panel picture, GIF, or loading poster (and cover wash when static).
-            frameFor(v(8), bubbleCenterX(cardRect.width(), v(8)), v(6))
-            drawPicture(canvas, cardR, a)
+            // 2. Island/panel picture, GIF, or loading poster continuous across combined bounds.
+            frameFor()
+            drawPicture(canvas, cardR, a, backdropBounds)
 
-            // 3. Live video surface (never resized; clipped to the exact shared cardClipPath).
+            // 3. Live video surface (never resized; clipped to combinedClipPath across capsule+neck+bubble).
             if (vhCanAttach && vh != null) {
                 drawChild(canvas, vh, drawingTime)
             }
@@ -2642,10 +2978,26 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             // 5 & 6. Expanded music accent tint + ambient wave over exact full cardRect bounds.
             drawMusicBackdropOverlay(canvas, a)
 
-            // 7. Liquid Glass sheen and rim (stroke strictly inset by half its width inside cardRect).
-            drawForegroundChrome(canvas, hasLiveVideo)
+            // 7. Split bubble task visuals (album art, equaliser, breathing red dot, progress rings, icons).
+            if (bubbleVisible) {
+                drawBubbleContent(canvas, hasLiveVideo)
+            }
+
+            // 8. Liquid Glass sheen and rim (single unified contour rim when neck is connected;
+            //    individual inset Liquid Glass rims when detached so zero seams cross the neck).
+            if (bubbleVisible && bubbleNeckActive) {
+                drawConnectedGlassRim(canvas, hasLiveVideo)
+            } else {
+                drawForegroundChrome(canvas, hasLiveVideo)
+                if (bubbleVisible) drawBubbleGlassRim(canvas, a, hasLiveVideo)
+            }
 
             canvas.restoreToCount(bgSave)
+
+            // 9. Crisp floating count badge on top-right shoulder of the bubble (never clipped).
+            if (bubbleVisible) {
+                drawBubbleBadge(canvas)
+            }
 
             if (mode == Mode.IDLE && previewing()) {
                 previewPaint.color = Colors.INK
@@ -2698,7 +3050,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val wash = coverWash ?: return
         if (f <= 0.01f || mix <= 0.01f || cardRect.width() < 1f || cardRect.height() < 1f) return
         rect.set(cardRect)
-        paintCropped(canvas, csh, cbmp, cardR, f * mix)
+        paintCropped(canvas, csh, cbmp, cardR, f * mix, bounds = cardRect, useSharedFrame = false)
         coverMatrix.reset()
         coverMatrix.setScale(1f, cardRect.height())
         coverMatrix.postTranslate(0f, cardRect.top)
@@ -2743,6 +3095,81 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             canvas.drawRoundRect(rect, ir, ir, glowPaint)
             rect.inset(-inset, -inset)
         }
+    }
+
+    /**
+     * Draws ONE unified Liquid Glass sheen + outer contour rim around [combinedClipPath] while the
+     * bubble is connected to the capsule by its liquid neck, eliminating any internal crossing seams.
+     */
+    private fun drawConnectedGlassRim(canvas: Canvas, hasLiveVideo: Boolean) {
+        val a = v(3).coerceIn(0f, 1f)
+        if (a <= 0.01f || combinedRect.width() < 2f || combinedRect.height() < 2f) return
+        val edge = edgeCur.coerceIn(0f, 1f)
+        val mediaActive = hasActiveMediaBackdrop(hasLiveVideo)
+        val grow = growth()
+        val glassAmt = max(glassCur.coerceIn(0f, 1f), 0.55f)
+        val mediaAtten = if (hasLiveVideo) 0.28f else if (mediaActive) 0.50f else 1f
+        val shine = (a * grow * glassAmt * (0.62f + 0.38f * edge) * mediaAtten).coerceIn(0f, 1f)
+        if (shine > 0.02f) {
+            val al = (255 * shine).toInt().coerceIn(0, 255)
+            shineMatrix.reset()
+            shineMatrix.setScale(1f, combinedRect.height())
+            shineMatrix.postTranslate(0f, combinedRect.top)
+            sheenShader.setLocalMatrix(shineMatrix)
+            sheenPaint.shader = sheenShader
+            sheenPaint.alpha = al
+            canvas.drawRect(combinedRect, sheenPaint)
+
+            // Outer half of stroke is clipped cleanly by combinedClipPath, leaving an exact
+            // interior rim hugging capsule, concave neck waist, and droplet with zero seams.
+            shineMatrix.reset()
+            shineMatrix.setScale(combinedRect.width(), combinedRect.height())
+            shineMatrix.postTranslate(combinedRect.left, combinedRect.top)
+            rimShader.setLocalMatrix(shineMatrix)
+            rimPaint.shader = rimShader
+            rimPaint.strokeWidth = dpf(2.2f)
+            rimPaint.alpha = (255 * shine * 0.88f).toInt().coerceIn(0, 255)
+            canvas.drawPath(combinedClipPath, rimPaint)
+        }
+        if (glow > 0.01f && glowColor != 0 && !hasLiveVideo) {
+            glowPaint.color = Color.argb((95 * glow * a).toInt(), Color.red(glowColor), Color.green(glowColor), Color.blue(glowColor))
+            val prevW = glowPaint.strokeWidth
+            glowPaint.strokeWidth = prevW * 2f
+            canvas.drawPath(combinedClipPath, glowPaint)
+            glowPaint.strokeWidth = prevW
+        }
+    }
+
+    /** Draws matching inset Liquid Glass light on the detached split bubble. */
+    private fun drawBubbleGlassRim(canvas: Canvas, a: Float, hasLiveVideo: Boolean) {
+        if (!bubbleVisible || bubbleShapeRect.width() < 2f || bubbleShapeRect.height() < 2f) return
+        val mediaActive = hasActiveMediaBackdrop(hasLiveVideo)
+        val mediaAtten = if (hasLiveVideo) 0.32f else if (mediaActive) 0.56f else 1f
+        val glassAmt = max(glassCur.coerceIn(0f, 1f), 0.55f)
+        val bShine = (a * growth() * glassAmt * 0.90f * mediaAtten * bubbleAlphaCur).coerceIn(0f, 1f)
+        if (bShine <= 0.02f) return
+        val bPress = if (bubblePressed) pressGlow else 0f
+        val br = min(bubbleLiveRx, bubbleLiveRy)
+        if (GlassRim.draw(canvas, bubbleShapeRect, br, br * 0.44f, bShine * (1f + 0.35f * bPress), bPress, touchX, touchY)) return
+        val al = (255 * bShine).toInt().coerceIn(0, 255)
+        shineMatrix.reset()
+        shineMatrix.setScale(1f, bubbleShapeRect.height())
+        shineMatrix.postTranslate(0f, bubbleShapeRect.top)
+        sheenShader.setLocalMatrix(shineMatrix)
+        sheenPaint.shader = sheenShader
+        sheenPaint.alpha = al
+        canvas.drawOval(bubbleShapeRect, sheenPaint)
+        val sw = dpf(1.1f)
+        shineMatrix.reset()
+        shineMatrix.setScale(bubbleShapeRect.width(), bubbleShapeRect.height())
+        shineMatrix.postTranslate(bubbleShapeRect.left, bubbleShapeRect.top)
+        rimShader.setLocalMatrix(shineMatrix)
+        rimPaint.shader = rimShader
+        rimPaint.strokeWidth = sw
+        rimPaint.alpha = al
+        bubbleRect.set(bubbleShapeRect)
+        bubbleRect.inset(sw / 2f, sw / 2f)
+        canvas.drawOval(bubbleRect, rimPaint)
     }
 
     // Shine shaders are made once in unit space and stretched to the shape each frame.
@@ -2811,17 +3238,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return max(byH, byW).coerceIn(0f, 1f)
     }
 
-    private fun paintAnimatedDrawable(canvas: Canvas, dr: android.graphics.drawable.AnimatedImageDrawable, @Suppress("UNUSED_PARAMETER") r: Float, alpha: Float, zoom: Float = 1f) {
+    private fun paintAnimatedDrawable(canvas: Canvas, dr: android.graphics.drawable.AnimatedImageDrawable, @Suppress("UNUSED_PARAMETER") r: Float, alpha: Float, zoom: Float = 1f, useSharedFrame: Boolean = true) {
         val iw = dr.intrinsicWidth
         val ih = dr.intrinsicHeight
         if (iw <= 0 || ih <= 0) return
-        val f = if (shareFrame) picFrame else cardRect
+        val f = if (useSharedFrame && shareFrame) picFrame else cardRect
         val s = max(f.width() / iw, f.height() / ih) * zoom
         val dw = iw * s
         val dh = ih * s
         val dl = (f.centerX() - dw / 2f).toInt()
         val dt = (f.centerY() - dh / 2f).toInt()
-        // Already clipped by dispatchDraw's single unified cardClipPath.
+        // Already clipped by dispatchDraw's single unified combinedClipPath.
         dr.setBounds(dl, dt, (dl + dw).toInt(), (dt + dh).toInt())
         dr.alpha = (255 * alpha).toInt().coerceIn(0, 255)
         dr.draw(canvas)
@@ -2830,18 +3257,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun drawPanelCanvasBackdrop(canvas: Canvas, r: Float, alpha: Float, posterAlpha: Float, settleZoom: Float) {
         val anim = panelAnim?.takeIf { !lowPower && screenActive }
         if (anim != null) {
-            paintAnimatedDrawable(canvas, anim, r, alpha, settleZoom)
-            dim(canvas, r, picDim * alpha)
+            paintAnimatedDrawable(canvas, anim, r, alpha, settleZoom, useSharedFrame = false)
+            dim(canvas, r, picDim * alpha, cardRect)
             return
         }
         if (posterAlpha <= 0.01f) return
         val sh = panelShader ?: return
         val bmp = panelPic ?: return
-        paintCropped(canvas, sh, bmp, r, posterAlpha, settleZoom)
-        dim(canvas, r, picDim * posterAlpha)
+        paintCropped(canvas, sh, bmp, r, posterAlpha, settleZoom, cardRect, useSharedFrame = false)
+        dim(canvas, r, picDim * posterAlpha, cardRect)
     }
 
-    private fun drawPicture(canvas: Canvas, r: Float, a: Float) {
+    private fun drawPicture(canvas: Canvas, r: Float, a: Float, bounds: RectF = cardRect) {
         if ((mode == Mode.IDLE || mode == Mode.HIDDEN) && !animating) return
         val grow = growth()
         val f = a * grow
@@ -2872,13 +3299,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val activeGif = (islandAnim ?: if (content is Content.Siphon) panelAnim else null)?.takeIf { !lowPower && screenActive }
         if (activeGif != null) {
             paintAnimatedDrawable(canvas, activeGif, r, inF, settleZoom)
-            dim(canvas, r, picDim * inF * (1f - mix))
+            dim(canvas, r, picDim * inF * (1f - mix), bounds)
         } else if (inPosterAlpha > 0.01f) {
             val ish = islandShader ?: if (content is Content.Siphon) panelShader else null
             val ibmp = if (islandShader != null) islandPic else if (content is Content.Siphon) panelPic else null
             if (ish != null && ibmp != null) {
-                paintCropped(canvas, ish, ibmp, r, inPosterAlpha, settleZoom)
-                dim(canvas, r, picDim * inPosterAlpha * (1f - mix))
+                paintCropped(canvas, ish, ibmp, r, inPosterAlpha, settleZoom, bounds, useSharedFrame = true)
+                dim(canvas, r, picDim * inPosterAlpha * (1f - mix), bounds)
             }
         }
         // ...and the music cover washing in over static/GIF/loading backdrops.
@@ -2888,7 +3315,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val cbmp = coverBlur
             val wash = coverWash
             if (mix > 0.01f && csh != null && cbmp != null && wash != null) {
-                paintCropped(canvas, csh, cbmp, r, inF * mix)
+                paintCropped(canvas, csh, cbmp, r, inF * mix, bounds = cardRect, useSharedFrame = false)
                 coverMatrix.reset()
                 coverMatrix.setScale(1f, cardRect.height())
                 coverMatrix.postTranslate(0f, cardRect.top)
@@ -2901,41 +3328,46 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     /**
-     * With a bubble beside the pill, your picture is one sheet behind both:
-     * it's cropped to the space the pill and bubble cover together, and each
-     * shows its own part of it (like two windows onto the same picture).
+     * With a bubble beside the pill, your picture, GIF, or live video is one continuous sheet
+     * behind capsule, neck, and bubble: cropped to [combinedRect] and clipped by [combinedClipPath].
      */
     private val picFrame = RectF()
     private var shareFrame = false
 
-    private fun frameFor(bubbleD: Float, bubbleX: Float, cy: Float) {
-        val hasLiveIslandVideo = islandVideo != null && !lowPower && screenActive
-        shareFrame = mode == Mode.COMPACT && backdropOwner != BackdropOwner.PANEL && bubble?.small == false && v(7) > 0.01f && !hasLiveIslandVideo
-        if (!shareFrame) return
-        picFrame.set(rect)
-        picFrame.union(bubbleX - bubbleD / 2f, cy - bubbleD / 2f, bubbleX + bubbleD / 2f, cy + bubbleD / 2f)
+    private fun frameFor() {
+        shareFrame = bubbleVisible && backdropOwner != BackdropOwner.PANEL
+        if (shareFrame) picFrame.set(combinedRect)
     }
 
-    private fun cropMatrix(bmp: Bitmap, zoom: Float = 1f) {
-        val f = if (shareFrame) picFrame else rect
+    private fun cropMatrix(bmp: Bitmap, zoom: Float = 1f, useSharedFrame: Boolean = true) {
+        val f = if (useSharedFrame && shareFrame) picFrame else cardRect
         val s = LiveMedia.computeBackdropCropScale(f.width(), f.height(), bmp.width, bmp.height, zoom)
         picMatrix.reset()
         picMatrix.setScale(s, s)
         picMatrix.postTranslate(f.centerX() - bmp.width * s / 2f, f.centerY() - bmp.height * s / 2f)
     }
 
-    private fun paintCropped(canvas: Canvas, shader: BitmapShader, bmp: Bitmap, @Suppress("UNUSED_PARAMETER") r: Float, alpha: Float, zoom: Float = 1f) {
-        cropMatrix(bmp, zoom)
+    private fun paintCropped(
+        canvas: Canvas,
+        shader: BitmapShader,
+        bmp: Bitmap,
+        @Suppress("UNUSED_PARAMETER") r: Float,
+        alpha: Float,
+        zoom: Float = 1f,
+        bounds: RectF = cardRect,
+        useSharedFrame: Boolean = true,
+    ) {
+        cropMatrix(bmp, zoom, useSharedFrame)
         shader.setLocalMatrix(picMatrix)
         picPaint.shader = shader
         picPaint.alpha = (255 * alpha).toInt().coerceIn(0, 255)
-        canvas.drawRect(cardRect, picPaint)
+        canvas.drawRect(bounds, picPaint)
     }
 
-    private fun dim(canvas: Canvas, @Suppress("UNUSED_PARAMETER") r: Float, amount: Float) {
+    private fun dim(canvas: Canvas, @Suppress("UNUSED_PARAMETER") r: Float, amount: Float, bounds: RectF = cardRect) {
         if (amount <= 0.01f) return
         dimPaint.color = Color.argb((255 * amount).toInt().coerceIn(0, 255), 0, 0, 0)
-        canvas.drawRect(cardRect, dimPaint)
+        canvas.drawRect(bounds, dimPaint)
     }
 
     // ----- Music cover backdrop -----
@@ -2988,7 +3420,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         strokeWidth = 2.5f * resources.displayMetrics.density
     }
 
-    private val dropRect = RectF()
     private val neckPath = android.graphics.Path()
 
     // ----- Liquid: the shape moves like a drop of water, in every move -----
@@ -3128,97 +3559,260 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return neckPath
     }
 
-    private fun drawBubble(canvas: Canvas, pillW: Float, a: Float) {
-        val b = bubble ?: return
-        val g = growth()
-        val ba = (v(7) * a * g).coerceIn(0f, 1f)
-        if (ba <= 0.01f) return
-        val d = v(8)
-        val by = v(6)
-        // Liquid: the bubble squeezes out of the pill's end like a droplet,
-        // joined by a neck that thins and snaps, and is drawn back in the same way.
-        val ph = v(1) * lqH
-        pillRect(pillW, ph, by, dropRect)
-        val sp = (v(12) * g).coerceIn(-0.25f, 1.35f)
-        val from = dropRect.right - d / 2f - dpf(1f)
-        val bx = from + (bubbleCenterX(pillW, d) - from) * sp
-        bubblePaint.alpha = (255 * ba).toInt()
-        if (sp < 0.985f && sp > 0.02f) {
-            val r1 = min(ph / 2f, dropRect.width() / 2f)
-            val neck = metaball(dropRect.right - r1, by, r1, bx, by, d / 2f, 0.8f * (1f - sp.coerceIn(0f, 1f)))
-            if (neck != null) canvas.drawPath(neck, bubblePaint)
+    /**
+     * Draws split bubble task visuals inside [combinedClipPath] with zero per-frame allocations:
+     * progress rings for timers/downloads/deliveries, breathing red dot for recording, mini equaliser
+     * for music, and well-sized icons over a subtle readability scrim when media is active.
+     */
+    private fun drawBubbleContent(canvas: Canvas, hasLiveVideo: Boolean) {
+        val b = activeBubble() ?: return
+        val ca = bubbleContentAlpha
+        if (!bubbleVisible || ca <= 0.01f) return
+        val bx = bubbleLiveX
+        val by = bubbleLiveY
+        val r = min(bubbleLiveRx, bubbleLiveRy)
+        if (r < dpf(4f)) return
+
+        val contentScale = 0.78f + 0.22f * ca
+        val allowLiveAnim = screenActive && !lowPower && !isRecordingLight() && animScale() > 0f && mode == Mode.COMPACT
+        val nowMs = SystemClock.uptimeMillis()
+        var needsNextFrame = false
+
+        val save = canvas.save()
+        canvas.scale(contentScale, contentScale, bx, by)
+
+        if (hasActiveMediaBackdrop(hasLiveVideo) && b.image == null) {
+            bubbleScrimPaint.color = Color.argb((84 * ca).toInt().coerceIn(0, 255), 0, 0, 0)
+            canvas.drawOval(bubbleShapeRect, bubbleScrimPaint)
         }
-        canvas.drawCircle(bx, by, d / 2f, bubblePaint)
-        // Your island picture or animated GIF continues into the bubble (never a frozen poster
-        // beside an actively playing live video pill).
-        val bubbleGif = islandAnim?.takeIf { !lowPower && screenActive }
-        val ish = islandShader
-        val ibmp = islandPic
-        val hasLiveIslandVideo = islandVideo != null && !lowPower && screenActive
-        if (!b.small && b.image == null && shareFrame && !hasLiveIslandVideo) {
-            if (bubbleGif != null && bubbleGif.intrinsicWidth > 0 && bubbleGif.intrinsicHeight > 0) {
-                val s = max(picFrame.width() / bubbleGif.intrinsicWidth, picFrame.height() / bubbleGif.intrinsicHeight)
-                val dw = bubbleGif.intrinsicWidth * s
-                val dh = bubbleGif.intrinsicHeight * s
-                val dl = (picFrame.centerX() - dw / 2f).toInt()
-                val dt = (picFrame.centerY() - dh / 2f).toInt()
-                mediaClipPath.reset()
-                mediaClipPath.addCircle(bx, by, d / 2f, android.graphics.Path.Direction.CW)
-                canvas.save()
-                canvas.clipPath(mediaClipPath)
-                bubbleGif.setBounds(dl, dt, (dl + dw).toInt(), (dt + dh).toInt())
-                bubbleGif.alpha = (255 * ba).toInt().coerceIn(0, 255)
-                bubbleGif.draw(canvas)
-                canvas.restore()
-                dimPaint.color = Color.argb((255 * picDim * ba).toInt().coerceIn(0, 255), 0, 0, 0)
-                canvas.drawCircle(bx, by, d / 2f, dimPaint)
-            } else if (ish != null && ibmp != null) {
-                cropMatrix(ibmp)
-                ish.setLocalMatrix(picMatrix)
-                picPaint.shader = ish
-                picPaint.alpha = (255 * ba).toInt()
-                canvas.drawCircle(bx, by, d / 2f, picPaint)
-                dimPaint.color = Color.argb((255 * picDim * ba).toInt().coerceIn(0, 255), 0, 0, 0)
-                canvas.drawCircle(bx, by, d / 2f, dimPaint)
+
+        // Authoritative progress ring calculation (timers, downloads, live deliveries).
+        var ringProg = -1f
+        var ringIndeterminate = false
+        var ringColor = Colors.INK
+        when (b.kind) {
+            BubbleKind.TIMER -> {
+                val t = IslandStore.timer
+                ringColor = Colors.ORANGE
+                if (t != null && t.anchor != 0L) {
+                    val now = System.currentTimeMillis()
+                    if (t.countDown) {
+                        val left = max(0L, t.anchor - now)
+                        val total = max(timerTotals[t.key] ?: 0L, left).coerceAtLeast(1L)
+                        timerTotals[t.key] = total
+                        ringProg = (left.toFloat() / total).coerceIn(0f, 1f)
+                    } else {
+                        ringProg = ((now - t.anchor) % 60_000L).toFloat() / 60_000f
+                    }
+                } else {
+                    ringProg = 0f
+                }
+            }
+            BubbleKind.DOWNLOAD -> {
+                val done = b.progress >= 0.999f && !b.active
+                ringColor = if (done) Colors.GREEN else if (b.accent != 0) b.accent else Colors.INK
+                if (b.progress >= 0f) {
+                    ringProg = b.progress.coerceIn(0f, 1f)
+                } else if (b.active) {
+                    ringIndeterminate = true
+                }
+            }
+            else -> {
+                if (b.progress >= 0f) {
+                    ringProg = b.progress.coerceIn(0f, 1f)
+                    ringColor = if (b.accent != 0) b.accent else Colors.INK
+                }
+            }
+        }
+        val hasRing = ringProg >= 0f || ringIndeterminate
+
+        when (b.kind) {
+            BubbleKind.MUSIC -> {
+                val innerR = (r - dpf(3.2f)).coerceAtLeast(dpf(4f))
+                val img = b.image
+                if (img != null && img.width > 0 && img.height > 0) {
+                    if (bubbleShaderFor !== img) {
+                        bubbleShaderFor = img
+                        bubbleShader = BitmapShader(img, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    }
+                    bubbleShader?.let { shader ->
+                        val s = (innerR * 2f) / min(img.width, img.height)
+                        matrix.reset()
+                        matrix.setScale(s, s)
+                        matrix.postTranslate(bx - img.width * s / 2f, by - img.height * s / 2f)
+                        shader.setLocalMatrix(matrix)
+                        bubbleImagePaint.shader = shader
+                        bubbleImagePaint.alpha = (255 * ca).toInt().coerceIn(0, 255)
+                        canvas.drawCircle(bx, by, innerR, bubbleImagePaint)
+                    }
+                    bubbleScrimPaint.color = Color.argb(((if (b.active) 128 else 86) * ca).toInt().coerceIn(0, 255), 0, 0, 0)
+                    canvas.drawCircle(bx, by, innerR, bubbleScrimPaint)
+                }
+                // Crisp 3-bar mini equaliser driven by real audio levels when available, else smooth sine.
+                val barW = dpf(2.2f)
+                val gap = dpf(1.7f)
+                val maxH = (r * 0.86f).coerceIn(dpf(8f), dpf(15f))
+                val minH = dpf(3.2f)
+                bubbleBarPaint.color = if (b.image != null) Color.WHITE else lighten(if (b.accent != 0) b.accent else Colors.INK)
+                bubbleBarPaint.alpha = (245 * ca).toInt().coerceIn(0, 255)
+                val beatFresh = b.active && Beat.fresh()
+                val tSec = nowMs * 0.0052f / animScale().coerceAtLeast(0.25f)
+                val totalW = barW * 3f + gap * 2f
+                val startX = bx - totalW / 2f
+                for (i in 0 until 3) {
+                    val lvl = when {
+                        !b.active -> when (i) { 0 -> 0.25f; 1 -> 0.44f; else -> 0.28f }
+                        beatFresh -> Beat.levels[i].coerceIn(0.18f, 1f)
+                        allowLiveAnim -> {
+                            val phase = i * 1.45f
+                            val wv = 0.5f + 0.5f * kotlin.math.sin(tSec * (1.0f + i * 0.28f) + phase)
+                            (0.24f + 0.76f * wv).coerceIn(0.2f, 1f)
+                        }
+                        else -> when (i) { 0 -> 0.46f; 1 -> 0.78f; else -> 0.56f }
+                    }
+                    val bh = minH + (maxH - minH) * lvl
+                    val x = startX + i * (barW + gap)
+                    bubbleBarRect.set(x, by - bh / 2f, x + barW, by + bh / 2f)
+                    canvas.drawRoundRect(bubbleBarRect, barW / 2f, barW / 2f, bubbleBarPaint)
+                }
+                if (b.active && allowLiveAnim) needsNextFrame = true
+            }
+            BubbleKind.RECORDING -> {
+                if (b.active) {
+                    val breath = if (allowLiveAnim) {
+                        needsNextFrame = true
+                        val ph = ((nowMs % 1400L) / 1400f) * (2f * Math.PI.toFloat())
+                        0.5f + 0.5f * kotlin.math.sin(ph)
+                    } else {
+                        0.5f
+                    }
+                    val haloR = r * (0.48f + 0.14f * breath)
+                    bubbleDotPaint.color = Colors.RED
+                    bubbleDotPaint.alpha = ((58 + 56 * (1f - breath)) * ca).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(bx, by, haloR, bubbleDotPaint)
+                    val dotR = r * (0.28f + 0.08f * breath)
+                    bubbleDotPaint.alpha = (255 * ca).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(bx, by, dotR, bubbleDotPaint)
+                } else {
+                    val barW = dpf(2.8f)
+                    val gap = dpf(3.2f)
+                    val bh = (r * 0.72f).coerceIn(dpf(8f), dpf(13f))
+                    bubbleBarPaint.color = Colors.INK
+                    bubbleBarPaint.alpha = (240 * ca).toInt().coerceIn(0, 255)
+                    bubbleBarRect.set(bx - gap / 2f - barW, by - bh / 2f, bx - gap / 2f, by + bh / 2f)
+                    canvas.drawRoundRect(bubbleBarRect, barW / 2f, barW / 2f, bubbleBarPaint)
+                    bubbleBarRect.set(bx + gap / 2f, by - bh / 2f, bx + gap / 2f + barW, by + bh / 2f)
+                    canvas.drawRoundRect(bubbleBarRect, barW / 2f, barW / 2f, bubbleBarPaint)
+                }
+            }
+            else -> {
+                if (b.kind == BubbleKind.CALL) {
+                    bubbleDotPaint.color = Colors.GREEN
+                    bubbleDotPaint.alpha = (44 * ca).toInt().coerceIn(0, 255)
+                    canvas.drawCircle(bx, by, r * 0.64f, bubbleDotPaint)
+                }
+                val img = b.image
+                if (img != null && img.width > 0 && img.height > 0) {
+                    val inset = if (hasRing) dpf(5.2f) else dpf(3.8f)
+                    val innerR = (r - inset).coerceAtLeast(dpf(4f))
+                    if (bubbleShaderFor !== img) {
+                        bubbleShaderFor = img
+                        bubbleShader = BitmapShader(img, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                    }
+                    bubbleShader?.let { shader ->
+                        val s = (innerR * 2f) / min(img.width, img.height)
+                        matrix.reset()
+                        matrix.setScale(s, s)
+                        matrix.postTranslate(bx - img.width * s / 2f, by - img.height * s / 2f)
+                        shader.setLocalMatrix(matrix)
+                        bubbleImagePaint.shader = shader
+                        bubbleImagePaint.alpha = (255 * ca).toInt().coerceIn(0, 255)
+                        canvas.drawCircle(bx, by, innerR, bubbleImagePaint)
+                    }
+                } else if (b.icon != 0) {
+                    val dr = iconCache.getOrPut(b.icon) { context.getDrawable(b.icon)?.mutate() }
+                    if (dr != null) {
+                        val iconFrac = if (hasRing) 0.48f else if (b.small) 0.56f else 0.54f
+                        val half = (r * iconFrac).roundToInt().coerceAtLeast(dp(6))
+                        val iconTint = when (b.kind) {
+                            BubbleKind.TIMER -> if (b.active) Colors.ORANGE else white70
+                            BubbleKind.CALL -> Colors.GREEN
+                            BubbleKind.NAV -> Colors.GREEN
+                            BubbleKind.ALARM -> Colors.ORANGE
+                            BubbleKind.DOWNLOAD -> if (b.progress >= 0.999f && !b.active) Colors.GREEN else if (b.accent != 0) b.accent else Colors.INK
+                            BubbleKind.BELL -> Color.WHITE
+                            else -> Colors.INK
+                        }
+                        dr.setBounds((bx - half).roundToInt(), (by - half).roundToInt(), (bx + half).roundToInt(), (by + half).roundToInt())
+                        dr.setTint(iconTint)
+                        dr.alpha = (245 * ca).toInt().coerceIn(0, 255)
+                        dr.draw(canvas)
+                    }
+                }
             }
         }
 
-        val inner = d / 2f - if (b.small) dpf(4f) else dpf(5f)
-        val img = b.image
-        if (img != null) {
-            if (bubbleShaderFor !== img) {
-                bubbleShaderFor = img
-                bubbleShader = BitmapShader(img, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-            }
-            val shader = bubbleShader ?: return
-            val s = (inner * 2f) / min(img.width, img.height)
-            matrix.reset()
-            matrix.setScale(s, s)
-            matrix.postTranslate(bx - img.width * s / 2f, by - img.height * s / 2f)
-            shader.setLocalMatrix(matrix)
-            bubbleImagePaint.shader = shader
-            bubbleImagePaint.alpha = (255 * ba).toInt()
-            canvas.drawCircle(bx, by, inner, bubbleImagePaint)
-        } else if (b.icon != 0) {
-            val dr = iconCache.getOrPut(b.icon) { context.getDrawable(b.icon)?.mutate() }
-            if (dr != null) {
-                val half = (inner * 0.8f).toInt()
-                dr.setBounds((bx - half).toInt(), (by - half).toInt(), (bx + half).toInt(), (by + half).toInt())
-                dr.setTint(Colors.INK)
-                dr.alpha = (255 * ba).toInt()
-                dr.draw(canvas)
+        if (hasRing) {
+            val ringW = dpf(2.1f)
+            val rr = (r - dpf(2.3f)).coerceAtLeast(dpf(4f))
+            bubbleArcRect.set(bx - rr, by - rr, bx + rr, by + rr)
+            bubbleTrackPaint.strokeWidth = ringW
+            bubbleTrackPaint.color = Color.argb((46 * ca).toInt().coerceIn(0, 255), 255, 255, 255)
+            canvas.drawOval(bubbleArcRect, bubbleTrackPaint)
+
+            bubbleRing.strokeWidth = ringW
+            bubbleRing.color = ringColor
+            bubbleRing.alpha = (245 * ca).toInt().coerceIn(0, 255)
+            if (ringIndeterminate) {
+                val spin = if (allowLiveAnim) {
+                    needsNextFrame = true
+                    ((nowMs % 1100L) / 1100f) * 360f
+                } else {
+                    0f
+                }
+                canvas.drawArc(bubbleArcRect, -90f + spin, 100f, false, bubbleRing)
+            } else {
+                val sweep = (360f * ringProg).coerceIn(0f, 360f)
+                if (sweep > 0.5f) {
+                    canvas.drawArc(bubbleArcRect, -90f, sweep, false, bubbleRing)
+                }
             }
         }
-        // The new Liquid Glass light on the bubble too.
-        bubbleRect.set(bx - d / 2f, by - d / 2f, bx + d / 2f, by + d / 2f)
-        GlassRim.draw(canvas, bubbleRect, d / 2f, d * 0.22f, ba * 0.9f)
-        if (b.progress >= 0f) {
-            bubbleRing.color = Colors.INK
-            bubbleRing.alpha = (255 * ba).toInt()
-            val rr = d / 2f - dpf(2f)
-            bubbleRect.set(bx - rr, by - rr, bx + rr, by + rr)
-            canvas.drawArc(bubbleRect, -90f, 360f * b.progress.coerceIn(0f, 1f), false, bubbleRing)
-        }
+
+        canvas.restoreToCount(save)
+        if (needsNextFrame && !animating) postInvalidateOnAnimation()
+    }
+
+    /** Draws an unclipped miniature count badge on the top-right shoulder of the bubble when count > 0. */
+    private fun drawBubbleBadge(canvas: Canvas) {
+        val b = activeBubble() ?: return
+        val ca = bubbleContentAlpha
+        if (!bubbleVisible || b.count <= 0 || ca <= 0.02f) return
+        val label = if (b.count > 99) "99+" else b.count.toString()
+        val r = min(bubbleLiveRx, bubbleLiveRy)
+        val badgeH = dpf(13.5f)
+        bubbleBadgeTextPaint.textSize = dpf(8.5f)
+        val textW = bubbleBadgeTextPaint.measureText(label)
+        val badgeW = max(badgeH, textW + dpf(6f))
+        val cx = (bubbleLiveX + r * 0.66f).coerceAtMost(geometry.screenW - badgeW / 2f - dpf(2f))
+        val cy = (bubbleLiveY - r * 0.66f).coerceAtLeast(badgeH / 2f + dpf(1f))
+        val sc = 0.72f + 0.28f * ca
+        val save = canvas.save()
+        canvas.scale(sc, sc, cx, cy)
+        bubbleBadgeRect.set(cx - badgeW / 2f, cy - badgeH / 2f, cx + badgeW / 2f, cy + badgeH / 2f)
+        val br = badgeH / 2f
+        val bgColor = if (b.kind == BubbleKind.BELL) Colors.INK else if (b.accent != 0) b.accent else Colors.INK
+        bubbleBadgeBgPaint.color = bgColor
+        bubbleBadgeBgPaint.alpha = (255 * ca).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(bubbleBadgeRect, br, br, bubbleBadgeBgPaint)
+        bubbleBadgeStrokePaint.color = Color.argb((210 * ca).toInt().coerceIn(0, 255), 10, 10, 14)
+        canvas.drawRoundRect(bubbleBadgeRect, br, br, bubbleBadgeStrokePaint)
+        bubbleBadgeTextPaint.color = if (bgColor == Colors.INK || bgColor == Color.WHITE) Color.BLACK else Color.WHITE
+        bubbleBadgeTextPaint.alpha = (255 * ca).toInt().coerceIn(0, 255)
+        val fm = bubbleBadgeTextPaint.fontMetrics
+        val baseline = cy - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(label, cx, baseline, bubbleBadgeTextPaint)
+        canvas.restoreToCount(save)
     }
 
     // =====================================================================
@@ -3301,7 +3895,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         }
         val lp = LayoutParams(w, h, Gravity.TOP or Gravity.START).apply {
-            leftMargin = (clampCx(anchorXFor(mode), w.toFloat()) - w / 2f).roundToInt()
+            leftMargin = (clampCx(anchorXFor(mode), w.toFloat(), forTarget = true) - w / 2f).roundToInt()
             topMargin = (cy - h / 2f).roundToInt()
         }
         addView(s, lp)
@@ -3514,9 +4108,29 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun updateClip() {
         if (v(0) < 1f || v(1) < 1f) {
             liveRect.setEmpty()
+            videoClipRect.setEmpty()
+            bubbleVisible = false
+            bubbleNeckActive = false
         } else {
+            val hasLive = isVideoHostReady() && (videoHost?.alpha ?: 0f) > 0.01f
             pillRect(v(0) * lqW, v(1) * lqH, v(6), liveRect)
-            liveR = min(max(v(2), 0f), v(1) * lqH / 2f)
+            if (!animating || hasLive) {
+                liveRect.set(
+                    liveRect.left.roundToInt().toFloat(),
+                    liveRect.top.roundToInt().toFloat(),
+                    liveRect.right.roundToInt().toFloat(),
+                    liveRect.bottom.roundToInt().toFloat(),
+                )
+            }
+            liveR = min(max(v(2), 0f), min(liveRect.width(), liveRect.height()) / 2f)
+            computeBubbleState(liveRect, liveR, v(3).coerceIn(0f, 1f))
+            if (bubbleVisible && backdropOwner != BackdropOwner.PANEL) {
+                videoClipRect.set(combinedRect)
+                videoClipR = min(liveR, min(bubbleLiveRx, bubbleLiveRy)).coerceAtMost(min(videoClipRect.width(), videoClipRect.height()) / 2f)
+            } else {
+                videoClipRect.set(liveRect)
+                videoClipR = liveR
+            }
         }
         for (i in 0 until childCount) {
             val c = getChildAt(i)
@@ -3818,7 +4432,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             wave?.still = !allowed
             val playingMusic = (content as? Content.Music)?.info?.playing == true
             musicWave.playing = playingMusic && allowed && mode == Mode.EXPANDED
-            if (musicWave.playing) invalidate()
+            if (musicWave.playing || (allowed && mode == Mode.COMPACT && bubble != null)) invalidate()
             val stillGlyph = !allowed || animScale() <= 0f
             multiGlyph?.still = stillGlyph
             multiCardGlyph?.still = stillGlyph
@@ -7967,11 +8581,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun onBubble(x: Float, y: Float): Boolean {
-        if (bubble == null || v(7) < 0.5f) return false
-        val d = v(8)
-        val dx = x - bubbleCenterX(v(0), d)
-        val dy = y - v(6)
-        val r = d / 2f + dpf(4f)
+        if (bubble == null || v(7) < 0.35f) return false
+        val cx = if (bubbleVisible) bubbleLiveX else bubbleCenterX(v(0), v(8))
+        val cy = if (bubbleVisible) bubbleLiveY else v(6)
+        val rBase = if (bubbleVisible) max(bubbleLiveRx, bubbleLiveRy) else v(8) / 2f
+        val dx = x - cx
+        val dy = y - cy
+        val r = rBase + dpf(6f)
         return dx * dx + dy * dy <= r * r
     }
 
@@ -8157,22 +8773,41 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 downY = ev.y
                 stretchTicked = false
                 compactUpTicked = false
-                if (!siphonInput) {
-                    // A squeeze, then a springy release (bigger cards give a little less).
-                    val sq = if (mode == Mode.COMPACT || mode == Mode.IDLE) 0.93f else 0.98f
-                    animate().scaleX(sq).scaleY(sq).setDuration(90L).setInterpolator(DecelerateInterpolator(2f)).start()
+                if (!siphonInput && onBubble(ev.x, ev.y)) {
+                    bubblePressed = true
+                    springs[14].to(0.83f, k * 1.45f, 0.72f)
+                    startFrames()
+                } else {
+                    bubblePressed = false
+                    if (!siphonInput) {
+                        // A squeeze, then a springy release (bigger cards give a little less).
+                        val sq = if (mode == Mode.COMPACT || mode == Mode.IDLE) 0.93f else 0.98f
+                        animate().scaleX(sq).scaleY(sq).setDuration(90L).setInterpolator(DecelerateInterpolator(2f)).start()
+                    }
                 }
                 if (lit) glowTo(1f)
             }
             MotionEvent.ACTION_MOVE -> {
                 if (lit && pressGlow > 0f) invalidate()
-                if (content !is Content.Siphon && (abs(ev.y - downY) > dpf(6f) || abs(ev.x - downX) > dpf(6f))) {
+                if (bubblePressed) {
+                    if (!onBubble(ev.x, ev.y)) {
+                        bubblePressed = false
+                        springs[14].to(1f, k * 1.05f, 0.42f)
+                        startFrames()
+                    }
+                } else if (content !is Content.Siphon && (abs(ev.y - downY) > dpf(6f) || abs(ev.x - downX) > dpf(6f))) {
                     animate().cancel()
                     stretch(ev)
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val draggedUpCompact = ev.actionMasked == MotionEvent.ACTION_UP && mode == Mode.COMPACT && compactUpTicked && (ev.y - downY) < -dpf(20f)
+                val wasBubblePress = bubblePressed
+                if (wasBubblePress) {
+                    bubblePressed = false
+                    springs[14].to(1f, k * 1.05f, 0.38f)
+                    startFrames()
+                }
+                val draggedUpCompact = !wasBubblePress && ev.actionMasked == MotionEvent.ACTION_UP && mode == Mode.COMPACT && compactUpTicked && (ev.y - downY) < -dpf(20f)
                 compactUpTicked = false
                 if (draggedUpCompact) {
                     flingVy = -dpf(320f)
@@ -8184,7 +8819,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     }
                 }
                 // Let go: snaps back with a wobble (the morph to the new shape carries on from here).
-                if (!siphonInput) {
+                if (!siphonInput && !wasBubblePress) {
                     animate().scaleX(1f).scaleY(1f).translationX(0f).translationY(0f).setDuration(560L).setInterpolator(android.view.animation.OvershootInterpolator(3.8f)).start()
                 }
                 if (pressGlow > 0f || lit) glowTo(0f)

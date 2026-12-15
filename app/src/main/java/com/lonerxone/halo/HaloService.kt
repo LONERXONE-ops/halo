@@ -948,7 +948,17 @@ class HaloService : AccessibilityService(), IslandView.Host {
             main !is IslandView.Content.None && main !is IslandView.Content.Note && main !is IslandView.Content.Popup &&
             IslandStore.notifCount > 0 && p.getBoolean(Prefs.NOTIFS, true)
         ) {
-            IslandView.Bubble("bell", null, R.drawable.ic_bell, android.graphics.Color.WHITE, -1f, small = true) { island?.openPanel() }
+            IslandView.Bubble(
+                key = "bell",
+                image = null,
+                icon = R.drawable.ic_bell,
+                accent = android.graphics.Color.WHITE,
+                progress = -1f,
+                small = true,
+                kind = IslandView.BubbleKind.BELL,
+                count = IslandStore.notifCount,
+                active = true,
+            ) { island?.openPanel() }
         } else {
             null
         }
@@ -990,23 +1000,108 @@ class HaloService : AccessibilityService(), IslandView.Host {
     }
 
     private fun bubbleFor(c: IslandView.Content): IslandView.Bubble? = when (c) {
-        is IslandView.Content.Music -> IslandView.Bubble("m", c.info.art ?: c.info.appIcon, R.drawable.ic_note, c.info.accent, -1f, onHold = { openMusicApp(c.info) }) { bringForward("m") }
-        is IslandView.Content.Call -> IslandView.Bubble("c", null, R.drawable.ic_call, Colors.GREEN, -1f, onHold = { send(c.call.contentIntent) }) { bringForward("c") }
-        is IslandView.Content.Timer -> IslandView.Bubble("t", null, R.drawable.ic_timer, Colors.INK, -1f, onHold = { send(c.timer.contentIntent) }) { bringForward("t") }
-        is IslandView.Content.Transfer -> IslandView.Bubble(
-            "d",
-            c.transfer.icon,
-            R.drawable.ic_download,
-            Colors.INK,
-            max(0f, IslandStore.transferAggregateProgress(c.transfers)),
-            onHold = { send(c.transfer.contentIntent) },
-        ) { bringForward("d") }
-        is IslandView.Content.Nav -> IslandView.Bubble("g", c.nav.arrow, R.drawable.ic_nav, Colors.GREEN, -1f, onHold = { send(c.nav.contentIntent) }) { bringForward("g") }
-        is IslandView.Content.Torch -> IslandView.Bubble("f", null, R.drawable.ic_flashlight, Colors.INK, -1f, onHold = { torchOff() }) { torchOff() }
-        is IslandView.Content.Rec -> IslandView.Bubble("r", null, R.drawable.ic_record, Colors.RED, -1f, onHold = { recStop() }) { bringForward("r") }
-        is IslandView.Content.Alarm -> IslandView.Bubble("a", null, R.drawable.ic_alarm, Colors.ORANGE, -1f, onHold = { send(c.alarm.stop) }) { bringForward("a") }
-        is IslandView.Content.Otp -> IslandView.Bubble("o", null, R.drawable.ic_key, Colors.INK, -1f) { bringForward("o") }
-        is IslandView.Content.Live -> IslandView.Bubble("v", c.live.icon, if (c.live.ride) R.drawable.ic_car else R.drawable.ic_scooter, Colors.INK, -1f) { bringForward("v") }
+        is IslandView.Content.Music -> IslandView.Bubble(
+            key = "m",
+            image = c.info.art ?: c.info.appIcon,
+            icon = R.drawable.ic_note,
+            accent = c.info.accent,
+            progress = -1f,
+            kind = IslandView.BubbleKind.MUSIC,
+            active = c.info.playing,
+            onHold = { openMusicApp(c.info) },
+        ) { bringForward("m") }
+        is IslandView.Content.Call -> IslandView.Bubble(
+            key = "c",
+            image = null,
+            icon = R.drawable.ic_call,
+            accent = Colors.GREEN,
+            progress = -1f,
+            kind = IslandView.BubbleKind.CALL,
+            active = true,
+            onHold = { send(c.call.contentIntent) },
+        ) { bringForward("c") }
+        is IslandView.Content.Timer -> IslandView.Bubble(
+            key = "t",
+            image = null,
+            icon = R.drawable.ic_timer,
+            accent = Colors.ORANGE,
+            progress = -1f,
+            kind = IslandView.BubbleKind.TIMER,
+            active = c.timer.anchor != 0L,
+            onHold = { send(c.timer.contentIntent) },
+        ) { bringForward("t") }
+        is IslandView.Content.Transfer -> {
+            val deleting = c.transfer.eventType == HaloEventType.GALLERY_DELETE
+            IslandView.Bubble(
+                key = "d",
+                image = if (deleting) null else c.transfer.icon,
+                icon = if (deleting) R.drawable.ic_delete else R.drawable.ic_download,
+                accent = if (deleting) Colors.RED else Colors.INK,
+                progress = IslandStore.transferAggregateProgress(c.transfers),
+                kind = IslandView.BubbleKind.DOWNLOAD,
+                count = if (c.transfers.size > 1) c.transfers.size else 0,
+                active = c.transfers.any { !it.done && !it.paused },
+                onHold = { send(c.transfer.contentIntent) },
+            ) { bringForward("d") }
+        }
+        is IslandView.Content.Nav -> IslandView.Bubble(
+            key = "g",
+            image = c.nav.arrow,
+            icon = R.drawable.ic_nav,
+            accent = Colors.GREEN,
+            progress = -1f,
+            kind = IslandView.BubbleKind.NAV,
+            active = true,
+            onHold = { send(c.nav.contentIntent) },
+        ) { bringForward("g") }
+        is IslandView.Content.Torch -> IslandView.Bubble(
+            key = "f",
+            image = null,
+            icon = R.drawable.ic_flashlight,
+            accent = Colors.INK,
+            progress = -1f,
+            kind = IslandView.BubbleKind.TORCH,
+            active = true,
+            onHold = { torchOff() },
+        ) { torchOff() }
+        is IslandView.Content.Rec -> IslandView.Bubble(
+            key = "r",
+            image = null,
+            icon = R.drawable.ic_record,
+            accent = Colors.RED,
+            progress = -1f,
+            kind = IslandView.BubbleKind.RECORDING,
+            active = !c.rec.paused && !c.rec.saving && c.rec.countdownUntil == 0L,
+            onHold = { recStop() },
+        ) { bringForward("r") }
+        is IslandView.Content.Alarm -> IslandView.Bubble(
+            key = "a",
+            image = null,
+            icon = R.drawable.ic_alarm,
+            accent = Colors.ORANGE,
+            progress = -1f,
+            kind = IslandView.BubbleKind.ALARM,
+            active = true,
+            onHold = { send(c.alarm.stop) },
+        ) { bringForward("a") }
+        is IslandView.Content.Otp -> IslandView.Bubble(
+            key = "o",
+            image = null,
+            icon = R.drawable.ic_key,
+            accent = Colors.INK,
+            progress = -1f,
+            kind = IslandView.BubbleKind.OTP,
+            active = true,
+        ) { bringForward("o") }
+        is IslandView.Content.Live -> IslandView.Bubble(
+            key = "v",
+            image = c.live.icon,
+            icon = if (c.live.ride) R.drawable.ic_car else R.drawable.ic_scooter,
+            accent = Colors.INK,
+            progress = if (c.live.stage > 0) (c.live.stage / 4f).coerceIn(0f, 1f) else -1f,
+            kind = IslandView.BubbleKind.LIVE,
+            active = c.live.stage < 4,
+        ) { bringForward("v") }
         else -> null
     }
 
