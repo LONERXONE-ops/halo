@@ -318,8 +318,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         invalidate()
     }
 
+    /**
+     * While actively recording the screen (not counting down, paused, or saving),
+     * cut continuous island animations (live video decoder, GIFs, ambient wave,
+     * visualizer, and 60fps edge breathing) so the hardware encoder runs unhindered.
+     */
+    private fun isRecordingLight(): Boolean =
+        IslandStore.rec?.let { !it.paused && !it.saving && it.countdownUntil == 0L } == true
+
     private fun activeVideo(allowClosingFade: Boolean = false): Pair<java.io.File, Long>? {
-        if (lowPower || !screenActive) return null
+        if (lowPower || !screenActive || isRecordingLight()) return null
         val closing = (mode == Mode.IDLE || mode == Mode.HIDDEN)
         if (closing && !allowClosingFade) return null
         return when {
@@ -476,7 +484,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun syncLiveMediaPlayback(settled: Boolean = false, animatingNow: Boolean = animating) {
-        val gifVisible = (!idleLike(mode) || (!settled && animatingNow && v(3) > 0.02f)) && !lowPower && screenActive
+        val gifVisible = (!idleLike(mode) || (!settled && animatingNow && v(3) > 0.02f)) && !lowPower && screenActive && !isRecordingLight()
         val wantPanelGif = gifVisible && backdropOwner == BackdropOwner.PANEL && panelAnim != null
         val wantIslandGif = gifVisible && backdropOwner != BackdropOwner.PANEL && (islandAnim != null || (content is Content.Siphon && panelAnim != null))
         val activeGif = when {
@@ -802,7 +810,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 refresh()
                 return
             }
-            if (needsTicker()) postDelayed(this, if (lowPower || saver) 1000L else 500L)
+            if (needsTicker()) postDelayed(this, if (lowPower || saver || isRecordingLight()) 1000L else 500L)
         }
     }
 
@@ -877,11 +885,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             if (canExpand(newContent)) expanded = true
         }
         if (hide) panelOpen = false
+        val recLightNow = isRecordingLight()
         content = newContent
         bubble = newBubble
         hidden = hide
         refresh()
+        if (recLightNow != lastRecLight) {
+            lastRecLight = recLightNow
+            syncLiveMediaPlayback()
+        }
     }
+
+    private var lastRecLight = false
 
     fun rebuild() {
         builtKey = null
@@ -1123,10 +1138,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             // A new stage rebuilds (so it springs); a new ETA updates in place.
             is Content.Live -> "v:" + c.live.key + ":" + c.live.stage + ":" + c.live.actions.size
             is Content.Torch -> "f:" + c.cameraId
-            is Content.Rec -> if (m == Mode.COMPACT && c.rec.countdownUntil == 0L) {
+            is Content.Rec -> if (m == Mode.COMPACT && c.rec.countdownUntil == 0L && !c.rec.saving) {
                 "r:live:" + c.rec.key
             } else {
-                "r:" + c.rec.key + ":" + c.rec.paused + ":" + (c.rec.countdownUntil > 0L)
+                "r:" + c.rec.key + ":" + c.rec.paused + ":" + c.rec.saving + ":" + (c.rec.countdownUntil > 0L)
             }
             is Content.Alarm -> "a:" + c.alarm.key + ":" + c.alarm.label
             is Content.Siphon -> if (m == Mode.COMPACT && (c.info.stage == SiphonStage.INSPECTING || c.info.stage == SiphonStage.SENDING)) {
@@ -1685,31 +1700,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             is Content.Rec -> {
                 val r = c.rec
-                if (mode == Mode.COMPACT && r.countdownUntil == 0L) {
+                if (mode == Mode.COMPACT && r.countdownUntil == 0L && !r.saving) {
                     val type = if (r.paused) HaloEventType.RECORDING_PAUSED else HaloEventType.RECORDING
                     val spec = EventRegistry.specFor(type)
                     compactStatusIcon?.morphTo(spec.icon, spec.color, spec.label)
                     timerText?.setTextColor(if (r.paused) Colors.SILVER else Color.WHITE)
-                    if (r.paused) {
-                        recPulse?.pause()
-                        glow = 0.2f
-                    } else if (screenActive && !lowPower) {
-                        if (recPulse == null && animScale() > 0f) {
-                            recPulse = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                                duration = 1_600L
-                                repeatCount = android.animation.ValueAnimator.INFINITE
-                                repeatMode = android.animation.ValueAnimator.REVERSE
-                                interpolator = android.view.animation.AccelerateDecelerateInterpolator()
-                                addUpdateListener {
-                                    glow = 0.25f + 0.55f * (it.animatedValue as Float)
-                                    invalidate()
-                                }
-                                start()
-                            }
-                        } else {
-                            recPulse?.resume()
-                        }
-                    }
+                    recPulse?.cancel()
+                    recPulse = null
+                    glow = if (r.paused) 0.2f else 0.44f
+                    syncLiveMediaPlayback()
                     invalidate()
                 }
             }
@@ -2682,7 +2681,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 canvas.drawRect(cardRect, musicTintPaint)
             }
         }
-        if (musicAmbientEnabled && !lowPower) {
+        if (musicAmbientEnabled && !lowPower && !isRecordingLight()) {
             val allowWave = screenActive && mode == Mode.EXPANDED && content is Content.Music && animScale() > 0f
             val needsNext = musicWave.drawInRect(canvas, cardRect, dpf(96f), f, animate = allowWave)
             if (needsNext && !animating) postInvalidateOnAnimation()
@@ -3789,13 +3788,17 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun syncAllAnimations() {
         val visible = screenActive && mode != Mode.IDLE && mode != Mode.HIDDEN
-        val allowed = visible && !lowPower
+        val lightRec = isRecordingLight()
+        val allowed = visible && !lowPower && !lightRec
         for (i in 0 until activeStatusIcons.size) {
             activeStatusIcons[i].setAnimationAllowed(allowed)
         }
         musicBell?.setAnimationAllowed(allowed)
         for (i in 0 until activePulseViews.size) {
             activePulseViews[i].setAnimationAllowed(allowed)
+        }
+        if (lightRec) {
+            Beat.ensure(context, false)
         }
         if (!visible) {
             jiggling?.cancel()
@@ -3810,7 +3813,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             multiGlyph?.still = true
             multiCardGlyph?.still = true
         } else {
-            recPulse?.let { if (it.isPaused && allowed) it.resume() }
+            if (lightRec) recPulse?.pause() else recPulse?.let { if (it.isPaused && allowed) it.resume() }
             alarmShake?.let { if (it.isPaused && allowed) it.resume() }
             wave?.still = !allowed
             val playingMusic = (content as? Content.Music)?.info?.playing == true
@@ -4230,6 +4233,19 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      *  - Paused: everything goes still and grey.
      */
     private fun compactRec(r: RecInfo): Sides {
+        if (r.saving) {
+            val left = eventIcon(HaloEventType.PREPARING, Colors.INK, "Saving recording", 18)
+            compactStatusIcon = left
+            val spinner = DoneRing(context).apply {
+                color = Colors.INK
+                doneColor = Colors.GREEN
+                thickness = 0.16f
+                progress = -1f
+                contentDescription = "Saving recording"
+            }
+            glow = 0.25f
+            return Sides(left, spinner, dp(18), dp(18), dp(18))
+        }
         val counting = r.countdownUntil > 0L
         val box = FrameLayout(context).apply { clipChildren = false }
         if (counting) {
@@ -4291,32 +4307,51 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         timerText = tv
         if (!counting && !r.paused) {
-            // Recording just began (or resumed): a bright flash on the edge, then a slow breathe.
+            // Keep a crisp steady red rim while recording instead of a 60fps breathing loop,
+            // so the island only redraws once per second when the clock changes.
             haptic()
-            recPulse = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 1_600L
-                repeatCount = android.animation.ValueAnimator.INFINITE
-                repeatMode = android.animation.ValueAnimator.REVERSE
-                interpolator = android.view.animation.AccelerateDecelerateInterpolator()
-                addUpdateListener {
-                    glow = 0.25f + 0.55f * (it.animatedValue as Float)
-                    invalidate()
-                }
-                startDelay = 450L
-                start()
-            }
-            glow = 1f
+            recPulse?.cancel()
+            recPulse = null
+            glow = 0.44f
         }
         return Sides(box, tv, dp(26))
     }
 
     /**
      * Open: "Recording" with the app's name, a big running time, then
-     * Pause / Resume and a red Stop. A countdown shows its number big
-     * instead, with Cancel.
+     * Pause / Resume and a red Stop. Shows a smooth "Saving" card while
+     * joining video and phone sound.
      */
     private fun buildExpandedRec(r: RecInfo, w: Int, top: Float): View {
         val col = card()
+        if (r.saving) {
+            val tag = hRow()
+            tag.addView(eventIcon(HaloEventType.PREPARING, Colors.INK, "Saving recording", 16), LinearLayout.LayoutParams(dp(16), dp(16)))
+            tag.addView(spaced(text(12f, Color.WHITE, true).apply { text = "Saving" }, 6))
+            col.addView(cameraRow(tag, text(12f, white55, false).apply { text = "Movies/Halo" }, w, top))
+            val b = body()
+            val row = hRow()
+            val spinner = DoneRing(context).apply {
+                color = Colors.INK
+                doneColor = Colors.GREEN
+                thickness = 0.11f
+                progress = -1f
+            }
+            row.addView(spinner, LinearLayout.LayoutParams(dp(36), dp(36)))
+            val texts = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), 0, 0, 0)
+            }
+            texts.addView(text(16f, Color.WHITE, true).apply { text = "Saving recording" })
+            texts.addView(text(12.5f, white70, false).apply {
+                text = "Joining video and sound"
+                setPadding(0, dp(3), 0, 0)
+            })
+            row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            b.addView(row)
+            col.addView(b)
+            return col
+        }
         val dot = View(context).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -4325,7 +4360,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         val tag = hRow()
         val dotBox = FrameLayout(context).apply { clipChildren = false }
-        if (!r.paused) dotBox.addView(trackedPulse(Colors.RED, 0.9f), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
         dotBox.addView(dot, FrameLayout.LayoutParams(dp(9), dp(9), Gravity.CENTER))
         tag.addView(dotBox, LinearLayout.LayoutParams(dp(18), dp(18)))
         tag.addView(spaced(text(12f, if (r.paused) white70 else Colors.RED, true).apply {
@@ -7828,6 +7862,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             is Content.Rec -> {
                 val r = c.rec
+                if (r.saving) return
                 val n = r.countdown()
                 if (r.countdownUntil > 0L) {
                     // On the pill the ring's frame loop owns the number; here only for the open card.

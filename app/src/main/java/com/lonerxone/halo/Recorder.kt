@@ -28,13 +28,18 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
+import android.os.StatFs
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.WindowManager
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 
 /**
@@ -141,6 +146,41 @@ class ScreenRecorder : Service() {
     private var outFd: android.os.ParcelFileDescriptor? = null
     private var recording = false
     private var stopping = false
+    private var lowStorageStop = false
+    private val storageWatch = object : Runnable {
+        override fun run() {
+            if (!recording || stopping) return
+            if (isStorageCriticallyLow(needsTempJoin = videoTmp != null)) {
+                lowStorageStop = true
+                Debug.note("Recorder: storage low, stopping gracefully")
+                finishRecording()
+                return
+            }
+            main.postDelayed(this, STORAGE_CHECK_MS)
+        }
+    }
+
+    private fun freeBytes(path: File): Long = try {
+        StatFs(path.absolutePath).availableBytes
+    } catch (_: Throwable) {
+        Long.MAX_VALUE
+    }
+
+    private fun hasStorageToStart(needsTempJoin: Boolean): Boolean {
+        val extAvail = freeBytes(Environment.getExternalStorageDirectory())
+        val cacheAvail = freeBytes(cacheDir)
+        val minNeeded = if (needsTempJoin) MIN_START_JOIN_BYTES else MIN_START_BYTES
+        return extAvail >= minNeeded && (!needsTempJoin || cacheAvail >= minNeeded)
+    }
+
+    private fun isStorageCriticallyLow(needsTempJoin: Boolean): Boolean {
+        val extAvail = freeBytes(Environment.getExternalStorageDirectory())
+        if (!needsTempJoin) return extAvail < MIN_RUNNING_BYTES
+        val cacheAvail = freeBytes(cacheDir)
+        val tempUsed = (videoTmp?.length() ?: 0L) + (audioTmp?.length() ?: 0L)
+        // Reserve enough space in Movies/Halo to hold the joined output plus safety headroom.
+        return cacheAvail < MIN_CACHE_HEADROOM_BYTES || extAvail < tempUsed + MIN_CACHE_HEADROOM_BYTES
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -224,6 +264,13 @@ class ScreenRecorder : Service() {
         val useMic = mode == "mic" && wantsSound
         val deviceSound = (mode == "device" || mode == "both") && wantsSound
         val mixMic = mode == "both" && wantsSound
+        if (!hasStorageToStart(needsTempJoin = deviceSound)) {
+            Debug.note("Recorder: not enough free storage to start")
+            IslandStore.showPop("Storage low", "Free up space", Colors.ORANGE, R.drawable.ic_info, 2_800L, kind = "failed", eventType = HaloEventType.FAILED)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
         val mpm = getSystemService(MediaProjectionManager::class.java)
         val p = try {
             mpm.getMediaProjection(code, data)
@@ -254,11 +301,17 @@ class ScreenRecorder : Service() {
     private fun startCapture(useMic: Boolean, deviceSound: Boolean, mixMic: Boolean) {
         val p = projection ?: return
         if (stopping) return
+        if (!hasStorageToStart(needsTempJoin = deviceSound)) {
+            return fail("not enough free storage")
+        }
         // Size from the quality you picked, in your screen's shape.
+        val prefs = Prefs.get(this)
         val wm = getSystemService(WindowManager::class.java)
         val bounds = wm.maximumWindowMetrics.bounds
-        val q = Quality.of(Prefs.get(this).getString(Prefs.REC_QUALITY, Quality.HD.id))
-        val (w, h, used) = Quality.sizeFor(q, bounds.width(), bounds.height())
+        val q = Quality.of(prefs.getString(Prefs.REC_QUALITY, Quality.HD.id))
+        val wantHevc = prefs.getBoolean(Prefs.REC_HEVC, true) && Quality.hevcAvailable()
+        val (w, h, used) = Quality.sizeFor(q, bounds.width(), bounds.height(), preferHevc = wantHevc)
+        val useHevc = wantHevc && Quality.hevcSupportedFor(w, h)
         if (used != q) {
             IslandStore.showPop("${q.label} not supported", "Using ${used.label}", Colors.ORANGE, R.drawable.ic_info, 2_400L)
         }
@@ -289,26 +342,55 @@ class ScreenRecorder : Service() {
         // sound is joined to it at the end.
         val vtmp = if (deviceSound) File(cacheDir, "rec_video.mp4").also { it.delete() } else null
         videoTmp = vtmp
-        val mr = if (android.os.Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
-        try {
-            if (useMic) mr.setAudioSource(MediaRecorder.AudioSource.MIC)
-            mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            mr.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            if (useMic) {
-                mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                mr.setAudioEncodingBitRate(128_000)
-                mr.setAudioSamplingRate(44_100)
+
+        fun prepareRecorder(hevc: Boolean): MediaRecorder {
+            val m = if (android.os.Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
+            try {
+                if (useMic) m.setAudioSource(MediaRecorder.AudioSource.MIC)
+                m.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                m.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                m.setVideoEncoder(if (hevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
+                if (useMic) {
+                    m.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    m.setAudioChannels(1)
+                    m.setAudioEncodingBitRate(MIC_AUDIO_BITRATE)
+                    m.setAudioSamplingRate(DeviceAudio.RATE)
+                }
+                m.setVideoSize(w, h)
+                m.setVideoFrameRate(FPS)
+                m.setVideoEncodingBitRate(if (hevc) used.hevcBitrate else used.bitrate)
+                if (vtmp != null) m.setOutputFile(vtmp) else m.setOutputFile(fd.fileDescriptor)
+                m.setOnInfoListener { _, what, _ ->
+                    if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED) {
+                        lowStorageStop = true
+                        main.post { finishRecording() }
+                    }
+                }
+                m.prepare()
+                return m
+            } catch (e: Exception) {
+                try {
+                    m.release()
+                } catch (_: Exception) {
+                }
+                throw e
             }
-            mr.setVideoSize(w, h)
-            mr.setVideoFrameRate(FPS)
-            // About 0.2 bits per pixel per frame: sharp text and smooth games without huge files.
-            mr.setVideoEncodingBitRate(used.bitrate)
-            if (vtmp != null) mr.setOutputFile(vtmp) else mr.setOutputFile(fd.fileDescriptor)
-            mr.prepare()
+        }
+
+        val mr = try {
+            prepareRecorder(useHevc)
         } catch (e: Exception) {
-            mr.release()
-            return fail("recorder setup failed (${e.javaClass.simpleName})")
+            if (useHevc) {
+                Debug.note("Recorder: HEVC prepare failed (${e.javaClass.simpleName}), falling back to H.264")
+                vtmp?.delete()
+                try {
+                    prepareRecorder(false)
+                } catch (e2: Exception) {
+                    return fail("recorder setup failed (${e2.javaClass.simpleName})")
+                }
+            } else {
+                return fail("recorder setup failed (${e.javaClass.simpleName})")
+            }
         }
         recorder = mr
         try {
@@ -324,7 +406,9 @@ class ScreenRecorder : Service() {
             if (audio == null && soundNote == null) soundNote = "Sound unavailable"
         }
         recording = true
+        lowStorageStop = false
         IslandStore.setRec(RecInfo(KEY, own = true, runningSince = SystemClock.elapsedRealtime(), bankedMs = 0L, paused = false))
+        main.postDelayed(storageWatch, STORAGE_CHECK_MS)
         soundNote?.let { IslandStore.showPop("No sound", it, Colors.ORANGE, R.drawable.ic_mic_off, 2_600L) }
     }
 
@@ -353,8 +437,20 @@ class ScreenRecorder : Service() {
         stopping = true
         main.removeCallbacksAndMessages(null)
         val wasRecording = recording
+        val stoppedForSpace = lowStorageStop
         recording = false
-        IslandStore.setRec(null)
+        val needsJoin = wasRecording && videoTmp != null
+        val prevRec = IslandStore.rec
+        if (needsJoin && prevRec != null) {
+            // Smooth "Saving" state on the island and notification while stream-copying into Movies/Halo.
+            IslandStore.setRec(prevRec.copy(saving = true, paused = false, runningSince = 0L, bankedMs = prevRec.elapsedMs(), countdownUntil = 0L))
+            try {
+                nm().notify(NOTE_ID, notification(paused = false, saving = true))
+            } catch (_: Exception) {
+            }
+        } else {
+            IslandStore.setRec(null)
+        }
         val mr = recorder
         recorder = null
         var ok = wasRecording
@@ -370,8 +466,12 @@ class ScreenRecorder : Service() {
         audio = null
         val p = projection
         projection = null
-        // The joining and tidying can take a moment: off the main thread.
-        Thread {
+        // The stream-copy join and tidying run off the main thread.
+        Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
+            } catch (_: Exception) {
+            }
             a?.stop()
             try {
                 p?.stop()
@@ -380,22 +480,34 @@ class ScreenRecorder : Service() {
             val uri = outUri
             val fd = outFd
             var saved = false
-            if (ok && uri != null && fd != null) {
-                saved = try {
-                    val v = videoTmp
-                    if (v != null) join(v, audioTmp?.takeIf { it.length() > 0L && a?.wroteAnything == true }, fd.fileDescriptor)
-                    true
-                } catch (e: Exception) {
-                    Debug.note("Recorder: joining failed (${e.javaClass.simpleName})")
-                    false
-                }
-            }
             try {
-                fd?.close()
-            } catch (_: Exception) {
+                if (ok && uri != null && fd != null) {
+                    saved = try {
+                        val v = videoTmp
+                        if (v != null) {
+                            val af = audioTmp?.takeIf { it.length() > 0L && a?.wroteAnything == true }
+                            if (af != null) {
+                                join(v, af, fd.fileDescriptor)
+                            } else {
+                                copyRawFile(v, fd.fileDescriptor)
+                            }
+                        }
+                        true
+                    } catch (e: Exception) {
+                        Debug.note("Recorder: joining failed (${e.javaClass.simpleName})")
+                        false
+                    }
+                }
+            } finally {
+                try {
+                    fd?.close()
+                } catch (_: Exception) {
+                }
+                videoTmp?.delete()
+                audioTmp?.delete()
+                videoTmp = null
+                audioTmp = null
             }
-            videoTmp?.delete()
-            audioTmp?.delete()
             if (uri != null) {
                 try {
                     if (saved) {
@@ -407,14 +519,16 @@ class ScreenRecorder : Service() {
                 }
             }
             main.post {
+                IslandStore.setRec(null)
                 if (saved && uri != null) {
-                    IslandStore.showPop("Saved to gallery", "", Colors.GREEN, R.drawable.ic_record, 2_600L, kind = "saved", eventType = HaloEventType.SAVED)
+                    val msg = if (stoppedForSpace) "Storage low. Saved" else "Saved to gallery"
+                    IslandStore.showPop(msg, "", Colors.GREEN, R.drawable.ic_record, 2_800L, kind = "saved", eventType = HaloEventType.SAVED)
                     savedNotice(uri)
                 }
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
-        }.start()
+        }, "halo-rec-join").start()
     }
 
     private fun fail(why: String) {
@@ -431,24 +545,53 @@ class ScreenRecorder : Service() {
 
     // ----- Joining picture and sound -----
 
-    /** Copies the video track of [video] and the audio track of [audio] into one MP4 at [out]. */
+    /** Fast direct byte stream copy used when no phone sound was captured (skips sample parsing). */
+    private fun copyRawFile(src: File, out: java.io.FileDescriptor) {
+        FileInputStream(src).use { input ->
+            FileOutputStream(out).use { output ->
+                val inCh = input.channel
+                val outCh = output.channel
+                val size = inCh.size()
+                var pos = 0L
+                while (pos < size) {
+                    val n = inCh.transferTo(pos, minOf(4L * 1024L * 1024L, size - pos), outCh)
+                    if (n <= 0L) break
+                    pos += n
+                }
+            }
+        }
+    }
+
+    /** Fast zero-reencode stream copy of [video] and [audio] tracks into one MP4 using a direct native buffer. */
     private fun join(video: File, audio: File?, out: java.io.FileDescriptor) {
         val muxer = MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         val ve = MediaExtractor().apply { setDataSource(video.path) }
         val ae = audio?.let { f -> MediaExtractor().apply { setDataSource(f.path) } }
         try {
             val vTrack = trackOf(ve, "video/") ?: throw IllegalStateException("no video")
+            val vFmt = ve.getTrackFormat(vTrack)
             ve.selectTrack(vTrack)
-            val vOut = muxer.addTrack(ve.getTrackFormat(vTrack))
+            if (vFmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                try {
+                    muxer.setOrientationHint(vFmt.getInteger(MediaFormat.KEY_ROTATION))
+                } catch (_: Exception) {
+                }
+            }
+            val vOut = muxer.addTrack(vFmt)
             val aTrack = ae?.let { trackOf(it, "audio/") }
-            val aOut = if (ae != null && aTrack != null) {
+            val aFmt = if (ae != null && aTrack != null) ae.getTrackFormat(aTrack) else null
+            val aOut = if (ae != null && aTrack != null && aFmt != null) {
                 ae.selectTrack(aTrack)
-                muxer.addTrack(ae.getTrackFormat(aTrack))
+                muxer.addTrack(aFmt)
             } else {
                 -1
             }
             muxer.start()
-            val buf = ByteBuffer.allocate(4 * 1024 * 1024)
+            val vMax = if (vFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) vFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
+            val aMax = if (aFmt != null && aFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) aFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
+            val bufSize = maxOf(2 * 1024 * 1024, vMax, aMax)
+            // Direct native ByteBuffer avoids heap-to-native JNI array copying on every packet.
+            val buf = ByteBuffer.allocateDirect(bufSize)
             val info = MediaCodec.BufferInfo()
             val videoEnd = copy(ve, muxer, vOut, buf, info, Long.MAX_VALUE)
             // Sound never runs past the end of the picture.
@@ -477,7 +620,11 @@ class ScreenRecorder : Service() {
             if (n < 0) break
             val t = ex.sampleTime
             if (t > until) break
-            info.set(0, n, t, if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+            val sFlags = ex.sampleFlags
+            var bFlags = 0
+            if (sFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) bFlags = bFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+            if (sFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME != 0) bFlags = bFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+            info.set(0, n, t, bFlags)
             muxer.writeSampleData(track, buf, info)
             last = t
             ex.advance()
@@ -497,22 +644,28 @@ class ScreenRecorder : Service() {
         }
     }
 
-    private fun notification(paused: Boolean): Notification {
+    private fun notification(paused: Boolean, saving: Boolean = false): Notification {
         channel()
         fun action(act: String, label: String, req: Int) = Notification.Action.Builder(
             null, label,
             PendingIntent.getService(this, req, Intent(this, ScreenRecorder::class.java).setAction(act), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT),
         ).build()
-        return Notification.Builder(this, CHANNEL)
+        val b = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_record)
-            .setContentTitle(if (paused) "Recording paused" else "Recording your screen")
+            .setContentTitle(when {
+                saving -> "Saving recording"
+                paused -> "Recording paused"
+                else -> "Recording your screen"
+            })
             .setContentText("Halo")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .addAction(action(ACTION_PAUSE, if (paused) "Resume" else "Pause", 1))
-            .addAction(action(ACTION_STOP, "Stop", 2))
-            .build()
+        if (!saving) {
+            b.addAction(action(ACTION_PAUSE, if (paused) "Resume" else "Pause", 1))
+            b.addAction(action(ACTION_STOP, "Stop", 2))
+        }
+        return b.build()
     }
 
     private fun savedNotice(uri: Uri) {
@@ -549,6 +702,12 @@ class ScreenRecorder : Service() {
         private const val SAVED_ID = 7302
         private const val COUNTDOWN_MS = 3_000L
         private const val FPS = 30
+        private const val MIC_AUDIO_BITRATE = 96_000
+        private const val STORAGE_CHECK_MS = 5_000L
+        private const val MIN_START_BYTES = 150L * 1024L * 1024L
+        private const val MIN_START_JOIN_BYTES = 200L * 1024L * 1024L
+        private const val MIN_RUNNING_BYTES = 80L * 1024L * 1024L
+        private const val MIN_CACHE_HEADROOM_BYTES = 64L * 1024L * 1024L
 
         fun start(c: Context, code: Int, data: Intent) {
             c.startForegroundService(Intent(c, ScreenRecorder::class.java).setAction(ACTION_START).putExtra(EXTRA_CODE, code).putExtra(EXTRA_DATA, data))
@@ -583,18 +742,57 @@ class ScreenRecorder : Service() {
  * set the short side; 4K sets the long side to 3840. Each has its own
  * bit rate, which is what decides how big the files are.
  */
-enum class Quality(val id: String, val label: String, val bitrate: Int, val mbPerMin: Int) {
+enum class Quality(
+    val id: String,
+    val label: String,
+    val bitrate: Int,
+    val mbPerMin: Int,
+    val hevcBitrate: Int,
+    val hevcMbPerMin: Int,
+) {
     // Screens are mostly still between changes, so these rates stay sharp
-    // while keeping files small. MB a minute includes the sound.
-    SD("720", "720p", 2_500_000, 20),
-    HD("1080", "1080p", 5_000_000, 38),
-    UHD("2160", "4K", 14_000_000, 105);
+    // while keeping files small. HEVC achieves matching clarity at ~65% bitrate.
+    SD("720", "720p", 2_500_000, 20, 1_650_000, 13),
+    HD("1080", "1080p", 5_000_000, 38, 3_250_000, 25),
+    UHD("2160", "4K", 14_000_000, 105, 9_200_000, 68);
 
     companion object {
+        @Volatile private var hevcChecked = false
+        @Volatile private var hevcPresent = false
+
         fun of(id: String?) = values().firstOrNull { it.id == id } ?: HD
 
+        /** True when this device exposes a hardware-accelerated HEVC (H.265) encoder. */
+        fun hevcAvailable(): Boolean {
+            if (!hevcChecked) {
+                hevcPresent = try {
+                    android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                        info.isEncoder && info.isHardwareAccelerated && !info.isSoftwareOnly &&
+                            info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+                hevcChecked = true
+            }
+            return hevcPresent
+        }
+
+        /** True when a hardware HEVC encoder supports encoding at [w]x[h]. */
+        fun hevcSupportedFor(w: Int, h: Int): Boolean = try {
+            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                info.isEncoder && info.isHardwareAccelerated && !info.isSoftwareOnly &&
+                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) } &&
+                    info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC).videoCapabilities.let { v ->
+                        v.isSizeSupported(w, h) || v.isSizeSupported(h, w)
+                    }
+            }
+        } catch (_: Exception) {
+            false
+        }
+
         /** Width, height, and the quality actually used (lower if this phone's encoder can't do it). */
-        fun sizeFor(q: Quality, screenW: Int, screenH: Int): Triple<Int, Int, Quality> {
+        fun sizeFor(q: Quality, screenW: Int, screenH: Int, preferHevc: Boolean = false): Triple<Int, Int, Quality> {
             var cur = q
             while (true) {
                 val short = minOf(screenW, screenH).toFloat()
@@ -608,7 +806,8 @@ enum class Quality(val id: String, val label: String, val bitrate: Int, val mbPe
                 var h = (screenH * f).toInt()
                 w = (w - w % 16).coerceAtLeast(16)
                 h = (h - h % 16).coerceAtLeast(16)
-                if (supported(w, h) || cur == SD) return Triple(w, h, cur)
+                val ok = supported(w, h) || (preferHevc && hevcSupportedFor(w, h))
+                if (ok || cur == SD) return Triple(w, h, cur)
                 cur = if (cur == UHD) HD else SD
             }
         }
@@ -658,10 +857,11 @@ private class DeviceAudio(private val projection: MediaProjection, private val o
             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             .build()
         val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        val recBuf = maxOf(min * 2, CHUNK * 4)
         val rec = try {
             AudioRecord.Builder()
                 .setAudioFormat(fmt)
-                .setBufferSizeInBytes(maxOf(min, CHUNK) * 4)
+                .setBufferSizeInBytes(recBuf)
                 .setAudioPlaybackCaptureConfig(cfg)
                 .build()
                 .takeIf { it.state == AudioRecord.STATE_INITIALIZED }
@@ -672,7 +872,7 @@ private class DeviceAudio(private val projection: MediaProjection, private val o
         // Phone sound and microphone: your voice is mixed in over what the phone plays.
         val m = if (withMic) try {
             val mmin = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(mmin, CHUNK) * 4)
+            AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(mmin * 2, CHUNK * 2))
                 .takeIf { it.state == AudioRecord.STATE_INITIALIZED }
         } catch (e: Exception) {
             Debug.note("Recorder: microphone unavailable (${e.javaClass.simpleName})")
@@ -681,7 +881,7 @@ private class DeviceAudio(private val projection: MediaProjection, private val o
         if (rec == null && m == null) throw IllegalStateException("no sound source")
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, 2).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 160_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, AUDIO_BITRATE)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, CHUNK * 2)
         }
         val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -703,6 +903,10 @@ private class DeviceAudio(private val projection: MediaProjection, private val o
     }
 
     private fun loop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        } catch (_: Exception) {
+        }
         val rec = record
         val m = mic
         val enc = codec ?: return
@@ -829,6 +1033,8 @@ private class DeviceAudio(private val projection: MediaProjection, private val o
 
     companion object {
         const val RATE = 44_100
-        const val CHUNK = 4096
+        // 2048 stereo 16-bit frames (exact 2x AAC LC frames): halves AudioRecord + MediaCodec wakeups.
+        const val CHUNK = 8192
+        const val AUDIO_BITRATE = 128_000
     }
 }

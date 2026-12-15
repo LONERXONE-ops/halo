@@ -418,6 +418,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
 
     override fun recPause() {
         val r = IslandStore.rec ?: return
+        if (r.saving) return
         if (r.own) {
             ScreenRecorder.pauseOrResume(this)
         } else {
@@ -427,6 +428,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
 
     override fun recStop() {
         val r = IslandStore.rec ?: return
+        if (r.saving) return
         if (r.own) {
             ScreenRecorder.stop(this)
         } else if (r.stopIntent != null) {

@@ -368,7 +368,7 @@ class MainActivity : Activity() {
         )
         Page.CAMERA -> listOf(Prefs.CAM_X, Prefs.CAM_Y, Prefs.CAM_SIZE)
         Page.PICTURES -> listOf(Prefs.PIC_DIM)
-        Page.REC_QUALITY -> listOf(Prefs.REC_QUALITY)
+        Page.REC_QUALITY -> listOf(Prefs.REC_QUALITY, Prefs.REC_HEVC)
         Page.PLAYER -> listOf(Prefs.MP_TINT, Prefs.MP_AMBIENT, Prefs.MP_WAVY, Prefs.MP_EXTRAS, Prefs.MP_DEVICE, Prefs.BEAT, Prefs.ART_BACKDROP)
         Page.REC_SOUND -> listOf(Prefs.REC_AUDIO)
         else -> emptyList()
@@ -1751,8 +1751,11 @@ class MainActivity : Activity() {
     }
 
     private fun recQualityRow(): View {
-        val q = Quality.of(Prefs.get(this).getString(Prefs.REC_QUALITY, Quality.HD.id))
-        return navRow("Quality", "${q.label}, about ${q.mbPerMin} MB a minute") { go(Page.REC_QUALITY) }
+        val p = Prefs.get(this)
+        val q = Quality.of(p.getString(Prefs.REC_QUALITY, Quality.HD.id))
+        val hevc = Quality.hevcAvailable() && p.getBoolean(Prefs.REC_HEVC, true)
+        val mb = if (hevc) q.hevcMbPerMin else q.mbPerMin
+        return navRow("Quality", "${q.label}, about $mb MB a minute") { go(Page.REC_QUALITY) }
     }
 
     private fun recSoundRow(): View {
@@ -1911,6 +1914,8 @@ class MainActivity : Activity() {
         pageHeader(col, "Quality", "Sharper video means bigger files")
         val p = Prefs.get(this)
         val cur = Quality.of(p.getString(Prefs.REC_QUALITY, Quality.HD.id))
+        val hevcCapable = Quality.hevcAvailable()
+        val useHevc = hevcCapable && p.getBoolean(Prefs.REC_HEVC, true)
         val b = windowManager.maximumWindowMetrics.bounds
         val about = mapOf(
             Quality.SD to "Small files that are easy to send. Great for sharing on WhatsApp.",
@@ -1918,17 +1923,26 @@ class MainActivity : Activity() {
             Quality.UHD to "The sharpest your phone can make. Big files; if your phone can't record 4K, Halo uses the best it can.",
         )
         for (q in Quality.values()) {
-            val (w, h, _) = Quality.sizeFor(q, b.width(), b.height())
+            val (w, h, _) = Quality.sizeFor(q, b.width(), b.height(), preferHevc = useHevc)
+            val hevcForSize = useHevc && Quality.hevcSupportedFor(w, h)
+            val mb = if (hevcForSize) q.hevcMbPerMin else q.mbPerMin
+            val tags = if (hevcForSize) listOf("about $mb MB a minute", "${w} × ${h}", "HEVC") else listOf("about $mb MB a minute", "${w} × ${h}")
             col.addView(optionCard(
                 R.drawable.ic_record,
                 q.label,
                 about[q].orEmpty(),
-                listOf("about ${q.mbPerMin} MB a minute", "${w} × ${h}"),
+                tags,
                 q == cur,
             ) {
                 p.edit().putString(Prefs.REC_QUALITY, q.id).apply()
                 render()
             })
+        }
+        if (hevcCapable) {
+            col.addView(sectionTitle("Video format"))
+            col.addView(group(
+                switchRow("Smaller files (HEVC)", "Uses hardware H.265 for about 35% smaller videos at the same quality", Prefs.REC_HEVC),
+            ))
         }
         col.addView(footnote("Sizes are for a busy screen like a game or a video. Recording chats or menus makes much smaller files."))
     }
@@ -1957,7 +1971,7 @@ class MainActivity : Activity() {
      * motion replays the arrival so you feel the new speed and bounce).
      */
     private fun applyChange(key: String) {
-        if (key == Prefs.LOCK_MODE || key == Prefs.NOTIFS) render()
+        if (key == Prefs.LOCK_MODE || key == Prefs.NOTIFS || key == Prefs.REC_HEVC) render()
         val svc = HaloService.instance ?: return
         when (key) {
             // Fast live path: zero Accessibility IPC or redundant push so sliders track at 120 FPS!

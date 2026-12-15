@@ -55,6 +55,8 @@ data class RecInfo(
     val paused: Boolean,
     /** elapsedRealtime when the 3-2-1 countdown ends; 0 when not counting down. */
     val countdownUntil: Long = 0L,
+    /** True while joining video and phone sound after Stop is tapped. */
+    val saving: Boolean = false,
     val appName: String = "Halo",
     /** For another app's recorder: its buttons. */
     val pauseIntent: PendingIntent? = null,
@@ -867,6 +869,8 @@ object Prefs {
     const val REC_AUDIO = "rec_audio"
     /** Recording quality: "720", "1080" or "2160" (4K). */
     const val REC_QUALITY = "rec_quality"
+    /** Use hardware HEVC (H.265) when supported for smaller screen recordings at the same quality. */
+    const val REC_HEVC = "rec_hevc"
     const val MUSIC = "music"
     const val CHARGING = "charging"
     const val NOTIFS = "notifs"
