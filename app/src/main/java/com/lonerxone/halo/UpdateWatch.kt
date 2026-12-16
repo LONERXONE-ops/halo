@@ -6,9 +6,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * Tells you when there's a new Halo or Halo Launcher: a few times a day
@@ -43,26 +40,14 @@ object UpdateWatch {
     private fun check(c: Context, repo: String, pkg: String, name: String, id: Int) {
         val have = installedBuild(c, pkg)
         if (have < 0) return
-        var body = ""
-        val tag = try {
-            val con = URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection
-            con.setRequestProperty("Accept", "application/vnd.github+json")
-            con.setRequestProperty("User-Agent", "Halo-Android")
-            con.connectTimeout = 10_000
-            con.readTimeout = 10_000
-            if (con.responseCode != 200) return
-            val json = JSONObject(con.inputStream.bufferedReader().use { it.readText() })
-            body = json.optString("body")
-            json.optString("tag_name")
-        } catch (_: Exception) {
-            return
-        }
-        val latest = Updater.buildOf(tag)
+        val rel = (Updater.fetchLatest(repo) as? Updater.Check.Ok)?.release ?: return
+        val tag = rel.tag
+        val latest = rel.build
         if (latest <= have) return
         val p = c.getSharedPreferences("update_watch", Context.MODE_PRIVATE)
         if (p.getString("told_$pkg", "") == tag) return
         p.edit().putString("told_$pkg", tag).apply()
-        notify(c, name, tag, pkg, id, body)
+        notify(c, name, tag, pkg, id, rel.notes)
     }
 
     private fun notify(c: Context, name: String, tag: String, pkg: String, id: Int, body: String) {
