@@ -1132,25 +1132,25 @@ class StatusIconView(context: Context) : View(context) {
 
 /**
  * Glass notification center bell button for the expanded music card.
+ * Glass notification bell button for the expanded music card.
  *
- * - With 0 notifications: sleek 26dp glass circle with Halo's unified 24x24 rounded bell,
- *   popping in with one gentle bell swing and very subtle calm idle breathing.
- * - With 1+ notifications: smoothly morphs in place (zero jump, zero duplicate) into the
- *   glass notification indicator pill showing the bell and tabular count.
+ * - With 0 notifications: visible as a sleek 26dp glass circle with Halo's unified 24x24 rounded
+ *   bell, popping in with one gentle swing and very subtle calm idle breathing.
+ * - With 1+ notifications: completely hidden (GONE, zero width, zero gap, no count pill).
+ * - Transitions live on a bouncy, interruptible [Spring]: shrinks away with a small bounce while
+ *   collapsing its slot smoothly when a notification arrives, and pops back in with one gentle
+ *   swing when notifications clear.
  * - Respects system animation speed and pauses all animation loops when hidden or screen off.
  */
-class MusicBellView(context: Context) : View(context) {
+class MusicBellView(context: Context, leadingGapDp: Float = 0f) : View(context) {
     private val d = resources.displayMetrics.density
-    private val circleSize = (26f * d).toInt()
-    private val pillPadL = 8f * d
-    private val pillPadR = 9f * d
-    private val iconGap = 4f * d
+    private val circleSize = (26f * d + 0.5f).toInt()
+    private val leadingGap = (leadingGapDp * d + 0.5f).toInt().coerceAtLeast(0)
     private val bellSize = 14.5f * d
 
-    private var count: Int = 0
-    private var countLabel: String = ""
-    private var morphT: Float = 0f // 0 = zero-notif circle bell, 1 = pill with count
-    private var morphAnim: android.animation.ValueAnimator? = null
+    private val showSpring = Spring(0f, 0.002f)
+    private var wantVisible: Boolean = false
+    private var lastStepNanos: Long = 0L
     private var swingStartMs: Long = 0L
     private var popStartMs: Long = 0L
     private var idleStartMs: Long = 0L
@@ -1176,12 +1176,6 @@ class MusicBellView(context: Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
         color = Color.WHITE
     }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 11.5f * resources.displayMetrics.scaledDensity
-        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
-        fontFeatureSettings = "tnum"
-    }
     private val bgRect = RectF()
     private val bellPath = Path()
     private val clapperRect = RectF()
@@ -1189,10 +1183,30 @@ class MusicBellView(context: Context) : View(context) {
     private val frameTick = Runnable {
         if (!shouldAnimate()) {
             running = false
+            lastStepNanos = 0L
             return@Runnable
         }
+        val nowNanos = System.nanoTime()
+        val dt = if (lastStepNanos == 0L) 1f / 60f else ((nowNanos - lastStepNanos) / 1e9f).coerceIn(1f / 120f, 1f / 20f)
+        lastStepNanos = nowNanos
+        val moved = showSpring.step(dt)
+        if (moved) {
+            val nextW = desiredSlotWidth()
+            if (nextW != measuredWidth) requestLayout()
+        } else if (!wantVisible && showSpring.value <= 0.005f) {
+            showSpring.snap(0f)
+            if (visibility != View.GONE) {
+                visibility = View.GONE
+                requestLayout()
+            }
+        }
         invalidate()
-        scheduleNext()
+        if (shouldAnimate()) {
+            scheduleNext()
+        } else {
+            running = false
+            lastStepNanos = 0L
+        }
     }
 
     private fun animScale(): Float {
@@ -1208,73 +1222,80 @@ class MusicBellView(context: Context) : View(context) {
         return cachedAnimScale
     }
 
+    private fun desiredSlotWidth(): Int {
+        val p = showSpring.value.coerceIn(0f, 1f)
+        val total = circleSize + leadingGap
+        if (!wantVisible && p <= 0.005f) return 0
+        return (total * p + 0.5f).toInt().coerceIn(0, total)
+    }
+
     fun initCount(initialCount: Int, still: Boolean = false) {
         stillMode = still
-        count = initialCount.coerceAtLeast(0)
-        countLabel = formatCount(count)
-        morphT = if (count > 0) 1f else 0f
-        updateDescription()
+        val show = initialCount <= 0
+        wantVisible = show
+        showSpring.snap(if (show) 1f else 0f)
+        visibility = if (show) View.VISIBLE else View.GONE
+        isClickable = show
+        isFocusable = show
+        contentDescription = "Open notification center"
         val now = SystemClock.uptimeMillis()
-        popStartMs = now
-        swingStartMs = now
+        popStartMs = if (show) now else 0L
+        swingStartMs = if (show) now else 0L
         idleStartMs = now
+        lastStepNanos = 0L
         requestLayout()
         invalidate()
         syncLoop()
     }
 
-    /** Morphs smoothly in place between the zero-notification glass bell and the count indicator. */
+    /**
+     * Shows the glass bell ONLY when [nextCount] == 0.
+     * On notification arrival (> 0), shrinks away with a small bounce while smoothly collapsing
+     * its horizontal slot. On clear (== 0), pops back in with one gentle swing.
+     */
     fun setNotifCount(nextCount: Int, animate: Boolean = true) {
-        val clean = nextCount.coerceAtLeast(0)
-        val prev = count
-        if (clean == prev) return
-        count = clean
-        if (clean > 0) countLabel = formatCount(clean)
-        updateDescription()
-
-        val target = if (clean > 0) 1f else 0f
+        val show = nextCount <= 0
+        if (show == wantVisible) return
+        wantVisible = show
         val sc = animScale()
         val canAnim = animate && animationAllowed && !stillMode && sc > 0f && isAttachedToWindow
-        morphAnim?.cancel()
-        morphAnim = null
-
         val now = SystemClock.uptimeMillis()
-        if (canAnim) {
-            // One gentle bell chime swing on arrival, count increase, or return to empty bell.
-            if (clean > prev || clean == 0) {
-                swingStartMs = now
-                if (clean == 0) popStartMs = now
-            }
-            if (morphT != target) {
-                morphAnim = android.animation.ValueAnimator.ofFloat(morphT, target).apply {
-                    duration = (280L * sc).toLong().coerceIn(110L, 420L)
-                    interpolator = android.view.animation.OvershootInterpolator(1.35f)
-                    addUpdateListener {
-                        morphT = (it.animatedValue as Float).coerceIn(0f, 1.06f)
-                        requestLayout()
-                        invalidate()
-                    }
-                    addListener(object : android.animation.AnimatorListenerAdapter() {
-                        override fun onAnimationEnd(animation: android.animation.Animator) {
-                            morphT = target
-                            if (count == 0) countLabel = ""
-                            requestLayout()
-                            invalidate()
-                            syncLoop()
-                        }
-                    })
-                    start()
-                }
-            } else {
+        if (show) {
+            visibility = View.VISIBLE
+            isClickable = true
+            isFocusable = true
+            popStartMs = 0L
+            swingStartMs = now
+            idleStartMs = now
+            if (canAnim) {
+                val k = (HaloTheme.STIFF * 0.92f) / (sc * sc)
+                showSpring.to(1f, k, 0.54f)
+                lastStepNanos = 0L
                 requestLayout()
                 invalidate()
+                syncLoop()
+            } else {
+                showSpring.snap(1f)
+                requestLayout()
+                invalidate()
+                syncLoop()
             }
-            syncLoop()
         } else {
-            morphT = target
-            if (count == 0) countLabel = ""
-            requestLayout()
-            invalidate()
+            isClickable = false
+            isFocusable = false
+            if (canAnim) {
+                val k = (HaloTheme.STIFF * 0.88f) / (sc * sc)
+                if (showSpring.value > 0.7f) showSpring.kick(2.4f)
+                showSpring.to(0f, k, 0.72f)
+                lastStepNanos = 0L
+                syncLoop()
+            } else {
+                showSpring.snap(0f)
+                visibility = View.GONE
+                requestLayout()
+                invalidate()
+                syncLoop()
+            }
         }
     }
 
@@ -1284,6 +1305,12 @@ class MusicBellView(context: Context) : View(context) {
         if (!allowed) {
             removeCallbacks(frameTick)
             running = false
+            lastStepNanos = 0L
+            if (!showSpring.atRest) {
+                showSpring.snap(if (wantVisible) 1f else 0f)
+                visibility = if (wantVisible) View.VISIBLE else View.GONE
+                requestLayout()
+            }
         } else {
             syncLoop()
         }
@@ -1291,63 +1318,52 @@ class MusicBellView(context: Context) : View(context) {
     }
 
     fun cancelAndReset() {
-        morphAnim?.cancel()
-        morphAnim = null
         removeCallbacks(frameTick)
         animate().cancel()
         running = false
+        lastStepNanos = 0L
+        showSpring.snap(if (wantVisible) 1f else 0f)
+        visibility = if (wantVisible) View.VISIBLE else View.GONE
         scaleX = 1f
         scaleY = 1f
         rotation = 0f
         alpha = 1f
     }
 
-    private fun formatCount(n: Int): String = when {
-        n <= 0 -> ""
-        n > 99 -> "99+"
-        else -> n.toString()
-    }
-
-    private fun updateDescription() {
-        contentDescription = when {
-            count <= 0 -> "Open notification center"
-            count == 1 -> "1 notification. Open notification center"
-            else -> "$count notifications. Open notification center"
-        }
-    }
-
-    private fun pillWidthPx(): Int {
-        val lbl = countLabel.ifEmpty { "1" }
-        val tw = textPaint.measureText(lbl)
-        return (pillPadL + bellSize + iconGap + tw + pillPadR).toInt().coerceAtLeast(circleSize)
-    }
-
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val m = morphT.coerceIn(0f, 1f)
-        val w = (circleSize + (pillWidthPx() - circleSize) * m).toInt().coerceAtLeast(circleSize)
-        setMeasuredDimension(w, circleSize)
+        setMeasuredDimension(desiredSlotWidth(), circleSize)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        pivotX = if (w > 0) (leadingGap + circleSize / 2f).coerceAtMost(w.toFloat()) else 0f
+        pivotY = h / 2f
     }
 
     private fun shouldAnimate(): Boolean {
-        if (!animationAllowed || stillMode || !isAttachedToWindow || !isShown || windowVisibility != View.VISIBLE) return false
+        if (!animationAllowed || stillMode || !isAttachedToWindow || windowVisibility != View.VISIBLE) return false
         val sc = animScale()
         if (sc <= 0f) return false
+        if (!showSpring.atRest) return visibility == View.VISIBLE
+        if (!wantVisible || !isShown) return false
         val now = SystemClock.uptimeMillis()
-        if (now - popStartMs < (340f * sc).toLong()) return true
-        if (now - swingStartMs < (680f * sc).toLong()) return true
-        // Very subtle calm idle breath only while showing the zero-notification glass bell.
-        return count == 0
+        if (popStartMs > 0L && now - popStartMs < (340f * sc).toLong()) return true
+        if (swingStartMs > 0L && now - swingStartMs < (680f * sc).toLong()) return true
+        // Subtle calm idle breath while showing the zero-notification glass bell.
+        return true
     }
 
     private fun syncLoop() {
         if (shouldAnimate()) {
             if (!running) {
                 running = true
+                lastStepNanos = 0L
                 scheduleNext()
             }
         } else {
             removeCallbacks(frameTick)
             running = false
+            lastStepNanos = 0L
         }
     }
 
@@ -1359,9 +1375,11 @@ class MusicBellView(context: Context) : View(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         val now = SystemClock.uptimeMillis()
-        if (popStartMs == 0L) popStartMs = now
-        if (swingStartMs == 0L) swingStartMs = now
-        if (idleStartMs == 0L) idleStartMs = now
+        if (wantVisible) {
+            if (popStartMs == 0L && showSpring.atRest) popStartMs = now
+            if (swingStartMs == 0L) swingStartMs = now
+            if (idleStartMs == 0L) idleStartMs = now
+        }
         syncLoop()
     }
 
@@ -1381,92 +1399,95 @@ class MusicBellView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        val rawP = showSpring.value
+        val p = rawP.coerceIn(0f, 1f)
         val w = width.toFloat()
         val h = height.toFloat()
-        if (w <= 1f || h <= 1f) return
+        if (p <= 0.005f || w <= 0.5f || h <= 0.5f) return
+
         val now = SystemClock.uptimeMillis()
         val sc = animScale()
         val animated = animationAllowed && !stillMode && sc > 0f
         val scaleDiv = sc.coerceAtLeast(0.1f)
 
-        // Subtle calm idle breathing on the glass bell when 0 notifications are waiting.
-        val idleWave = if (animated && count == 0) {
+        val idleWave = if (animated && wantVisible) {
             0.5f + 0.5f * sin(((now - idleStartMs) / 3600f) * 2f * PI.toFloat())
         } else {
             0.5f
         }
 
-        // Glass pill/circle backdrop with hairline rim inset by half its stroke width.
-        val r = h / 2f
-        val bgAlpha = if (count == 0) (42 + (14 * idleWave).toInt()) else 52
-        bgPaint.color = Color.argb(bgAlpha, 255, 255, 255)
-        bgRect.set(0f, 0f, w, h)
-        canvas.drawRoundRect(bgRect, r, r, bgPaint)
-        val inset = rimPaint.strokeWidth / 2f
-        rimPaint.color = Color.argb(if (count == 0) (40 + (22 * idleWave).toInt()) else 56, 255, 255, 255)
-        bgRect.inset(inset, inset)
-        canvas.drawRoundRect(bgRect, (r - inset).coerceAtLeast(0f), (r - inset).coerceAtLeast(0f), rimPaint)
+        // Content fades out first on disappear; shape grows first then icon fades in on appear.
+        val shapeAlpha = if (wantVisible) (p / 0.72f).coerceIn(0f, 1f) else (p / 0.85f).coerceIn(0f, 1f)
+        val iconAlpha = if (wantVisible) ((p - 0.16f) / 0.58f).coerceIn(0f, 1f) else ((p - 0.34f) / 0.56f).coerceIn(0f, 1f)
 
-        // Entry pop bounce (0..260ms).
-        val popElapsed = if (animated) (now - popStartMs) / scaleDiv else 9999f
-        val popScale = if (animated && popElapsed < 260f) {
+        // Entry pop bounce on initial card open; live show/hide driven directly by showSpring.
+        val popElapsed = if (animated && popStartMs > 0L) (now - popStartMs) / scaleDiv else 9999f
+        val entryScale = if (animated && popStartMs > 0L && popElapsed < 260f) {
             val u = (popElapsed / 260f).coerceIn(0f, 1f)
             val inv = 1f - u
             0.48f + 0.52f * (1f - inv * inv * (cos(u * PI.toFloat() * 1.55f) * 0.78f + 0.22f * inv))
         } else {
             1f
         }
+        val drawScale = (rawP.coerceIn(0f, 1.14f) * entryScale).coerceAtLeast(0.01f)
 
-        // One crisp bell swing on appear / update, plus whisper-soft idle sway at 0 notifications.
-        val swingElapsed = if (animated) (now - swingStartMs) / scaleDiv else 9999f
+        // One crisp bell swing on appear, plus whisper-soft idle sway at rest.
+        val swingElapsed = if (animated && swingStartMs > 0L) (now - swingStartMs) / scaleDiv else 9999f
         val swingDeg = when {
-            animated && swingElapsed < 620f -> {
+            animated && swingStartMs > 0L && swingElapsed < 620f -> {
                 val u = (swingElapsed / 620f).coerceIn(0f, 1f)
                 sin(u * PI.toFloat() * 3.0f) * 20f * (1f - u) * (1f - u * 0.4f)
             }
-            animated && count == 0 -> sin(((now - idleStartMs) / 3600f) * 2f * PI.toFloat()) * 2.2f
+            animated && wantVisible -> sin(((now - idleStartMs) / 3600f) * 2f * PI.toFloat()) * 2.2f
             else -> 0f
         }
 
-        val m = morphT.coerceIn(0f, 1f)
-        val bellCx = (w / 2f) + ((pillPadL + bellSize / 2f) - (w / 2f)) * m
-        val bellCy = h / 2f
-        val unit = bellSize / 24f
+        val cx = (leadingGap + circleSize / 2f) * p
+        val cy = h / 2f
+        val r = (circleSize / 2f) * drawScale
 
-        canvas.save()
-        canvas.translate(bellCx, bellCy)
-        canvas.scale(popScale, popScale)
-        canvas.translate(-bellSize / 2f, -bellSize / 2f)
-        canvas.scale(unit, unit)
-        canvas.rotate(swingDeg, 12f, 4.5f)
-        strokePaint.color = Color.argb(if (count == 0) (225 + (30 * idleWave).toInt()) else 255, 255, 255, 255)
-        strokePaint.strokeWidth = 2.1f
-        bellPath.reset()
-        bellPath.moveTo(12f, 3.6f)
-        bellPath.lineTo(12f, 4.8f)
-        bellPath.moveTo(7.0f, 14.5f)
-        bellPath.lineTo(7.0f, 10.6f)
-        bellPath.cubicTo(7.0f, 7.2f, 9.2f, 5.2f, 12f, 5.2f)
-        bellPath.cubicTo(14.8f, 5.2f, 17.0f, 7.2f, 17.0f, 10.6f)
-        bellPath.lineTo(17.0f, 14.5f)
-        bellPath.lineTo(18.8f, 16.8f)
-        bellPath.lineTo(5.2f, 16.8f)
-        bellPath.close()
-        canvas.drawPath(bellPath, strokePaint)
-        clapperRect.set(9.8f, 17.0f, 14.2f, 20.6f)
-        canvas.drawArc(clapperRect, 15f, 150f, false, strokePaint)
-        canvas.restore()
-
-        // Smooth count reveal as the circle morphs into the notification indicator pill.
-        if (m > 0.12f && countLabel.isNotEmpty()) {
-            val textA = ((m - 0.12f) / 0.88f).coerceIn(0f, 1f)
-            textPaint.alpha = (255 * textA).toInt().coerceIn(0, 255)
-            val tx = pillPadL + bellSize + iconGap - (1f - textA) * 4f * d
-            val fm = textPaint.fontMetrics
-            val ty = h / 2f - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(countLabel, tx, ty, textPaint)
+        // Glass circle with hairline rim inset by half its stroke width.
+        val bgAlpha = ((42 + (14 * idleWave).toInt()) * shapeAlpha).toInt().coerceIn(0, 255)
+        bgPaint.color = Color.argb(bgAlpha, 255, 255, 255)
+        bgRect.set(cx - r, cy - r, cx + r, cy + r)
+        canvas.drawOval(bgRect, bgPaint)
+        val inset = rimPaint.strokeWidth / 2f
+        if (r > inset) {
+            rimPaint.color = Color.argb(((40 + (22 * idleWave).toInt()) * shapeAlpha).toInt().coerceIn(0, 255), 255, 255, 255)
+            bgRect.inset(inset, inset)
+            canvas.drawOval(bgRect, rimPaint)
         }
 
-        if (!shouldAnimate()) running = false
+        if (iconAlpha > 0.01f) {
+            val unit = bellSize / 24f
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.scale(drawScale, drawScale)
+            canvas.translate(-bellSize / 2f, -bellSize / 2f)
+            canvas.scale(unit, unit)
+            canvas.rotate(swingDeg, 12f, 4.5f)
+            strokePaint.color = Color.argb(((225 + (30 * idleWave).toInt()) * iconAlpha).toInt().coerceIn(0, 255), 255, 255, 255)
+            strokePaint.strokeWidth = 2.1f
+            bellPath.reset()
+            bellPath.moveTo(12f, 3.6f)
+            bellPath.lineTo(12f, 4.8f)
+            bellPath.moveTo(7.0f, 14.5f)
+            bellPath.lineTo(7.0f, 10.6f)
+            bellPath.cubicTo(7.0f, 7.2f, 9.2f, 5.2f, 12f, 5.2f)
+            bellPath.cubicTo(14.8f, 5.2f, 17.0f, 7.2f, 17.0f, 10.6f)
+            bellPath.lineTo(17.0f, 14.5f)
+            bellPath.lineTo(18.8f, 16.8f)
+            bellPath.lineTo(5.2f, 16.8f)
+            bellPath.close()
+            canvas.drawPath(bellPath, strokePaint)
+            clapperRect.set(9.8f, 17.0f, 14.2f, 20.6f)
+            canvas.drawArc(clapperRect, 15f, 150f, false, strokePaint)
+            canvas.restore()
+        }
+
+        if (!shouldAnimate()) {
+            running = false
+            lastStepNanos = 0L
+        }
     }
 }

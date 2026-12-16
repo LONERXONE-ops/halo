@@ -5444,17 +5444,19 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             still = lowPower
         }
         wave = wv
+        val showDevice = p.getBoolean(Prefs.MP_DEVICE, true)
         val sideRoom = ((w - wrapW()) / 2 - dp(34)).coerceIn(dp(64), dp(140))
-        val left: View = if (p.getBoolean(Prefs.MP_DEVICE, true)) {
+        val left: View = if (showDevice) {
             deviceChip(sideRoom)
         } else {
             appTag(info.appIcon, info.appName.ifEmpty { "Now playing" }, info.accent)
         }
-        // Glass bell button: sleek glass circle at 0 notifications, morphs seamlessly in place
-        // into the notification count indicator when 1+ notifications arrive (never covers app icon or device chip).
-        val bell = MusicBellView(context).apply {
+        // Glass bell button: visible ONLY when 0 notifications are waiting. With 1+ notifications
+        // it shrinks away with a small bounce and collapses its slot (including the 7dp gap) so the
+        // app icon slides cleanly into place without a jump or placeholder space.
+        val bell = MusicBellView(context, leadingGapDp = if (showDevice) 7f else 0f).apply {
             initCount(IslandStore.notifCount, still = lowPower)
-            setAnimationAllowed(screenActive && mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower)
+            setAnimationAllowed(screenActive && mode != Mode.IDLE && mode != Mode.HIDDEN && !lowPower && !isRecordingLight())
             HaloButtons.react(this, null, { hapticsEnabled }, depth = 0.84f)
             setOnClickListener {
                 expanded = false
@@ -5462,16 +5464,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
         musicBell = bell
-        val right: View = if (p.getBoolean(Prefs.MP_DEVICE, true)) {
+        val right: View = if (showDevice) {
             val appBadge = sized(roundImage(info.appIcon, dpf(5f), info.accent, R.drawable.ic_note), dp(18)).apply {
                 contentDescription = info.appName.ifEmpty { "Open music app" }
                 HaloButtons.react(this, null, { hapticsEnabled }, depth = 0.84f)
                 setOnClickListener { openCurrent() }
             }
-            hRow(
-                bell,
-                appBadge.apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(7) },
-            )
+            hRow(appBadge, bell).apply {
+                clipChildren = false
+                clipToPadding = false
+            }
         } else {
             bell
         }
