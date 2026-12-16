@@ -871,6 +871,8 @@ object Prefs {
     const val REC_QUALITY = "rec_quality"
     /** Use hardware HEVC (H.265) when supported for smaller screen recordings at the same quality. */
     const val REC_HEVC = "rec_hevc"
+    /** Pause live wallpaper video while Halo's own screen recorder is active (default OFF). */
+    const val REC_PAUSE_LIVE_WP = "rec_pause_live_wp"
     const val MUSIC = "music"
     const val CHARGING = "charging"
     const val NOTIFS = "notifs"

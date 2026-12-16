@@ -354,7 +354,7 @@ class MainActivity : Activity() {
     private fun resetKeys(p: Page): List<String> = when (p) {
         Page.ISLAND -> listOf(
             Prefs.MUSIC, Prefs.CALLS, Prefs.LOCK_MODE, Prefs.LOCK_SHAKE, Prefs.ALARMS, Prefs.TIMERS, Prefs.TRANSFERS,
-            Prefs.NAV, Prefs.TORCH, Prefs.RECORDING, Prefs.NOTIFS, Prefs.HIDE_TEXT, Prefs.DND_PEEK,
+            Prefs.NAV, Prefs.TORCH, Prefs.RECORDING, Prefs.REC_PAUSE_LIVE_WP, Prefs.NOTIFS, Prefs.HIDE_TEXT, Prefs.DND_PEEK,
             Prefs.OTP, Prefs.LIVE,
         )
         Page.MOMENTS -> listOf(
@@ -536,6 +536,7 @@ class MainActivity : Activity() {
             recQualityRow(),
             recSoundRow(),
             switchRow("Other recorders on the island", "Samsung's (or any) screen recorder shows a red dot and timer too", Prefs.RECORDING),
+            switchRowDefault("Pause live wallpaper while Halo records", "Saves extra battery and GPU while Halo's own screen recorder is active", Prefs.REC_PAUSE_LIVE_WP, false),
         ))
 
         col.addView(sectionTitle("Notification center buttons"))

@@ -204,6 +204,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     var glassStrength = 0f
     var artBackdrop = true
     var lowPower = false
+    /** When true, pauses live wallpaper video while Halo's own screen recorder is active (default OFF). */
+    var pauseLiveWallpaperOnRecord = false
     /** Battery saver is on: update clocks less often. */
     var saver = false
     /** The user's pictures: one fills the island, one sits behind the notification center. */
@@ -253,6 +255,38 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private val videoOutlineRect = Rect()
     private val videoClipRect = RectF()
     private var videoClipR = 0f
+    private var lastDrawPaintedPoster = false
+    private var bubbleVideoLogging = false
+    private val bubbleVideoLogTick = object : Runnable {
+        override fun run() {
+            if (!bubbleVisible || !screenActive || !isAttachedToWindow) {
+                bubbleVideoLogging = false
+                return
+            }
+            android.util.Log.d(
+                "HaloBubbleVideo",
+                "videoState=$videoState videoDesiredActive=$videoDesiredActive " +
+                    "hostAlpha=${"%.2f".format(videoHost?.alpha ?: 0f)} posterFade=${"%.2f".format(posterFade)} " +
+                    "posterDrawn=$lastDrawPaintedPoster " +
+                    "vp=(${liveVideoView?.currentViewportSummary()}) " +
+                    "clip=[${videoClipRect.left.toInt()},${videoClipRect.top.toInt()},${videoClipRect.right.toInt()},${videoClipRect.bottom.toInt()}] " +
+                    "ownRecLight=${isRecordingLight()} pauseRecWp=$pauseLiveWallpaperOnRecord",
+            )
+            postDelayed(this, 1000L)
+        }
+    }
+
+    private fun syncBubbleVideoLogger() {
+        val want = bubbleVisible && screenActive && isAttachedToWindow
+        if (want && !bubbleVideoLogging) {
+            bubbleVideoLogging = true
+            removeCallbacks(bubbleVideoLogTick)
+            post(bubbleVideoLogTick)
+        } else if (!want && bubbleVideoLogging) {
+            bubbleVideoLogging = false
+            removeCallbacks(bubbleVideoLogTick)
+        }
+    }
     private val animCallback = object : Drawable.Callback {
         override fun invalidateDrawable(who: Drawable) {
             invalidate()
@@ -273,8 +307,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (!active) {
             removeCallbacks(ticker)
             removeCallbacks(timerTick)
+            syncBubbleVideoLogger()
             Beat.ensure(context, false)
         } else {
+            syncBubbleVideoLogger()
             if (needsTicker()) {
                 removeCallbacks(ticker)
                 postDelayed(ticker, 250L)
@@ -332,15 +368,22 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     /**
-     * While actively recording the screen (not counting down, paused, or saving),
-     * cut continuous island animations (live video decoder, GIFs, ambient wave,
-     * visualizer, and 60fps edge breathing) so the hardware encoder runs unhindered.
+     * While Halo's OWN screen recorder is actively recording (not another app's recorder, and not
+     * counting down, paused, or saving), cut continuous island animations (ambient wave, Beat
+     * visualizer, 60fps edge breathing, continuous icon loops) so the hardware encoder runs cleanly.
      */
     private fun isRecordingLight(): Boolean =
-        IslandStore.rec?.let { !it.paused && !it.saving && it.countdownUntil == 0L } == true
+        IslandStore.rec?.let { it.own && !it.paused && !it.saving && it.countdownUntil == 0L } == true
+
+    /**
+     * Live wallpaper video/GIF only pauses during Halo's own recording when the user explicitly
+     * opts in via Prefs.REC_PAUSE_LIVE_WP (default OFF). Never pauses for another app's recorder.
+     */
+    private fun isLiveVideoPausedByRecording(): Boolean =
+        isRecordingLight() && pauseLiveWallpaperOnRecord
 
     private fun activeVideo(allowClosingFade: Boolean = false): Pair<java.io.File, Long>? {
-        if (lowPower || !screenActive || isRecordingLight()) return null
+        if (lowPower || !screenActive || isLiveVideoPausedByRecording()) return null
         val closing = (mode == Mode.IDLE || mode == Mode.HIDDEN)
         if (closing && !allowClosingFade) return null
         return when {
@@ -456,17 +499,22 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         updateVideoFrame()
                         if (posterFade > 0.01f && posterFadeAnim?.isRunning != true) {
                             posterFadeAnim?.cancel()
-                            val start = posterFade
-                            posterFadeAnim = android.animation.ValueAnimator.ofFloat(start, 0f).apply {
-                                duration = 160L
-                                addUpdateListener { a ->
-                                    posterFade = a.animatedValue as Float
-                                    if (isVideoHostReady()) {
-                                        videoDimView?.alpha = picDim * (1f - posterFade)
+                            if (animScale() <= 0f) {
+                                posterFade = 0f
+                                updateVideoFrame()
+                            } else {
+                                val start = posterFade
+                                posterFadeAnim = android.animation.ValueAnimator.ofFloat(start, 0f).apply {
+                                    duration = 160L
+                                    addUpdateListener { a ->
+                                        posterFade = a.animatedValue as Float
+                                        if (isVideoHostReady()) {
+                                            videoDimView?.alpha = picDim * (1f - posterFade)
+                                        }
+                                        invalidate()
                                     }
-                                    invalidate()
+                                    start()
                                 }
-                                start()
                             }
                         }
                     }
@@ -497,7 +545,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun syncLiveMediaPlayback(settled: Boolean = false, animatingNow: Boolean = animating) {
-        val gifVisible = (!idleLike(mode) || (!settled && animatingNow && v(3) > 0.02f)) && !lowPower && screenActive && !isRecordingLight()
+        val gifVisible = (!idleLike(mode) || (!settled && animatingNow && v(3) > 0.02f)) && !lowPower && screenActive && !isLiveVideoPausedByRecording()
         val wantPanelGif = gifVisible && backdropOwner == BackdropOwner.PANEL && panelAnim != null
         val wantIslandGif = gifVisible && backdropOwner != BackdropOwner.PANEL && (islandAnim != null || (content is Content.Siphon && panelAnim != null))
         val activeGif = when {
@@ -584,7 +632,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         video.setVideo(vf, vStamp)
         video.activePlayback = true
-        updateVideoFrame()
+        if (videoClipRect.isEmpty && v(0) >= 1f && v(1) >= 1f) {
+            updateClip()
+        } else {
+            updateVideoFrame()
+        }
     }
 
     private fun isVideoHostLayoutReady(): Boolean {
@@ -943,17 +995,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         if (hide) panelOpen = false
         val recLightNow = isRecordingLight()
+        val recPauseVideoNow = isLiveVideoPausedByRecording()
         content = newContent
         bubble = newBubble
         hidden = hide
         refresh()
-        if (recLightNow != lastRecLight) {
+        if (recLightNow != lastRecLight || recPauseVideoNow != lastRecPauseVideo) {
             lastRecLight = recLightNow
+            lastRecPauseVideo = recPauseVideoNow
             syncLiveMediaPlayback()
         }
     }
 
     private var lastRecLight = false
+    private var lastRecPauseVideo = false
 
     fun rebuild() {
         builtKey = null
@@ -2948,7 +3003,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         // bubble) with identical float bounds: dark fill, wallpaper/poster/GIF, live video, music
         // cover blur, music tint, ambient wave, bubble visuals, and Liquid Glass rim stay continuous
         // with zero seams or frozen posters beside a playing live video pill.
+        lastDrawPaintedPoster = false
         if (a > 0.01f && computeCardGeometry(hasLiveVideo)) {
+            syncBubbleVideoLogger()
             val glass = glassCur.coerceIn(0f, 1f)
             val fillAlpha = 255 - (80 * glass).toInt()
             fillPaint.clearShadowLayer()
@@ -3004,6 +3061,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 val inset = previewPaint.strokeWidth / 2f
                 canvas.drawCircle(cardRect.centerX(), cardRect.centerY(), min(cardRect.width(), cardRect.height()) / 2f + inset, previewPaint)
             }
+        } else {
+            bubbleVisible = false
+            syncBubbleVideoLogger()
         }
 
         for (i in 0 until childCount) {
@@ -3264,6 +3324,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (posterAlpha <= 0.01f) return
         val sh = panelShader ?: return
         val bmp = panelPic ?: return
+        lastDrawPaintedPoster = true
         paintCropped(canvas, sh, bmp, r, posterAlpha, settleZoom, cardRect, useSharedFrame = false)
         dim(canvas, r, picDim * posterAlpha, cardRect)
     }
@@ -3304,6 +3365,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val ish = islandShader ?: if (content is Content.Siphon) panelShader else null
             val ibmp = if (islandShader != null) islandPic else if (content is Content.Siphon) panelPic else null
             if (ish != null && ibmp != null) {
+                lastDrawPaintedPoster = true
                 paintCropped(canvas, ish, ibmp, r, inPosterAlpha, settleZoom, bounds, useSharedFrame = true)
                 dim(canvas, r, picDim * inPosterAlpha * (1f - mix), bounds)
             }
@@ -9138,6 +9200,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         animating = false
         removeCallbacks(ticker)
         removeCallbacks(timerTick)
+        bubbleVideoLogging = false
+        removeCallbacks(bubbleVideoLogTick)
         islandAnim?.stop()
         islandAnim?.callback = null
         panelAnim?.stop()

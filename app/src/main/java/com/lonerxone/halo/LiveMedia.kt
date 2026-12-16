@@ -822,6 +822,9 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     var firstFrameRendered: Boolean = false
         private set
 
+    /** True once the hardware codec or SurfaceTexture has confirmed at least one rendered frame. */
+    private var decoderRenderedFrame: Boolean = false
+
     /** True once a valid crop transform for the current layout and viewport has been applied. */
     var transformReady: Boolean = false
         private set
@@ -873,6 +876,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         videoW = 0
         videoH = 0
         firstFrameRendered = false
+        decoderRenderedFrame = false
         transformReady = false
         animate().cancel()
         alpha = 0f
@@ -894,14 +898,19 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
 
     /**
      * Prepares the player for hiding without resetting the viewport transform to full size,
-     * preventing a stale or full-frame flash on repeat triggers.
+     * preventing a stale or full-frame flash on repeat triggers. Keeps [firstFrameRendered]
+     * intact when the same MediaPlayer stays prepared on the same SurfaceTexture so reopening
+     * while the parent host is at alpha 0 cannot deadlock TextureView.onSurfaceTextureUpdated.
      */
     fun prepareForHide() {
         removeCallbacks(retryPrepare)
         activePlayback = false
         animate().cancel()
-        alpha = 0f
-        firstFrameRendered = false
+        if (!prepared || player == null) {
+            alpha = 0f
+            firstFrameRendered = false
+            decoderRenderedFrame = false
+        }
     }
 
     fun currentViewportSummary(): String =
@@ -968,13 +977,14 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
         removeCallbacks(retryPrepare)
         firstFrameRendered = false
+        decoderRenderedFrame = false
         transformReady = false
         releasePlayer()
         transitionState(if (videoFile != null) LivePlaybackState.PAUSED else LivePlaybackState.OFF)
         return true
     }
 
-    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+    private fun markFirstFrameRendered() {
         if (!prepared || firstFrameRendered || videoW <= 0 || videoH <= 0) return
         if (!transformReady) {
             applyTransform()
@@ -982,17 +992,22 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         }
         firstFrameRendered = true
         animate().cancel()
-        if (isAttachedToWindow && isShown) {
-            animate().alpha(1f).setDuration(160L).start()
-        } else {
-            alpha = 1f
-        }
+        alpha = 1f
         transitionState(if (activePlayback) LivePlaybackState.PLAYING else LivePlaybackState.PAUSED)
+    }
+
+    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+        if (!prepared || videoW <= 0 || videoH <= 0) return
+        decoderRenderedFrame = true
+        if (!firstFrameRendered) {
+            markFirstFrameRendered()
+        }
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(retryPrepare)
         firstFrameRendered = false
+        decoderRenderedFrame = false
         transformReady = false
         releasePlayer()
         transitionState(LivePlaybackState.OFF)
@@ -1029,6 +1044,13 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                     videoH = h
                     applyTransform()
                 }
+                setOnInfoListener { _, what, _ ->
+                    if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                        decoderRenderedFrame = true
+                        markFirstFrameRendered()
+                    }
+                    false
+                }
                 setOnPreparedListener { p ->
                     prepared = true
                     errorRetries = 0
@@ -1064,6 +1086,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
                     // Recover automatically from transient hardware codec/encoder contention
                     // (e.g. starting screen recording) or SurfaceTexture resize resets.
                     firstFrameRendered = false
+                    decoderRenderedFrame = false
                     releasePlayer()
                     if (activePlayback && isAttachedToWindow && errorRetries < 4 && videoFile != null) {
                         transitionState(LivePlaybackState.LOADING)
@@ -1103,6 +1126,13 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         }
         try {
             if (activePlayback) {
+                if (p.isPlaying && firstFrameRendered && state == LivePlaybackState.PLAYING) {
+                    if (alpha < 0.99f) {
+                        animate().cancel()
+                        alpha = 1f
+                    }
+                    return
+                }
                 if (!p.isPlaying) {
                     p.setVolume(0f, 0f)
                     p.start()
@@ -1122,6 +1152,7 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
             }
         } catch (_: Throwable) {
             firstFrameRendered = false
+            decoderRenderedFrame = false
             releasePlayer()
             if (activePlayback && isAvailable && videoFile != null) {
                 transitionState(LivePlaybackState.LOADING)
@@ -1155,6 +1186,9 @@ class LiveVideoView(context: Context) : TextureView(context), TextureView.Surfac
         cropMatrix.postTranslate(cx - tw / 2f, cy - th / 2f)
         setTransform(cropMatrix)
         transformReady = true
+        if (decoderRenderedFrame && !firstFrameRendered && prepared) {
+            markFirstFrameRendered()
+        }
         // Critical on HWUI (Android 10+): TextureView.setTransform() only invalidates its parent,
         // NOT the TextureView itself, so TextureView.draw() -> applyTransformMatrix() wouldn't run
         // until the next decoded video frame arrives (leaving a pill-sized box inside an expanded

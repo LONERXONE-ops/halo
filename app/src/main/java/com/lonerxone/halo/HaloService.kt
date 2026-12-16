@@ -820,6 +820,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
         // Only Halo's own switch turns the effects off. Battery saver just slows
         // the clock updates; the bars and the cover backdrop stay.
         v.lowPower = p.getBoolean(Prefs.LOW_POWER, false)
+        v.pauseLiveWallpaperOnRecord = p.getBoolean(Prefs.REC_PAUSE_LIVE_WP, false)
         v.saver = getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
     }
 
