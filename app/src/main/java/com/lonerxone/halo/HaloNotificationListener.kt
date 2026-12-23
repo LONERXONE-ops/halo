@@ -2,7 +2,9 @@ package com.lonerxone.halo
 
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.RemoteInput
 import android.content.ComponentName
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -188,9 +190,13 @@ class HaloNotificationListener : NotificationListenerService() {
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
         refreshCount()
-        // An open reply sheet for this chat shows the new message straight away.
+        // An open reply sheet or inline panel reply for this chat shows the new message straight away.
         try {
             onPosted?.invoke(sbn)
+        } catch (_: Exception) {
+        }
+        try {
+            onPanelPosted?.invoke(sbn)
         } catch (_: Exception) {
         }
         try {
@@ -1098,6 +1104,88 @@ class HaloNotificationListener : NotificationListenerService() {
         }
     }
 
+    /** Recent conversation snippet + reply capability for real inline reply inside the panel. */
+    @Suppress("DEPRECATION")
+    fun inlineReplyContext(key: String): InlineReplyContext? {
+        val sbn = find(key) ?: return null
+        val n = sbn.notification
+        val hideText = Prefs.get(this).getBoolean(Prefs.HIDE_TEXT, false) || isLocked()
+        val action = replyActionOf(n)
+        if (action == null || hideText) {
+            return InlineReplyContext(key = sbn.key, canReply = false, isGroup = false, messages = emptyList())
+        }
+        val ex = n.extras ?: Bundle()
+        val me = ex.getParcelable<android.app.Person>(Notification.EXTRA_MESSAGING_PERSON)
+        val arr = try {
+            ex.getParcelableArray(Notification.EXTRA_MESSAGES)
+        } catch (_: Exception) {
+            null
+        }
+        val parsed = ArrayList<InlineMessage>()
+        if (arr != null) {
+            for (p in arr) {
+                val b = p as? Bundle ?: continue
+                val text = b.getCharSequence("text")?.toString()?.trim().orEmpty()
+                val hasMedia = b.getParcelable<android.net.Uri>("uri") != null
+                val body = when {
+                    text.isNotEmpty() -> text
+                    hasMedia -> "Photo"
+                    else -> continue
+                }
+                val person = b.getParcelable<android.app.Person>("sender_person")
+                val rawSender = b.getCharSequence("sender")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: person?.name?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                val isMine = (rawSender == null && person == null) ||
+                    (me != null && person != null && (
+                        (me.key != null && me.key == person.key) ||
+                            (me.key == null && person.key == null && me.name != null && me.name == person.name)
+                        ))
+                parsed += InlineMessage(
+                    sender = if (isMine) null else rawSender,
+                    text = body,
+                    time = b.getLong("time", 0L),
+                    mine = isMine,
+                )
+            }
+        }
+        val recent = if (parsed.isNotEmpty()) {
+            parsed.takeLast(5)
+        } else {
+            val fallback = (ex.getCharSequence(Notification.EXTRA_BIG_TEXT)
+                ?: ex.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
+            if (fallback.isNotEmpty()) {
+                listOf(InlineMessage(sender = null, text = fallback, time = sbn.postTime, mine = false))
+            } else {
+                emptyList()
+            }
+        }
+        val distinctSenders = recent.asSequence()
+            .filter { !it.mine }
+            .mapNotNull { it.sender?.trim()?.lowercase()?.takeIf { s -> s.isNotEmpty() } }
+            .distinct()
+            .count()
+        val isGroup = ex.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false) || distinctSenders > 1
+        return InlineReplyContext(key = sbn.key, canReply = true, isGroup = isGroup, messages = recent)
+    }
+
+    /** Delivers an inline panel reply directly through the notification's RemoteInput action. */
+    fun sendInlineReply(key: String, text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        val sbn = find(key) ?: return false
+        val action = replyActionOf(sbn.notification) ?: return false
+        return try {
+            val inputs = action.remoteInputs ?: emptyArray()
+            val data = Intent()
+            val results = Bundle()
+            for (ri in inputs) results.putCharSequence(ri.resultKey, clean)
+            RemoteInput.addResultsToIntent(inputs, data, results)
+            Launch.send(this, action.actionIntent, data)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun titleOf(ex: Bundle): String =
         (ex.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
             ?: ex.getCharSequence(Notification.EXTRA_TITLE))?.toString()?.trim().orEmpty()
@@ -1154,9 +1242,25 @@ class HaloNotificationListener : NotificationListenerService() {
         }
     }
 
+    data class InlineMessage(
+        val sender: String?,
+        val text: String,
+        val time: Long,
+        val mine: Boolean,
+    )
+
+    data class InlineReplyContext(
+        val key: String,
+        val canReply: Boolean,
+        val isGroup: Boolean,
+        val messages: List<InlineMessage>,
+    )
+
     companion object {
         /** Set by the reply sheet while it's open. */
         var onPosted: ((StatusBarNotification) -> Unit)? = null
+        /** Set by HaloService so an active inline reply in the panel receives live messages. */
+        var onPanelPosted: ((StatusBarNotification) -> Unit)? = null
         var instance: HaloNotificationListener? = null
             private set
 

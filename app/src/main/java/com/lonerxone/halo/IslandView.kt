@@ -33,6 +33,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.animation.DecelerateInterpolator
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -66,6 +67,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         fun send(intent: PendingIntent?)
         fun openDetail(key: String)
         fun panelItems(): List<PanelItem>
+        fun inlineReplyContext(key: String): HaloNotificationListener.InlineReplyContext?
+        fun sendInlineReply(key: String, text: String): Boolean
         fun clearAll()
         fun torchOff()
         fun dismissNotification(key: String)
@@ -913,7 +916,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             if (mode == Mode.COMPACT && bubble?.kind == BubbleKind.TIMER && bubble?.active == true) invalidate()
             if (mode == Mode.EXPANDED && content is Content.Popup) IslandStore.holdPop(4_000L)
             val idleFor = SystemClock.uptimeMillis() - lastTouch
-            if (mode == Mode.PANEL && idleFor > 15_000L) {
+            if (mode == Mode.PANEL && activeInlineReply == null && idleFor > 15_000L) {
                 closePanel()
                 return
             }
@@ -1049,6 +1052,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     fun onOutsideTouch() {
         val cur = content
         when {
+            mode == Mode.PANEL && activeInlineReply != null -> closeInlineReply(animate = true)
             cur is Content.Siphon && cur.info.stage != SiphonStage.INSPECTING && cur.info.stage != SiphonStage.SENDING -> host.siphonClose()
             mode == Mode.PANEL -> closePanel()
             cur is Content.Note -> IslandStore.dismissNotif()
@@ -1171,6 +1175,59 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val topPad = max(geometry.safeTop.toFloat(), dpf(6f))
         val botPad = max(geometry.safeBottom.toFloat(), dpf(14f))
         return ((geometry.screenH - topPad - botPad) * 0.88f).coerceAtLeast(dpf(210f))
+    }
+
+    private var currentImeBottom = 0
+
+    private fun effectivePanelMaxH(): Float {
+        val base = panelMaxH()
+        if (currentImeBottom <= 0 || activeInlineReply == null) return base
+        val winH = if (height > 0) height else geometry.screenH
+        val imeTop = (winH - currentImeBottom).toFloat()
+        val panelTop = gapTop() + effectiveOffsetY()
+        val avail = (imeTop - dpf(10f) - panelTop).coerceAtLeast(dpf(200f))
+        return min(base, avail)
+    }
+
+    private fun effectivePanelRoom(): Int {
+        if (panelLandscapeCols) return panelRoom
+        val cap = (effectivePanelMaxH() - panelChromeH).toInt().coerceAtLeast(dp(120))
+        return min(panelRoom, cap)
+    }
+
+    /** Single source of truth for whether the overlay window should accept keyboard input focus. */
+    private fun wantsInputFocus(): Boolean {
+        val siphonInput = mode == Mode.EXPANDED && (content as? Content.Siphon)?.info?.stage == SiphonStage.INPUT
+        val inlineActive = mode == Mode.PANEL && activeInlineReply != null && activeInlineReply?.closing != true
+        return siphonInput || inlineActive
+    }
+
+    private fun syncInputFocus() {
+        host.setInputFocus(wantsInputFocus())
+    }
+
+    /** Called by HaloService when IME window insets change; moves the panel/card above the keyboard without jumping. */
+    fun onImeInsetChanged(imeBottom: Int) {
+        val clamped = imeBottom.coerceAtLeast(0)
+        if (clamped == currentImeBottom) return
+        currentImeBottom = clamped
+        if (mode != Mode.PANEL) return
+        val st = activeInlineReply ?: return
+        if (panelLandscapeCols) {
+            updateLandscapePanelHeightForIme()
+        } else {
+            resizePanelSmooth(deferSlotShrink = clamped == 0)
+        }
+        if (clamped > 0 && !st.closing) {
+            post { scrollInlineReplyIntoView(st) }
+        }
+    }
+
+    /** Called by HaloService when Android posts an updated notification while the panel is open. */
+    fun onNotificationUpdated(key: String) {
+        val st = activeInlineReply ?: return
+        if (mode != Mode.PANEL || st.closing || st.key != key) return
+        refreshInlineReplyMessages(st)
     }
     private fun gapTop(): Float = if (geometry.isLandscape) max(geometry.safeTop + dpf(4f), dpf(6f)) else dpf(6f)
 
@@ -1390,6 +1447,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         panelEmptyView = null
         panelList = null
         panelScrollView = null
+        panelLandscapeSplit = null
+        panelLandscapeLeftScroll = null
+        panelLandscapeRightCol = null
+        panelLandscapeDivider = null
         pendingPanelGroups.clear()
         deferredPanelSlotH = -1
     }
@@ -1412,8 +1473,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         glow = 0f
         // Clear BEFORE building: the builders below fill these in for the new content.
         clearRefs()
-        // Keyboard input focus is only active during the Siphon paste-link stage.
-        host.setInputFocus(m == Mode.EXPANDED && (content as? Content.Siphon)?.info?.stage == SiphonStage.INPUT)
+        // Keyboard input focus is only active during Siphon link entry or an active panel inline reply.
+        syncInputFocus()
         // The beat listener only runs while music bars are actually on screen (main pill/card or split bubble).
         val wantsBeat = (content is Content.Music && m != Mode.PANEL && m != Mode.HIDDEN) ||
             (m == Mode.COMPACT && bubble?.kind == BubbleKind.MUSIC && bubble?.active == true)
@@ -1960,6 +2021,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun rowMeta(v: View): PanelRowMeta? = v.tag as? PanelRowMeta
 
     private fun cancelPanelAnims() {
+        finalizeInlineReplyNow(restoreReplyBarFade = false, resizeAfter = false)
         clearAllRunnable?.let { removeCallbacks(it) }
         clearAllRunnable = null
         for (a in activePanelDismisses) {
@@ -2021,6 +2083,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val list = panelList ?: return
         val group = panelGroups[pkg] ?: return
         if (clearing) return
+        if (activeInlineReply != null) finalizeInlineReplyNow(restoreReplyBarFade = false, resizeAfter = false)
         if (activePanelDismisses.isNotEmpty()) commitAllPanelDismissesNow()
         for (g in ghosts) {
             g.animate().cancel()
@@ -2512,6 +2575,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
         val removedPkgs = panelGroups.keys.filter { it !in liveGroups }
         for (pkg in removedPkgs) {
+            if (activeInlineReply?.pkg == pkg) {
+                finalizeInlineReplyNow(restoreReplyBarFade = false, resizeAfter = false)
+            }
             panelGroups.remove(pkg)
             openGroups.remove(pkg)
             for (v in groupMembers(list, pkg)) list.removeView(v)
@@ -2544,13 +2610,33 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         oldList[i].title == newList[i].title
                 }
                 if (!sameGroup && pkg !in pendingPkgs) {
-                    val existing = groupMembers(list, pkg)
-                    if (existing.isNotEmpty()) {
-                        val at = list.indexOfChild(existing.first())
-                        for (v in existing) list.removeView(v)
-                        if (newList.size <= 1) openGroups.remove(pkg)
-                        val replacement = groupViews(pkg, newList, pkg in openGroups && newList.size > 1)
-                        replacement.forEachIndexed { idx, v -> list.addView(v, at + idx) }
+                    val activeInline = activeInlineReply
+                    if (activeInline != null && activeInline.pkg == pkg) {
+                        // Keep the expanded inline reply card alive while typing/sending;
+                        // update its messages in place unless this specific notification disappeared.
+                        val stillPresent = newList.any { it.key == activeInline.key }
+                        if (stillPresent) {
+                            refreshInlineReplyMessages(activeInline)
+                        } else {
+                            finalizeInlineReplyNow(restoreReplyBarFade = false, resizeAfter = false)
+                            val existing = groupMembers(list, pkg)
+                            if (existing.isNotEmpty()) {
+                                val at = list.indexOfChild(existing.first())
+                                for (v in existing) list.removeView(v)
+                                if (newList.size <= 1) openGroups.remove(pkg)
+                                val replacement = groupViews(pkg, newList, pkg in openGroups && newList.size > 1)
+                                replacement.forEachIndexed { idx, v -> list.addView(v, at + idx) }
+                            }
+                        }
+                    } else {
+                        val existing = groupMembers(list, pkg)
+                        if (existing.isNotEmpty()) {
+                            val at = list.indexOfChild(existing.first())
+                            for (v in existing) list.removeView(v)
+                            if (newList.size <= 1) openGroups.remove(pkg)
+                            val replacement = groupViews(pkg, newList, pkg in openGroups && newList.size > 1)
+                            replacement.forEachIndexed { idx, v -> list.addView(v, at + idx) }
+                        }
                     }
                 }
             }
@@ -2654,10 +2740,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val scroll = panelScrollView ?: return
         val s = slot ?: return
         val w = expandedW(Mode.PANEL).roundToInt().toFloat()
+        val roomLimit = effectivePanelRoom()
         val measuredListH = if (targetListHeightPx != null) {
             targetListHeightPx
         } else if (pendingPanelGroups.isNotEmpty()) {
-            panelRoom
+            roomLimit
         } else {
             list.measure(
                 MeasureSpec.makeMeasureSpec(w.toInt(), MeasureSpec.EXACTLY),
@@ -2665,7 +2752,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             )
             list.measuredHeight
         }
-        val sh = min(measuredListH, panelRoom).coerceAtLeast(dp(60))
+        val sh = min(measuredListH, roomLimit).coerceAtLeast(dp(60))
         val h = (panelChromeH + sh).toFloat()
         if (abs(h - t(1)) < 1f) {
             if (!deferSlotShrink) {
@@ -2716,6 +2803,867 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private var panelLandscapeCols = false
+    private var panelLandscapeSplit: View? = null
+    private var panelLandscapeLeftScroll: View? = null
+    private var panelLandscapeRightCol: View? = null
+    private var panelLandscapeDivider: View? = null
+    private var panelLandscapeHeaderH = 0
+    private var panelLandscapeHandleH = 0
+
+    private enum class InlineGroupPos { SOLO, FIRST, MIDDLE, LAST }
+
+    private class InlineMsgEntry(
+        val msg: HaloNotificationListener.InlineMessage,
+        val wrap: LinearLayout,
+        val box: LinearLayout,
+        val timeView: TextView?,
+        var pos: InlineGroupPos,
+    )
+
+    private class InlineReplyState(
+        val key: String,
+        val pkg: String,
+        val cardView: SwipeCard,
+        val rowView: View,
+        val replyBar: View,
+        val drawer: LinearLayout,
+        val msgScroll: ScrollView,
+        val msgList: LinearLayout,
+        val inputRow: LinearLayout,
+        val input: EditText,
+        val sendBtn: ImageView,
+        var statusView: TextView?,
+        var isGroup: Boolean,
+        var collapsedH: Float,
+        var expandedH: Float,
+        val shownSigs: ArrayList<String> = ArrayList(),
+        val sentTexts: HashSet<String> = HashSet(),
+        val entries: ArrayList<InlineMsgEntry> = ArrayList(),
+        var closing: Boolean = false,
+        var exitFade: Float = 0f,
+        var closeSnapFired: Boolean = false,
+        var revealDone: Boolean = false,
+        var settled: Boolean = false,
+    )
+
+    private var activeInlineReply: InlineReplyState? = null
+    private val inlineSpring = Spring()
+
+    private fun inlineMsgSig(m: HaloNotificationListener.InlineMessage): String =
+        (m.sender ?: "") + "\u0000" + m.mine + "\u0000" + m.time + "\u0000" + m.text
+
+    private fun inlineSenderColor(name: String): Int {
+        val c = intArrayOf(
+            0xFF7FD3FF.toInt(),
+            0xFFFF9F7A.toInt(),
+            0xFFB3A6FF.toInt(),
+            0xFF7FE0A8.toInt(),
+            0xFFFFD36B.toInt(),
+            0xFFFF8FB8.toInt(),
+            0xFF6FE3E0.toInt(),
+        )
+        return c[(name.hashCode() and 0x7fffffff) % c.size]
+    }
+
+    private fun inlineBubbleBg(mine: Boolean, pos: InlineGroupPos): GradientDrawable {
+        val r = dpf(16f)
+        val join = dpf(6f)
+        val radii = if (mine) {
+            when (pos) {
+                InlineGroupPos.SOLO, InlineGroupPos.FIRST -> floatArrayOf(r, r, r, r, join, join, r, r)
+                InlineGroupPos.MIDDLE -> floatArrayOf(r, r, join, join, join, join, r, r)
+                InlineGroupPos.LAST -> floatArrayOf(r, r, join, join, r, r, r, r)
+            }
+        } else {
+            when (pos) {
+                InlineGroupPos.SOLO, InlineGroupPos.FIRST -> floatArrayOf(r, r, r, r, r, r, join, join)
+                InlineGroupPos.MIDDLE -> floatArrayOf(join, join, r, r, r, r, join, join)
+                InlineGroupPos.LAST -> floatArrayOf(join, join, r, r, r, r, r, r)
+            }
+        }
+        return GradientDrawable().apply {
+            setColor(if (mine) Color.argb(148, 42, 46, 56) else Color.argb(96, 14, 15, 18))
+            cornerRadii = radii
+            setStroke(dp(1), Color.argb(if (mine) 66 else 40, 255, 255, 255))
+        }
+    }
+
+    private fun canGroupInline(prev: InlineMsgEntry, next: HaloNotificationListener.InlineMessage): Boolean {
+        if (prev.msg.mine != next.mine) return false
+        if (!next.mine) {
+            val a = prev.msg.sender?.trim().orEmpty()
+            val b = next.sender?.trim().orEmpty()
+            if (!a.equals(b, ignoreCase = true)) return false
+        }
+        if (prev.msg.time > 0L && next.time > 0L && abs(next.time - prev.msg.time) > 3L * 60_000L) return false
+        return true
+    }
+
+    private fun appendInlineMessage(st: InlineReplyState, m: HaloNotificationListener.InlineMessage, animateIn: Boolean = false, liftFromField: Boolean = false): InlineMsgEntry {
+        val prev = st.entries.lastOrNull()
+        val grouped = prev != null && canGroupInline(prev, m)
+        if (grouped && prev != null) {
+            val nextPrevPos = when (prev.pos) {
+                InlineGroupPos.SOLO -> InlineGroupPos.FIRST
+                InlineGroupPos.LAST -> InlineGroupPos.MIDDLE
+                else -> prev.pos
+            }
+            if (nextPrevPos != prev.pos) {
+                prev.pos = nextPrevPos
+                prev.box.background = inlineBubbleBg(prev.msg.mine, nextPrevPos)
+            }
+            prev.timeView?.visibility = View.GONE
+        }
+        val pos = if (grouped) InlineGroupPos.LAST else InlineGroupPos.SOLO
+        val showSender = st.isGroup && !m.mine && !grouped && !m.sender.isNullOrEmpty()
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = inlineBubbleBg(m.mine, pos)
+        }
+        if (showSender && !m.sender.isNullOrEmpty()) {
+            box.addView(text(11f, inlineSenderColor(m.sender), true).apply {
+                text = m.sender
+                setPadding(0, 0, 0, dp(2))
+            })
+        }
+        box.addView(TextView(context).apply {
+            text = m.text
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.argb(246, 255, 255, 255))
+            setLineSpacing(0f, 1.12f)
+        })
+        val timeText = if (m.time > 0L) {
+            DateFormat.getTimeFormat(context).format(Date(m.time))
+        } else ""
+        val timeView = if (timeText.isNotEmpty()) {
+            text(9.5f, Color.argb(132, 255, 255, 255), false).apply {
+                text = timeText
+                gravity = Gravity.END
+                setPadding(0, dp(2), 0, 0)
+            }.also { tv ->
+                box.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    gravity = Gravity.END
+                })
+            }
+        } else null
+        val wrap = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (m.mine) Gravity.END else Gravity.START
+        }
+        wrap.addView(box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            if (m.mine) marginStart = dp(32) else marginEnd = dp(32)
+        })
+        wrap.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = when {
+                st.entries.isEmpty() -> 0
+                grouped -> dp(2)
+                else -> dp(6)
+            }
+        }
+        val entry = InlineMsgEntry(m, wrap, box, timeView, pos)
+        st.entries += entry
+        st.msgList.addView(wrap)
+        val sc = animScale()
+        if (animateIn && sc > 0f && !lowPower && screenActive) {
+            wrap.alpha = 0f
+            wrap.rotation = 0f
+            wrap.translationY = dpf(if (liftFromField) 18f else 10f)
+            wrap.scaleX = 0.88f
+            wrap.scaleY = 0.88f
+            wrap.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration((280L * sc).toLong().coerceAtLeast(80L))
+                .setInterpolator(android.view.animation.OvershootInterpolator(1.25f))
+                .start()
+        }
+        return entry
+    }
+
+    private fun refreshInlineReplyMessages(st: InlineReplyState) {
+        val ctx = host.inlineReplyContext(st.key) ?: return
+        if (!ctx.canReply) return
+        if (!st.isGroup && ctx.isGroup) st.isGroup = true
+        val left = HashMap<String, Int>()
+        for (k in st.shownSigs) left[k] = (left[k] ?: 0) + 1
+        var added = 0
+        for (m in ctx.messages) {
+            val k = inlineMsgSig(m)
+            val n = left[k] ?: 0
+            if (n > 0) {
+                left[k] = n - 1
+                continue
+            }
+            st.shownSigs += k
+            if (m.mine || m.text.trim() in st.sentTexts) continue
+            appendInlineMessage(st, m, animateIn = true, liftFromField = false)
+            added++
+        }
+        if (added > 0) {
+            st.msgScroll.post {
+                if (activeInlineReply === st) {
+                    st.msgScroll.fullScroll(View.FOCUS_DOWN)
+                    recomputeInlineExpandedHeight(st)
+                    scrollInlineReplyIntoView(st)
+                }
+            }
+        }
+    }
+
+    private fun updateLandscapePanelHeightForIme() {
+        if (mode != Mode.PANEL || !panelLandscapeCols) return
+        val split = panelLandscapeSplit ?: return
+        val left = panelLandscapeLeftScroll ?: return
+        val right = panelLandscapeRightCol ?: return
+        val scroll = panelScrollView ?: return
+        val s = slot ?: return
+        val totalTargetH = effectivePanelMaxH().toInt().coerceAtLeast(dp(180))
+        val contentH = (totalTargetH - panelLandscapeHandleH).coerceAtLeast(dp(120))
+        val rightScrollH = (contentH - panelLandscapeHeaderH).coerceAtLeast(dp(72))
+        if (split.layoutParams.height != contentH) {
+            split.layoutParams = split.layoutParams.apply { height = contentH }
+        }
+        if (left.layoutParams.height != contentH) {
+            left.layoutParams = left.layoutParams.apply { height = contentH }
+        }
+        if (right.layoutParams.height != contentH) {
+            right.layoutParams = right.layoutParams.apply { height = contentH }
+        }
+        panelLandscapeDivider?.let { d ->
+            if (d.layoutParams.height != contentH) d.layoutParams = d.layoutParams.apply { height = contentH }
+        }
+        if (scroll.layoutParams.height != rightScrollH) {
+            scroll.layoutParams = scroll.layoutParams.apply { height = rightScrollH }
+        }
+        val h = (contentH + panelLandscapeHandleH).toFloat()
+        val cy = cyFor(Mode.PANEL, h)
+        val r = min(dpf(26f), h / 2f)
+        val slp = s.layoutParams as LayoutParams
+        val targetH = h.roundToInt()
+        val targetTop = (cy - h / 2f).roundToInt()
+        if (slp.height != targetH || slp.topMargin != targetTop) {
+            slp.height = targetH
+            slp.topMargin = targetTop
+            s.layoutParams = slp
+        }
+        val scale = animScale()
+        if (scale <= 0f || lowPower || !isAttachedToWindow) {
+            springs[1].snap(h)
+            springs[2].snap(r)
+            springs[6].snap(cy)
+            updateClip()
+            invalidate()
+        } else {
+            val baseK = HaloTheme.STIFF * motionSpeed / (scale * scale)
+            val panelZeta = (0.76f + motionBounce * 0.3f).coerceIn(0.64f, 0.90f)
+            springs[1].to(h, baseK * 0.92f, panelZeta)
+            springs[2].to(r, baseK * 0.92f, panelZeta)
+            springs[6].to(cy, baseK * 0.92f, panelZeta)
+            startFrames()
+        }
+    }
+
+    private fun inlineSiblingsBelow(st: InlineReplyState): List<View> {
+        val list = panelList ?: return emptyList()
+        val idx = list.indexOfChild(st.rowView)
+        if (idx < 0 || idx >= list.childCount - 1) return emptyList()
+        val out = ArrayList<View>(list.childCount - idx - 1)
+        for (i in idx + 1 until list.childCount) {
+            val ch = list.getChildAt(i)
+            if (ch !in dismissingPanelViews) out += ch
+        }
+        return out
+    }
+
+    private fun resetInlineSiblingShifts(st: InlineReplyState) {
+        for (v in inlineSiblingsBelow(st)) {
+            v.translationY = 0f
+        }
+    }
+
+    private fun projectedCollapsedListHeight(st: InlineReplyState): Int {
+        val list = panelList ?: return dp(120)
+        val delta = (st.expandedH - st.collapsedH).coerceAtLeast(0f).roundToInt()
+        val curH = if (list.height > 0) list.height else list.measuredHeight
+        return (curH - delta).coerceAtLeast(dp(80))
+    }
+
+    private fun scrollInlineReplyIntoView(st: InlineReplyState) {
+        val scroll = panelScrollView ?: return
+        val list = panelList ?: return
+        if (activeInlineReply !== st || st.closing) return
+        val row = st.rowView
+        if (row.parent !== list) return
+        val availScrollH = scroll.height.takeIf { it > 0 } ?: effectivePanelRoom()
+        val rowTop = row.top
+        val rowBot = rowTop + st.expandedH.roundToInt() + dp(10)
+        val curY = scroll.scrollY
+        val targetY = when {
+            rowBot > curY + availScrollH -> (rowBot - availScrollH).coerceAtLeast(0)
+            rowTop < curY -> (rowTop - dp(8)).coerceAtLeast(0)
+            else -> curY
+        }
+        if (targetY != curY) {
+            if (animScale() <= 0f || lowPower) scroll.scrollTo(0, targetY) else scroll.smoothScrollTo(0, targetY)
+        }
+    }
+
+    private fun recomputeInlineExpandedHeight(st: InlineReplyState) {
+        val list = panelList ?: return
+        if (activeInlineReply !== st || st.closing) return
+        val w = st.cardView.width.takeIf { it > 0 }
+            ?: (list.width - list.paddingLeft - list.paddingRight).coerceAtLeast(dp(200))
+        st.cardView.measure(
+            MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+        )
+        val nextH = st.cardView.measuredHeight.toFloat().coerceAtLeast(st.collapsedH + dp(40))
+        if (abs(nextH - st.expandedH) < 1f) return
+        st.expandedH = nextH
+        if (!panelLandscapeCols) resizePanelSmooth(deferSlotShrink = false)
+    }
+
+    private fun focusInlineInput(st: InlineReplyState) {
+        val input = st.input
+        val showNow = Runnable {
+            if (activeInlineReply === st && !st.closing && input.isAttachedToWindow) {
+                input.requestFocus()
+                try {
+                    val imm = context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                    imm?.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        input.post(showNow)
+        input.postDelayed({
+            if (activeInlineReply === st && !st.closing && input.isAttachedToWindow && !input.hasFocus()) {
+                showNow.run()
+            }
+        }, 90L)
+    }
+
+    /**
+     * Expands [cardView] in place on the shared spring into a real inline reply drawer
+     * with recent messages, real EditText, keyboard focus, and send button.
+     * Falls back to the full reply screen only when inline reply is not possible.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun openInlineReply(item: PanelItem, pkg: String, cardView: SwipeCard, rowView: View, replyBarView: View) {
+        if (mode != Mode.PANEL || clearing) return
+        lastTouch = SystemClock.uptimeMillis()
+
+        // Interruptible reopen: if this exact card is mid-close, reverse cleanly from its live position & velocity!
+        val existing = activeInlineReply
+        if (existing != null) {
+            if (existing.key == item.key && existing.cardView === cardView) {
+                if (existing.closing) {
+                    existing.closing = false
+                    existing.exitFade = 0f
+                    existing.closeSnapFired = false
+                    existing.revealDone = false
+                    existing.settled = false
+                    syncInputFocus()
+                    focusInlineInput(existing)
+                    val sc = animScale()
+                    if (sc <= 0f || lowPower || !screenActive) {
+                        inlineSpring.snap(1f)
+                        existing.cardView.animatedClipHeight = -1f
+                        resetInlineSiblingShifts(existing)
+                        applyInlineOpenFinalState(existing)
+                    } else {
+                        val baseK = HaloTheme.STIFF * motionSpeed / (sc * sc)
+                        val zetaOpen = (0.68f + motionBounce * 0.24f).coerceIn(0.58f, 0.84f)
+                        inlineSpring.to(1f, baseK * 0.95f, zetaOpen)
+                        startFrames()
+                    }
+                    if (!panelLandscapeCols) resizePanelSmooth(deferSlotShrink = false)
+                    post { scrollInlineReplyIntoView(existing) }
+                } else {
+                    focusInlineInput(existing)
+                }
+                return
+            }
+            // Opening a different card: finalize the previous card cleanly first.
+            finalizeInlineReplyNow(restoreReplyBarFade = false, resizeAfter = false)
+        }
+
+        val ctx = host.inlineReplyContext(item.key)
+        if (ctx == null || !ctx.canReply) {
+            // Inline reply is not possible for this notification: fall back cleanly to the full reply screen.
+            panelOpen = false
+            refresh()
+            host.openDetail(item.key)
+            return
+        }
+
+        haptic()
+        val list = panelList ?: return
+        val cardW = cardView.width.takeIf { it > 0 }
+            ?: (list.width - list.paddingLeft - list.paddingRight).coerceAtLeast(dp(200))
+        val collapsedH = cardView.height.takeIf { it > 0 }?.toFloat() ?: run {
+            cardView.measure(
+                MeasureSpec.makeMeasureSpec(cardW, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+            )
+            cardView.measuredHeight.toFloat()
+        }
+
+        val drawer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+        }
+        // Quiet hairline divider separating the notification summary from the inline conversation.
+        drawer.addView(View(context).apply {
+            setBackgroundColor(Color.argb(28, 255, 255, 255))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+            topMargin = dp(10)
+            bottomMargin = dp(8)
+        })
+
+        val msgList = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        val maxMsgH = if (panelLandscapeCols) {
+            dp(68)
+        } else {
+            min(dp(116), (effectivePanelRoom() - dp(156)).coerceAtLeast(dp(64)))
+        }
+        val msgScroll = object : ScrollView(context) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val capped = MeasureSpec.makeMeasureSpec(maxMsgH, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, capped)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(16))
+            addView(msgList, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            setOnTouchListener { v, ev ->
+                if (v.canScrollVertically(-1) || v.canScrollVertically(1)) {
+                    v.parent?.requestDisallowInterceptTouchEvent(
+                        ev.actionMasked != MotionEvent.ACTION_UP && ev.actionMasked != MotionEvent.ACTION_CANCEL,
+                    )
+                }
+                false
+            }
+        }
+        drawer.addView(msgScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val inputRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            clipChildren = false
+        }
+        val inputField = object : EditText(context) {
+            override fun onKeyPreIme(keyCode: Int, event: android.view.KeyEvent): Boolean {
+                if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
+                    closeInlineReply(animate = true)
+                    return true
+                }
+                return super.onKeyPreIme(keyCode, event)
+            }
+        }.apply {
+            val who = item.title.take(18)
+            hint = if (who.isNotBlank()) "Reply to $who…" else "Message"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Color.argb(248, 255, 255, 255))
+            setHintTextColor(Color.argb(136, 255, 255, 255))
+            maxLines = 3
+            minHeight = dp(38)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+            background = panelGlassBg(radiusDp = 16f, fillAlpha = 96, strokeAlpha = 48)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val closeBtn = ImageView(context).apply {
+            setImageResource(R.drawable.ic_close)
+            setColorFilter(Color.argb(190, 255, 255, 255))
+            val pad = dp(9)
+            setPadding(pad, pad, pad, pad)
+            contentDescription = "Close reply"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(40, 14, 15, 18))
+                setStroke(dp(1), Color.argb(38, 255, 255, 255))
+            }
+            HaloButtons.react(this, null, { hapticsEnabled }, depth = 0.86f)
+            setOnClickListener {
+                haptic()
+                closeInlineReply(animate = true)
+            }
+        }
+        val sendBtn = ImageView(context).apply {
+            setImageResource(R.drawable.ic_send)
+            setColorFilter(Color.argb(245, 255, 255, 255))
+            val pad = dp(9)
+            setPadding(pad, pad, pad, pad)
+            contentDescription = "Send reply"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(148, 42, 46, 56))
+                setStroke(dp(1), Color.argb(66, 255, 255, 255))
+            }
+            HaloButtons.react(this, null, { hapticsEnabled }, depth = 0.86f)
+            alpha = 0.45f
+            scaleX = 0.88f
+            scaleY = 0.88f
+        }
+        inputRow.addView(inputField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        inputRow.addView(closeBtn, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+            marginStart = dp(6)
+            bottomMargin = dp(2)
+        })
+        inputRow.addView(sendBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+            marginStart = dp(6)
+            bottomMargin = dp(1)
+        })
+        drawer.addView(inputRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        })
+
+        val st = InlineReplyState(
+            key = item.key,
+            pkg = pkg,
+            cardView = cardView,
+            rowView = rowView,
+            replyBar = replyBarView,
+            drawer = drawer,
+            msgScroll = msgScroll,
+            msgList = msgList,
+            inputRow = inputRow,
+            input = inputField,
+            sendBtn = sendBtn,
+            statusView = null,
+            isGroup = ctx.isGroup,
+            collapsedH = collapsedH,
+            expandedH = collapsedH,
+        )
+        for (m in ctx.messages) {
+            appendInlineMessage(st, m, animateIn = false)
+            st.shownSigs += inlineMsgSig(m)
+        }
+        if (ctx.messages.isEmpty()) {
+            msgScroll.visibility = View.GONE
+        }
+
+        inputField.addTextChangedListener(object : android.text.TextWatcher {
+            var hasText = false
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                lastTouch = SystemClock.uptimeMillis()
+            }
+            override fun afterTextChanged(e: android.text.Editable?) {
+                val now = !e.isNullOrBlank()
+                if (now == hasText) return
+                hasText = now
+                if (!st.revealDone) return
+                sendBtn.animate().cancel()
+                val sc = animScale()
+                if (sc <= 0f || lowPower || !screenActive) {
+                    sendBtn.alpha = if (now) 1f else 0.45f
+                    sendBtn.scaleX = if (now) 1f else 0.88f
+                    sendBtn.scaleY = if (now) 1f else 0.88f
+                } else {
+                    sendBtn.animate()
+                        .alpha(if (now) 1f else 0.45f)
+                        .scaleX(if (now) 1f else 0.88f)
+                        .scaleY(if (now) 1f else 0.88f)
+                        .setDuration((240L * sc).toLong().coerceAtLeast(70L))
+                        .setInterpolator(android.view.animation.OvershootInterpolator(1.3f))
+                        .start()
+                }
+            }
+        })
+
+        val doSend = {
+            val typed = inputField.text?.toString()?.trim().orEmpty()
+            if (typed.isNotEmpty()) {
+                lastTouch = SystemClock.uptimeMillis()
+                if (host.sendInlineReply(st.key, typed)) {
+                    st.sentTexts += typed
+                    st.statusView?.let { old -> st.msgList.removeView(old) }
+                    if (st.msgScroll.visibility != View.VISIBLE) st.msgScroll.visibility = View.VISIBLE
+                    val sentMsg = HaloNotificationListener.InlineMessage(
+                        sender = null,
+                        text = typed,
+                        time = System.currentTimeMillis(),
+                        mine = true,
+                    )
+                    appendInlineMessage(st, sentMsg, animateIn = true, liftFromField = true)
+                    val status = text(10.5f, Color.argb(145, 255, 255, 255), false).apply {
+                        text = "Sending…"
+                        gravity = Gravity.END
+                        setPadding(0, dp(2), dp(4), 0)
+                    }
+                    st.statusView = status
+                    st.msgList.addView(status, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                    inputField.setText("")
+                    val sc = animScale()
+                    if (sc > 0f && !lowPower && screenActive) {
+                        sendBtn.animate().cancel()
+                        sendBtn.rotation = 0f
+                        sendBtn.animate()
+                            .translationY(-dpf(10f))
+                            .scaleX(0.84f)
+                            .scaleY(0.84f)
+                            .alpha(0f)
+                            .setDuration((110L * sc).toLong().coerceAtLeast(50L))
+                            .withEndAction {
+                                sendBtn.translationY = dpf(8f)
+                                sendBtn.rotation = 0f
+                                sendBtn.animate()
+                                    .translationY(0f)
+                                    .scaleX(0.88f)
+                                    .scaleY(0.88f)
+                                    .alpha(0.45f)
+                                    .setDuration((240L * sc).toLong().coerceAtLeast(70L))
+                                    .setInterpolator(android.view.animation.OvershootInterpolator(1.2f))
+                                    .start()
+                            }
+                            .start()
+                    }
+                    postDelayed({
+                        if (activeInlineReply === st && st.statusView === status && !st.closing) {
+                            status.text = "Sent ✓"
+                            status.setTextColor(Color.argb(200, 255, 255, 255))
+                        }
+                    }, 600L)
+                    st.msgScroll.post {
+                        if (activeInlineReply === st) {
+                            st.msgScroll.fullScroll(View.FOCUS_DOWN)
+                            recomputeInlineExpandedHeight(st)
+                            scrollInlineReplyIntoView(st)
+                        }
+                    }
+                    haptic()
+                } else {
+                    android.widget.Toast.makeText(context, "Couldn't send. Open the app to reply.", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        sendBtn.setOnClickListener { doSend() }
+        inputField.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND) {
+                doSend()
+                true
+            } else {
+                false
+            }
+        }
+
+        // Single one-time layout pass to mount the drawer; every animation frame uses GPU clip + translationY only.
+        replyBarView.visibility = View.GONE
+        cardView.addView(drawer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        cardView.measure(
+            MeasureSpec.makeMeasureSpec(cardW, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+        )
+        st.expandedH = cardView.measuredHeight.toFloat().coerceAtLeast(collapsedH + dp(40))
+        activeInlineReply = st
+        rootWindowInsets?.getInsets(android.view.WindowInsets.Type.ime())?.bottom?.let { imeNow ->
+            if (imeNow > 0) currentImeBottom = imeNow
+        }
+
+        syncInputFocus()
+        focusInlineInput(st)
+        msgScroll.post { if (activeInlineReply === st) msgScroll.fullScroll(View.FOCUS_DOWN) }
+
+        val sc = animScale()
+        if (sc <= 0f || lowPower || !screenActive || !isAttachedToWindow) {
+            inlineSpring.snap(1f)
+            cardView.animatedClipHeight = -1f
+            applyInlineOpenFinalState(st)
+            if (panelLandscapeCols) updateLandscapePanelHeightForIme() else resizePanelSmooth(deferSlotShrink = false)
+            post { scrollInlineReplyIntoView(st) }
+            return
+        }
+
+        // Start cleanly from the collapsed card height and spring open with staggered content.
+        inlineSpring.snap(0f)
+        cardView.animatedClipHeight = collapsedH
+        msgScroll.alpha = 0f
+        msgScroll.translationY = dpf(10f)
+        inputRow.alpha = 0f
+        inputRow.translationY = dpf(14f)
+        sendBtn.alpha = 0f
+        sendBtn.scaleX = 0.72f
+        sendBtn.scaleY = 0.72f
+        val initShift = collapsedH - st.expandedH
+        for (sib in inlineSiblingsBelow(st)) sib.translationY = initShift
+
+        val baseK = HaloTheme.STIFF * motionSpeed / (sc * sc)
+        val openZeta = (0.68f + motionBounce * 0.24f).coerceIn(0.58f, 0.84f)
+        inlineSpring.to(1f, baseK * 0.95f, openZeta)
+        if (panelLandscapeCols) updateLandscapePanelHeightForIme() else resizePanelSmooth(deferSlotShrink = false)
+        startFrames()
+        post { scrollInlineReplyIntoView(st) }
+    }
+
+    private fun applyInlineOpenFinalState(st: InlineReplyState) {
+        st.revealDone = true
+        st.settled = true
+        st.msgScroll.alpha = 1f
+        st.msgScroll.translationY = 0f
+        st.inputRow.alpha = 1f
+        st.inputRow.translationY = 0f
+        val hasText = !st.input.text.isNullOrBlank()
+        st.sendBtn.alpha = if (hasText) 1f else 0.45f
+        st.sendBtn.scaleX = if (hasText) 1f else 0.88f
+        st.sendBtn.scaleY = if (hasText) 1f else 0.88f
+        st.statusView?.alpha = 1f
+    }
+
+    /** Collapses the active inline reply cleanly: hides keyboard, returns window to non-focusable, fades content first, then shrinks on spring. */
+    private fun closeInlineReply(animate: Boolean = true) {
+        val st = activeInlineReply ?: return
+        if (st.closing && animate) return
+        st.closing = true
+        st.revealDone = false
+        st.settled = false
+        st.input.clearFocus()
+        // Immediately restore FLAG_NOT_FOCUSABLE & dismiss keyboard so focus never lingers.
+        syncInputFocus()
+
+        val sc = animScale()
+        if (!animate || sc <= 0f || lowPower || !screenActive || !isAttachedToWindow) {
+            finalizeInlineReplyNow(restoreReplyBarFade = false, resizeAfter = true)
+            return
+        }
+        st.exitFade = 0f
+        st.closeSnapFired = false
+        // Capture current live clip height before shrinking if already settled unclipped.
+        if (st.cardView.animatedClipHeight < 0f) {
+            st.expandedH = st.cardView.height.takeIf { it > 0 }?.toFloat() ?: st.expandedH
+            st.cardView.animatedClipHeight = st.expandedH
+        }
+        startFrames()
+    }
+
+    private fun finalizeInlineReplyNow(restoreReplyBarFade: Boolean = false, resizeAfter: Boolean = false) {
+        val st = activeInlineReply ?: return
+        activeInlineReply = null
+        inlineSpring.snap(0f)
+        st.input.clearFocus()
+        st.cardView.animatedClipHeight = -1f
+        if (st.drawer.parent === st.cardView) {
+            st.cardView.removeView(st.drawer)
+        }
+        st.replyBar.visibility = View.VISIBLE
+        if (restoreReplyBarFade) {
+            val sc = animScale()
+            if (sc > 0f && !lowPower && screenActive) {
+                st.replyBar.animate().cancel()
+                st.replyBar.alpha = 0f
+                st.replyBar.animate().alpha(1f).setDuration((130L * sc).toLong().coerceAtLeast(50L)).start()
+            } else {
+                st.replyBar.alpha = 1f
+            }
+        } else {
+            st.replyBar.alpha = 1f
+        }
+        resetInlineSiblingShifts(st)
+        if (st.rowView is PileLayout) st.rowView.invalidate()
+        syncInputFocus()
+        if (resizeAfter && mode == Mode.PANEL) {
+            if (panelLandscapeCols) {
+                updateLandscapePanelHeightForIme()
+            } else {
+                resizePanelSmooth(deferSlotShrink = false)
+            }
+        }
+    }
+
+    /** Steps the shared-spring inline reply expand/collapse inside onFrame(dt) with zero layout passes per frame. */
+    private fun stepInlineReply(dt: Float): Boolean {
+        val st = activeInlineReply ?: return false
+        var moving = false
+        val sc = animScale().coerceAtLeast(0.1f)
+        if (st.closing) {
+            val fadeDur = (0.085f * sc / kotlin.math.sqrt(motionSpeed)).coerceIn(0.04f, 0.16f)
+            if (st.exitFade < 1f) {
+                st.exitFade = (st.exitFade + dt / fadeDur).coerceAtMost(1f)
+                val e = st.exitFade
+                val a = (1f - e * e * (3f - 2f * e)).coerceIn(0f, 1f)
+                st.msgScroll.alpha = a
+                st.msgScroll.translationY = -dpf(4f) * e
+                st.inputRow.alpha = a
+                st.inputRow.translationY = -dpf(4f) * e
+                val sendBaseA = if (st.input.text.isNullOrBlank()) 0.45f else 1f
+                st.sendBtn.alpha = a * sendBaseA
+                st.statusView?.alpha = a
+                if (st.exitFade < 1f) moving = true
+            }
+            if (st.exitFade >= 0.62f && !st.closeSnapFired) {
+                st.closeSnapFired = true
+                val baseK = HaloTheme.STIFF * motionSpeed / (sc * sc)
+                val closeZeta = (0.64f + motionBounce * 0.22f).coerceIn(0.56f, 0.80f)
+                inlineSpring.to(0f, baseK * 0.96f, closeZeta)
+                if (panelLandscapeCols) {
+                    updateLandscapePanelHeightForIme()
+                } else if (pendingPanelGroups.isEmpty()) {
+                    resizePanelSmooth(targetListHeightPx = projectedCollapsedListHeight(st), deferSlotShrink = true)
+                }
+                moving = true
+            }
+        }
+
+        if (inlineSpring.step(dt)) moving = true
+        val p = inlineSpring.value
+        val delta = (st.expandedH - st.collapsedH).coerceAtLeast(1f)
+        val clipH = (st.collapsedH + delta * p).coerceAtLeast(st.collapsedH * 0.88f)
+
+        if (!st.closing) {
+            if (!st.revealDone) {
+                val mA = ((p - 0.16f) / 0.46f).coerceIn(0f, 1f)
+                val fA = ((p - 0.28f) / 0.48f).coerceIn(0f, 1f)
+                val sA = ((p - 0.40f) / 0.48f).coerceIn(0f, 1f)
+                val mEase = 1f - (1f - mA) * (1f - mA)
+                val fEase = 1f - (1f - fA) * (1f - fA)
+                val sEase = 1f - (1f - sA) * (1f - sA)
+                st.msgScroll.alpha = mEase
+                st.msgScroll.translationY = dpf(10f) * (1f - mEase)
+                st.inputRow.alpha = fEase
+                st.inputRow.translationY = dpf(14f) * (1f - fEase)
+                val hasText = !st.input.text.isNullOrBlank()
+                val sendTargetA = if (hasText) 1f else 0.45f
+                val sendTargetSc = if (hasText) 1f else 0.88f
+                st.sendBtn.alpha = sendTargetA * sEase
+                val scNow = sendTargetSc * (0.78f + 0.22f * sEase)
+                st.sendBtn.scaleX = scNow
+                st.sendBtn.scaleY = scNow
+                st.statusView?.alpha = mEase
+            }
+            if (!moving && abs(p - 1f) < 0.01f) {
+                st.cardView.animatedClipHeight = -1f
+                resetInlineSiblingShifts(st)
+                applyInlineOpenFinalState(st)
+                if (st.rowView is PileLayout) st.rowView.invalidate()
+            } else {
+                st.cardView.animatedClipHeight = clipH
+                val shift = clipH - st.expandedH
+                for (sib in inlineSiblingsBelow(st)) sib.translationY = shift
+                if (st.rowView is PileLayout) st.rowView.invalidate()
+            }
+        } else {
+            st.cardView.animatedClipHeight = clipH
+            val shift = clipH - st.expandedH
+            for (sib in inlineSiblingsBelow(st)) sib.translationY = shift
+            if (st.rowView is PileLayout) st.rowView.invalidate()
+            if (st.exitFade >= 1f && st.closeSnapFired && !moving) {
+                finalizeInlineReplyNow(restoreReplyBarFade = true, resizeAfter = true)
+            }
+        }
+        return moving
+    }
 
     private var savedPanelY = 0
     private companion object {
@@ -2741,6 +3689,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
     private fun closePanel() {
         if (!panelOpen) return
+        finalizeInlineReplyNow(restoreReplyBarFade = false, resizeAfter = false)
         panelOpen = false
         refresh()
     }
@@ -3196,6 +4145,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         for (s in springs) if (s.step(dt)) moving = true
         if (morphSpring.step(dt)) moving = true
         if (stepPanelDismisses(dt)) moving = true
+        if (stepInlineReply(dt)) moving = true
 
         // Liquid split bubble milestones driven directly on the shared spring (no separate timers).
         val activeB = activeBubble()
@@ -3286,6 +4236,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             springs[14].snap(1f)
         }
         if (activePanelDismisses.isNotEmpty()) commitAllPanelDismissesNow()
+        activeInlineReply?.let { st ->
+            if (st.closing) finalizeInlineReplyNow(restoreReplyBarFade = true, resizeAfter = true)
+        }
         applyDeferredPanelSlotHeight()
         slot?.let { s ->
             s.alpha = 1f
@@ -8336,15 +9289,20 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             split.addView(leftScroll, LinearLayout.LayoutParams(leftW, contentH))
 
             // Soft faded vertical divider between controls column and notifications column.
-            split.addView(View(context).apply {
+            val divider = View(context).apply {
                 background = GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
                     intArrayOf(Color.TRANSPARENT, Color.argb(34, 255, 255, 255), Color.TRANSPARENT),
                 )
-            }, LinearLayout.LayoutParams(dp(1), contentH).apply {
+            }
+            split.addView(divider, LinearLayout.LayoutParams(dp(1), contentH).apply {
                 topMargin = dp(16)
                 bottomMargin = dp(12)
             })
+            panelLandscapeSplit = split
+            panelLandscapeLeftScroll = leftScroll
+            panelLandscapeDivider = divider
+            panelLandscapeHandleH = handleH
 
             // Right column: Notifications header + full-height scrollable notification cards
             val rightCol = LinearLayout(context).apply {
@@ -8432,6 +9390,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
             panelChromeH = header.measuredHeight + handleH
             panelRoom = rightScrollH
+            panelLandscapeRightCol = rightCol
+            panelLandscapeHeaderH = header.measuredHeight
             rightCol.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rightScrollH))
             split.addView(rightCol, LinearLayout.LayoutParams(rightW - dp(1), contentH))
             col.addView(split, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, contentH))
@@ -8899,7 +9859,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun stackedCard(pkg: String, group: List<PanelItem>): View {
         val behind = minOf(group.size - 1, 2)
         val box = PileLayout(context, behind, dp(8), dp(12), dpf(20f))
-        val front = panelCard(group.first(), pkg, inPile = true) as LinearLayout
+        val front = panelCard(group.first(), pkg, inPile = true, rowContainer = box) as LinearLayout
         // Replace trailing chevron with a crisp neutral glass "+N" count badge beside the unread dot.
         val meta = front.getChildAt(0) as LinearLayout
         meta.removeViewAt(meta.childCount - 1)
@@ -8925,7 +9885,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         front.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         box.addView(front)
-        front.setOnClickListener { toggleGroup(pkg, open = true) }
+        front.setOnClickListener {
+            val active = activeInlineReply
+            if (active != null) {
+                if (active.cardView === front) return@setOnClickListener
+                closeInlineReply(animate = true)
+                return@setOnClickListener
+            }
+            toggleGroup(pkg, open = true)
+        }
         swipeToDismiss(front, box) { dir, vx -> dismissGroupAnimated(pkg, box, dir, vx) }
         box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         return box
@@ -8936,7 +9904,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      * wallpaper or live video show through, thin hairline rim, 4dp grid geometry, clear
      * title/body/metadata hierarchy, and app accent reserved strictly for the icon tile and unread dot.
      */
-    private fun panelCard(item: PanelItem, pkg: String, inPile: Boolean = false): View {
+    private fun panelCard(item: PanelItem, pkg: String, inPile: Boolean = false, rowContainer: View? = null): View {
         val raw = item.accent
         val hasAccent = raw != 0 && raw != Color.BLACK && raw != Color.WHITE
         val accent = if (hasAccent) raw else Colors.INK
@@ -8944,12 +9912,18 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(16), dp(12))
             background = panelGlassBg(radiusDp = 20f, fillAlpha = 108, strokeAlpha = 44)
-            setOnClickListener {
-                haptic()
-                panelOpen = false
-                refresh()
-                host.openDetail(item.key)
+        }
+        cardView.setOnClickListener {
+            val active = activeInlineReply
+            if (active != null) {
+                if (active.cardView === cardView) return@setOnClickListener
+                closeInlineReply(animate = true)
+                return@setOnClickListener
             }
+            haptic()
+            panelOpen = false
+            refresh()
+            host.openDetail(item.key)
         }
         val meta = hRow()
         meta.addView(roundImage(item.rich.appIcon, dpf(4f), Colors.GRAPHITE, R.drawable.ic_bell), LinearLayout.LayoutParams(dp(16), dp(16)))
@@ -8971,7 +9945,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         )
         if (item.canReply) {
             cardView.addView(
-                replyBar(item),
+                replyBar(item, pkg, cardView, rowContainer ?: cardView),
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)).apply { topMargin = dp(12) },
             )
         }
@@ -8980,13 +9954,14 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return cardView
     }
 
-    /** Neutral transparent glass reply bar matching the notification cards on a 4dp grid. */
-    private fun replyBar(item: PanelItem): View {
+    /** Neutral transparent glass reply bar: expands inline inside the panel on tap (falls back to full reply screen only if unavailable). */
+    private fun replyBar(item: PanelItem, pkg: String, cardView: SwipeCard, rowView: View): View {
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), 0, dp(4), 0)
             background = panelGlassBg(radiusDp = 16f, fillAlpha = 56, strokeAlpha = 40)
+            tag = "inline_reply_bar"
         }
         val who = item.title.take(22)
         bar.addView(
@@ -9008,13 +9983,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         bar.addView(send, LinearLayout.LayoutParams(dp(28), dp(28)))
         bar.setOnClickListener {
-            haptic()
-            bounce(send)
-            postDelayed({
-                panelOpen = false
-                refresh()
-                host.openDetail(item.key)
-            }, 120L)
+            openInlineReply(item, pkg, cardView, rowView, bar)
         }
         return bar
     }
@@ -9040,7 +10009,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         var tracker: android.view.VelocityTracker? = null
         val handle: (MotionEvent, Boolean) -> Boolean = { e, direct ->
             val v = view
-            if (move in dismissingPanelViews || clearing) {
+            if (move in dismissingPanelViews || clearing || activeInlineReply?.cardView === v || activeInlineReply?.rowView === move) {
                 false
             } else {
                 if (e.actionMasked != MotionEvent.ACTION_DOWN) tracker?.addMovement(e)
@@ -9439,28 +10408,36 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     })
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP && content is Content.Siphon) {
-            host.siphonClose()
-            return true
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
+            if (mode == Mode.PANEL && activeInlineReply != null) {
+                closeInlineReply(animate = true)
+                return true
+            }
+            if (content is Content.Siphon) {
+                host.siphonClose()
+                return true
+            }
         }
         return super.dispatchKeyEvent(event)
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         val siphonInput = (content as? Content.Siphon)?.info?.stage == SiphonStage.INPUT
-        if (siphonInput) {
+        val inlineActive = mode == Mode.PANEL && activeInlineReply != null && activeInlineReply?.closing != true
+        if (siphonInput || inlineActive) {
             if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
-                onOutsideTouch()
+                if (inlineActive) closeInlineReply(animate = true) else onOutsideTouch()
                 return true
             }
             if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
                 pillRect(v(0), v(1), v(6), rect)
                 if (!rect.contains(ev.x, ev.y)) {
-                    onOutsideTouch()
+                    if (inlineActive) closeInlineReply(animate = true) else onOutsideTouch()
                     return true
                 }
             }
         }
+        val blockSqueeze = siphonInput || inlineActive
         // Open cards light up under your finger (the glass glow follows it).
         val lit = mode != Mode.IDLE && mode != Mode.HIDDEN
         if (lit) {
@@ -9476,13 +10453,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 downY = ev.y
                 stretchTicked = false
                 compactUpTicked = false
-                if (!siphonInput && onBubble(ev.x, ev.y)) {
+                if (!blockSqueeze && onBubble(ev.x, ev.y)) {
                     bubblePressed = true
                     springs[14].to(0.83f, k * 1.45f, 0.72f)
                     startFrames()
                 } else {
                     bubblePressed = false
-                    if (!siphonInput) {
+                    if (!blockSqueeze) {
                         // A squeeze, then a springy release (bigger cards give a little less).
                         val sq = if (mode == Mode.COMPACT || mode == Mode.IDLE) 0.93f else 0.98f
                         animate().scaleX(sq).scaleY(sq).setDuration(90L).setInterpolator(DecelerateInterpolator(2f)).start()
@@ -9498,7 +10475,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                         springs[14].to(1f, k * 1.05f, 0.42f)
                         startFrames()
                     }
-                } else if (content !is Content.Siphon && (abs(ev.y - downY) > dpf(6f) || abs(ev.x - downX) > dpf(6f))) {
+                } else if (!blockSqueeze && content !is Content.Siphon && (abs(ev.y - downY) > dpf(6f) || abs(ev.x - downX) > dpf(6f))) {
                     animate().cancel()
                     stretch(ev)
                 }
@@ -9522,7 +10499,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                     }
                 }
                 // Let go: snaps back with a wobble (the morph to the new shape carries on from here).
-                if (!siphonInput && !wasBubblePress) {
+                if (!blockSqueeze && !wasBubblePress) {
                     animate().scaleX(1f).scaleY(1f).translationX(0f).translationY(0f).setDuration(560L).setInterpolator(android.view.animation.OvershootInterpolator(3.8f)).start()
                 }
                 if (pressGlow > 0f || lit) glowTo(0f)
@@ -9913,17 +10890,23 @@ class PileLayout(
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
         val idx = indexOfChild(child)
         if (idx < 0 || idx >= childCount - 1) return super.drawChild(canvas, child, drawingTime)
+        val front = getChildAt(childCount - 1) as? SwipeCard
+        val frontClip = front?.animatedClipHeight ?: -1f
+        val dy = if (front != null && frontClip >= 0f) (frontClip - front.height) else 0f
         val above = getChildAt(idx + 1)
+        val aboveH = (above as? SwipeCard)?.animatedClipHeight?.takeIf { it >= 0f } ?: above.height.toFloat()
+        val aboveDy = if (above === front) 0f else dy
         clipRect.set(
             above.left + above.translationX,
-            above.top + above.translationY,
+            above.top + above.translationY + aboveDy,
             above.right + above.translationX,
-            above.bottom + above.translationY,
+            above.top + above.translationY + aboveDy + aboveH,
         )
         clipPath.reset()
         clipPath.addRoundRect(clipRect, cornerRadius, cornerRadius, android.graphics.Path.Direction.CW)
         val save = canvas.save()
         canvas.clipOutPath(clipPath)
+        if (dy != 0f) canvas.translate(0f, dy)
         val res = super.drawChild(canvas, child, drawingTime)
         canvas.restoreToCount(save)
         return res
@@ -9934,11 +10917,45 @@ class PileLayout(
 /**
  * A notification card that can be swiped from anywhere on it: it watches
  * touches that start on its avatar, text or buttons too, and takes over
- * once the finger clearly moves sideways.
+ * once the finger clearly moves sideways. Also supports zero-layout-per-frame
+ * rounded height clipping during inline reply expansion and collapse.
  */
 class SwipeCard(context: Context) : LinearLayout(context) {
     /** Gets every touch; returns true while it's a sideways swipe. The flag: the touch is the card's own (not a child's). */
     var swipe: ((MotionEvent, Boolean) -> Boolean)? = null
+    /** When >= 0f, clips the glass background and children to this height with zero layout passes. */
+    var animatedClipHeight: Float = -1f
+        set(value) {
+            if (kotlin.math.abs(field - value) < 0.25f) return
+            field = value
+            invalidate()
+        }
+    private val clipPath = android.graphics.Path()
+    private val clipRect = RectF()
+    private val cornerRadius = 20f * resources.displayMetrics.density
+
+    override fun draw(canvas: Canvas) {
+        val ch = animatedClipHeight
+        if (ch < 0f || width <= 0 || height <= 0) {
+            super.draw(canvas)
+            return
+        }
+        val clippedH = ch.coerceIn(cornerRadius * 1.2f, height.toFloat() + 12f * resources.displayMetrics.density)
+        val bg = background
+        val oldBounds = bg?.bounds?.let { Rect(it) }
+        clipRect.set(0f, 0f, width.toFloat(), clippedH)
+        clipPath.reset()
+        clipPath.addRoundRect(clipRect, cornerRadius, cornerRadius, android.graphics.Path.Direction.CW)
+        val save = canvas.save()
+        canvas.clipPath(clipPath)
+        if (bg != null) {
+            bg.setBounds(0, 0, width, clippedH.roundToInt())
+            bg.draw(canvas)
+            if (oldBounds != null) bg.bounds = oldBounds
+        }
+        dispatchDraw(canvas)
+        canvas.restoreToCount(save)
+    }
 
     override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
         val h = swipe ?: return false
@@ -9959,6 +10976,9 @@ class SwipeCard(context: Context) : LinearLayout(context) {
  * sides instead of being sliced off by the island's edge.
  */
 class EdgeFadeLayout(context: Context) : LinearLayout(context) {
+    init {
+        clipChildren = false
+    }
     private val fade = Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OUT) }
     private var shaderW = -1
     private var left: Shader? = null

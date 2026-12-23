@@ -278,6 +278,9 @@ class HaloService : AccessibilityService(), IslandView.Host {
         applyShots()
         attach()
         IslandStore.addListener(storeListener)
+        HaloNotificationListener.onPanelPosted = { sbn ->
+            main.post { island?.onNotificationUpdated(sbn.key) }
+        }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -620,6 +623,7 @@ class HaloService : AccessibilityService(), IslandView.Host {
         } catch (_: Exception) {
         }
         IslandStore.removeListener(storeListener)
+        HaloNotificationListener.onPanelPosted = null
         try {
             unregisterReceiver(receiver)
         } catch (_: Exception) {
@@ -734,6 +738,8 @@ class HaloService : AccessibilityService(), IslandView.Host {
             if (v.geometry.isLandscape && (v.geometry.safeLeft != sL || v.geometry.safeTop != sT || v.geometry.safeRight != sR || v.geometry.safeBottom != sB)) {
                 v.post { updateOrientationLayout() }
             }
+            val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+            v.onImeInsetChanged(imeBottom)
             insets
         }
         try {
@@ -1902,6 +1908,12 @@ class HaloService : AccessibilityService(), IslandView.Host {
 
     override fun panelItems(): List<PanelItem> =
         HaloNotificationListener.instance?.panelItems() ?: emptyList()
+
+    override fun inlineReplyContext(key: String): HaloNotificationListener.InlineReplyContext? =
+        HaloNotificationListener.instance?.inlineReplyContext(key)
+
+    override fun sendInlineReply(key: String, text: String): Boolean =
+        HaloNotificationListener.instance?.sendInlineReply(key, text) == true
 
     override fun openDetail(key: String) {
         val i = Intent(this, NotificationActivity::class.java)
