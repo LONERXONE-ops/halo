@@ -225,9 +225,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     var picDim = 0.45f
         set(value) {
             field = value
-            videoDimView?.alpha = if (isVideoHostReady()) value * (1f - posterFade) else 0f
+            videoDimView?.alpha = if (isVideoHostReady()) effectiveBackdropDim() * (1f - posterFade) else 0f
             invalidate()
         }
+
+    /** Guarantees readable contrast behind transparent glass cards on bright panel wallpapers too. */
+    private fun effectiveBackdropDim(forPanel: Boolean = backdropOwner == BackdropOwner.PANEL): Float =
+        if (forPanel) max(picDim, 0.34f) else picDim
     private enum class BackdropOwner { ISLAND, PANEL }
 
     private var screenActive = true
@@ -510,7 +514,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                                     addUpdateListener { a ->
                                         posterFade = a.animatedValue as Float
                                         if (isVideoHostReady()) {
-                                            videoDimView?.alpha = picDim * (1f - posterFade)
+                                            videoDimView?.alpha = effectiveBackdropDim() * (1f - posterFade)
                                         }
                                         invalidate()
                                     }
@@ -694,7 +698,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             } else {
                 1f
             }
-            videoDimView?.alpha = picDim * (1f - posterFade) * blend
+            videoDimView?.alpha = effectiveBackdropDim() * (1f - posterFade) * blend
             host.alpha = (a * grow * blend).coerceIn(0f, 1f)
         } else {
             videoDimView?.alpha = 0f
@@ -3908,10 +3912,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     private fun drawPanelCanvasBackdrop(canvas: Canvas, r: Float, alpha: Float, posterAlpha: Float, settleZoom: Float) {
+        val pDim = effectiveBackdropDim(forPanel = true)
         val anim = panelAnim?.takeIf { !lowPower && screenActive }
         if (anim != null) {
             paintAnimatedDrawable(canvas, anim, r, alpha, settleZoom, useSharedFrame = false)
-            dim(canvas, r, picDim * alpha, cardRect)
+            dim(canvas, r, pDim * alpha, cardRect)
             return
         }
         if (posterAlpha <= 0.01f) return
@@ -3919,7 +3924,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val bmp = panelPic ?: return
         lastDrawPaintedPoster = true
         paintCropped(canvas, sh, bmp, r, posterAlpha, settleZoom, cardRect, useSharedFrame = false)
-        dim(canvas, r, picDim * posterAlpha, cardRect)
+        dim(canvas, r, pDim * posterAlpha, cardRect)
     }
 
     private fun drawPicture(canvas: Canvas, r: Float, a: Float, bounds: RectF = cardRect) {
@@ -6426,17 +6431,16 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      * Who it's from. A contact photo is a circle with the app's icon as a badge;
      * without one, the app's own icon is shown as a rounded tile.
      */
-    private fun avatar(r: Rich, size: Int): View {
+    private fun avatar(r: Rich, size: Int, panelGlass: Boolean = false, accent: Int = 0): View {
         val box = FrameLayout(context)
         val photo = r.avatar
         if (photo != null) {
             box.addView(roundImage(photo, size / 2f, Colors.GRAPHITE, R.drawable.ic_bell), LayoutParams(size, size))
             if (r.appIcon != null) {
                 val badge = (size * 0.4f).toInt()
-                // The app's icon as a small rounded tile in a ring the colour of the card.
                 val ring = FrameLayout(context).apply {
                     background = GradientDrawable().apply {
-                        setColor(Color.rgb(14, 14, 16))
+                        setColor(if (panelGlass) Color.argb(210, 14, 15, 18) else Color.rgb(14, 14, 16))
                         cornerRadius = (badge + dp(4)) * 0.3f
                     }
                     setPadding(dp(2), dp(2), dp(2), dp(2))
@@ -6448,15 +6452,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 })
             }
         } else {
-            // App icon tile on graphite, padded so every icon shape looks at home.
+            // App icon tile: clean neutral glass with subtle app-accent detail in panel cards.
+            val hasAccent = panelGlass && accent != 0 && accent != Color.BLACK && accent != Color.WHITE
             val tile = FrameLayout(context).apply {
                 background = GradientDrawable().apply {
-                    setColor(Colors.GRAPHITE)
-                    cornerRadius = size * 0.3f
+                    if (panelGlass) {
+                        setColor(
+                            if (hasAccent) Color.argb(46, Color.red(accent), Color.green(accent), Color.blue(accent))
+                            else Color.argb(36, 255, 255, 255),
+                        )
+                        setStroke(dp(1), Color.argb(42, 255, 255, 255))
+                        cornerRadius = dpf(12f)
+                    } else {
+                        setColor(Colors.GRAPHITE)
+                        cornerRadius = size * 0.3f
+                    }
                 }
             }
-            val inner = (size * 0.72f).toInt()
-            tile.addView(roundImage(r.appIcon, inner * 0.28f, Colors.GRAPHITE, R.drawable.ic_bell), LayoutParams(inner, inner, Gravity.CENTER))
+            val inner = (size * 0.68f).toInt()
+            tile.addView(roundImage(r.appIcon, dpf(8f), Colors.GRAPHITE, R.drawable.ic_bell), LayoutParams(inner, inner, Gravity.CENTER))
             box.addView(tile, LayoutParams(size, size))
         }
         box.clipChildren = false
@@ -6466,45 +6480,52 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     }
 
     /** Title (+ count chip), "Sender: message" for groups, and an image preview on the right. */
-    private fun messageRow(r: Rich, big: Boolean): View {
+    private fun messageRow(r: Rich, big: Boolean, panelGlass: Boolean = false, accent: Int = 0): View {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
             clipChildren = false
         }
-        row.addView(avatar(r, if (big) dp(46) else dp(40)))
+        row.addView(avatar(r, if (big) dp(46) else dp(40), panelGlass = panelGlass, accent = accent))
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(13), dp(1), dp(4), 0)
+            setPadding(dp(12), dp(1), dp(4), 0)
         }
         val head = hRow()
-        head.addView(text(if (big) 15.5f else 14.5f, Color.WHITE, true).apply { text = r.title }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val titleCol = if (panelGlass) Color.argb(248, 255, 255, 255) else Color.WHITE
+        head.addView(text(if (big) 15.5f else 14.5f, titleCol, true).apply { text = r.title }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         if (r.count > 1) {
-            head.addView(text(10.5f, Color.WHITE, true).apply {
+            head.addView(text(10.5f, Color.argb(235, 255, 255, 255), true).apply {
                 text = if (r.count > 99) "99+" else r.count.toString()
                 gravity = Gravity.CENTER
-                setPadding(dp(7), dp(2), dp(7), dp(2))
+                setPadding(dp(6), dp(2), dp(6), dp(2))
                 background = GradientDrawable().apply {
-                    setColor(Colors.GRAPHITE)
-                    cornerRadius = dpf(9f)
+                    if (panelGlass) {
+                        setColor(Color.argb(34, 255, 255, 255))
+                        setStroke(dp(1), Color.argb(40, 255, 255, 255))
+                        cornerRadius = dpf(8f)
+                    } else {
+                        setColor(Colors.GRAPHITE)
+                        cornerRadius = dpf(8f)
+                    }
                 }
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(7) })
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
         }
         texts.addView(head)
         if (r.text.isNotEmpty()) {
             val line = TextView(context).apply {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, if (big) 14f else 13f)
-                setTextColor(Color.argb(200, 255, 255, 255))
+                setTextColor(Color.argb(if (panelGlass) 196 else 200, 255, 255, 255))
                 maxLines = if (big) 3 else 2
                 ellipsize = TextUtils.TruncateAt.END
-                setLineSpacing(0f, 1.12f)
+                setLineSpacing(0f, 1.15f)
                 setPadding(0, dp(4), 0, 0)
                 includeFontPadding = false
                 val sender = r.sender
                 text = if (sender != null) {
                     val sb = android.text.SpannableStringBuilder()
                     sb.append(sender)
-                    sb.setSpan(android.text.style.ForegroundColorSpan(Color.WHITE), 0, sender.length, 0)
+                    sb.setSpan(android.text.style.ForegroundColorSpan(Color.argb(236, 255, 255, 255)), 0, sender.length, 0)
                     sb.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, sender.length, 0)
                     sb.append(": ").append(r.text)
                     sb
@@ -6518,7 +6539,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val pic = r.picture
         if (pic != null) {
             val ps = if (big) dp(52) else dp(44)
-            row.addView(roundImage(pic, dpf(12f), Colors.GRAPHITE, R.drawable.ic_bell), LinearLayout.LayoutParams(ps, ps).apply { marginStart = dp(10) })
+            row.addView(roundImage(pic, dpf(12f), Colors.GRAPHITE, R.drawable.ic_bell), LinearLayout.LayoutParams(ps, ps).apply { marginStart = dp(12) })
         }
         return row
     }
@@ -8645,40 +8666,44 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return col
     }
 
+    /** Unified neutral transparent glass surface on a 4dp corner grid (zero blur, zero heavy gradients). */
+    private fun panelGlassBg(radiusDp: Float = 20f, fillAlpha: Int = 108, strokeAlpha: Int = 44): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(Color.argb(fillAlpha, 14, 15, 18))
+            setStroke(dp(1), Color.argb(strokeAlpha, 255, 255, 255))
+            cornerRadius = dpf(radiusDp)
+        }
+
     /** Glass empty state card shown when the notification center opens with zero notifications. */
     private fun panelEmptyState(compact: Boolean): View {
         val cardBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            val padV = if (compact) dp(18) else dp(22)
-            setPadding(dp(18), padV, dp(18), padV)
-            background = GradientDrawable().apply {
-                setColor(Color.argb(24, 255, 255, 255))
-                cornerRadius = dpf(20f)
-                setStroke(dp(1), Color.argb(28, 255, 255, 255))
-            }
+            val padV = if (compact) dp(16) else dp(24)
+            setPadding(dp(16), padV, dp(16), padV)
+            background = panelGlassBg(radiusDp = 20f, fillAlpha = 96, strokeAlpha = 40)
         }
         val medallion = FrameLayout(context).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(34, 255, 255, 255))
-                setStroke(dp(1), Color.argb(36, 255, 255, 255))
+                setColor(Color.argb(30, 255, 255, 255))
+                setStroke(dp(1), Color.argb(40, 255, 255, 255))
             }
         }
         val bell = icon(R.drawable.ic_bell, Color.WHITE)
-        medallion.addView(bell, LayoutParams(dp(19), dp(19), Gravity.CENTER))
-        val medSize = if (compact) dp(38) else dp(42)
+        medallion.addView(bell, LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        val medSize = if (compact) dp(36) else dp(40)
         cardBox.addView(medallion, LinearLayout.LayoutParams(medSize, medSize))
         cardBox.addView(
-            text(if (compact) 13.5f else 14.5f, Color.WHITE, true).apply {
+            text(if (compact) 13.5f else 14.5f, Color.argb(248, 255, 255, 255), true).apply {
                 text = "All caught up"
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, dp(10), 0, 0)
+                setPadding(0, dp(12), 0, 0)
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
         cardBox.addView(
-            text(if (compact) 11.5f else 12f, white55, false).apply {
+            text(if (compact) 11.5f else 12f, Color.argb(150, 255, 255, 255), false).apply {
                 text = "New notifications will appear here"
                 gravity = Gravity.CENTER_HORIZONTAL
                 maxLines = 2
@@ -8686,7 +8711,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
-        if (animScale() > 0f) wobble(bell, 12f)
+        if (animScale() > 0f && !lowPower) wobble(bell, 12f)
         return cardBox
     }
 
@@ -8777,19 +8802,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return c
     }
 
-    /** Music inside the notification center: cover, song, controls; tap opens the full player. */
+    /** Music inside the notification center: transparent glass matching the notification cards. */
     private fun miniPlayer(m: MusicInfo): View {
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(11), dp(8), dp(11))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(
-                    Color.argb(240, 18 + Color.red(m.accent) / 4, 18 + Color.green(m.accent) / 4, 18 + Color.blue(m.accent) / 4),
-                    Color.argb(235, 30, 30, 32),
-                ),
-            ).apply { cornerRadius = dpf(22f) }
+            setPadding(dp(12), dp(12), dp(8), dp(12))
+            background = panelGlassBg(radiusDp = 20f, fillAlpha = 108, strokeAlpha = 44)
             setOnClickListener {
                 haptic()
                 panelOpen = false
@@ -8808,12 +8827,12 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         box.addView(miniArt, LinearLayout.LayoutParams(dp(44), dp(44)))
         val texts = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, dp(6), 0)
+            setPadding(dp(12), 0, dp(8), 0)
         }
-        val mTitle = text(14.5f, Color.WHITE, true).apply { text = m.title }
-        val mArtist = text(12.5f, white70, false).apply {
+        val mTitle = text(14.5f, Color.argb(248, 255, 255, 255), true).apply { text = m.title }
+        val mArtist = text(12.5f, Color.argb(180, 255, 255, 255), false).apply {
             text = m.artist.ifEmpty { m.appName }
-            setPadding(0, dp(3), 0, 0)
+            setPadding(0, dp(4), 0, 0)
         }
         miniMusicTitle = mTitle
         miniMusicArtist = mArtist
@@ -8846,91 +8865,76 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             recordMusicSkip(1)
             tc?.skipToNext()
         }, LinearLayout.LayoutParams(dp(36), dp(36)))
-        box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+        box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         return box
     }
 
     /** Above a fanned-out group: the app's icon, name and count, and a "Show less" pill. */
     private fun groupHeader(pkg: String, group: List<PanelItem>): View {
-        val row = hRow().apply { setPadding(dp(6), dp(12), dp(2), dp(2)) }
-        row.addView(roundImage(group.first().rich.appIcon, dpf(5f), Colors.GRAPHITE, R.drawable.ic_bell), LinearLayout.LayoutParams(dp(18), dp(18)))
-        row.addView(spaced(text(13.5f, Color.WHITE, true).apply { text = group.first().appName }, 8))
-        row.addView(spaced(text(12f, white55, true).apply {
+        val row = hRow().apply { setPadding(dp(4), dp(12), dp(4), dp(4)) }
+        row.addView(roundImage(group.first().rich.appIcon, dpf(4f), Colors.GRAPHITE, R.drawable.ic_bell), LinearLayout.LayoutParams(dp(16), dp(16)))
+        row.addView(spaced(text(12.5f, Color.argb(220, 255, 255, 255), true).apply { text = group.first().appName }, 8))
+        row.addView(spaced(text(11.5f, Color.argb(145, 255, 255, 255), true).apply {
             tag = "gh_count"
             text = group.size.toString()
         }, 6), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val pill = hRow().apply {
-            setPadding(dp(11), dp(5), dp(9), dp(5))
-            background = GradientDrawable().apply {
-                setColor(Color.argb(60, 255, 255, 255))
-                cornerRadius = dpf(13f)
-            }
+            setPadding(dp(12), dp(4), dp(8), dp(4))
+            background = panelGlassBg(radiusDp = 12f, fillAlpha = 96, strokeAlpha = 42)
             HaloButtons.react(this, null, { hapticsEnabled })
             setOnClickListener {
                 toggleGroup(pkg, open = false)
             }
         }
-        pill.addView(text(12f, Color.WHITE, true).apply { text = "Show less" })
-        pill.addView(icon(R.drawable.ic_chevron, Color.WHITE).apply { rotation = -90f }, LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginStart = dp(4) })
+        pill.addView(text(11.5f, Color.argb(235, 255, 255, 255), true).apply { text = "Show less" })
+        pill.addView(icon(R.drawable.ic_chevron, Color.argb(210, 255, 255, 255)).apply { rotation = -90f }, LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginStart = dp(4) })
         row.addView(pill)
         return row
     }
 
     /**
-     * Several notifications from one app: the newest as a full card, with
-     * one or two slimmer cards peeking out underneath and "+N more" — tap
-     * the stack to fan them out.
+     * Several notifications from one app: same transparent neutral glass card, with
+     * one or two clipped peeking glass layers underneath and "+N" — tap to fan out.
      */
     private fun stackedCard(pkg: String, group: List<PanelItem>): View {
-        // The cards behind are whole cards tucked under the front one, a
-        // little narrower and lower each, so just their rounded bottoms peek
-        // out (like a real pile). They used to be flat strips added below the
-        // card, which looked detached from it.
         val behind = minOf(group.size - 1, 2)
-        val box = PileLayout(context, behind, dp(7), dp(12))
+        val box = PileLayout(context, behind, dp(8), dp(12), dpf(20f))
         val front = panelCard(group.first(), pkg, inPile = true) as LinearLayout
-        // "+N more" goes in the header (where the arrow was), so the stack
-        // doesn't grow an extra row of empty space.
+        // Replace trailing chevron with a crisp neutral glass "+N" count badge beside the unread dot.
         val meta = front.getChildAt(0) as LinearLayout
         meta.removeViewAt(meta.childCount - 1)
-        meta.addView(text(11.5f, Color.WHITE, true).apply {
+        meta.addView(text(11f, Color.argb(235, 255, 255, 255), true).apply {
             text = "+${group.size - 1}"
             gravity = Gravity.CENTER
-            setPadding(dp(9), dp(3), dp(9), dp(3))
+            setPadding(dp(8), dp(2), dp(8), dp(2))
             background = GradientDrawable().apply {
-                setColor(Color.argb(46, 255, 255, 255))
-                cornerRadius = dpf(10f)
+                setColor(Color.argb(34, 255, 255, 255))
+                setStroke(dp(1), Color.argb(42, 255, 255, 255))
+                cornerRadius = dpf(12f)
             }
-        })
-        // Furthest card first (drawn underneath), then the nearer one, then the front.
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
+        // Furthest card first, then nearer card, then the front card (back cards clip out front).
         for (i in behind downTo 1) {
             box.addView(View(context).apply {
-                background = ShineDrawable(tint(Color.argb(if (i == 1) 225 else 175, 30, 30, 33), group.first().accent, 0.10f), dpf(24f), dpf(1f))
+                background = panelGlassBg(
+                    radiusDp = 20f,
+                    fillAlpha = if (i == 1) 82 else 56,
+                    strokeAlpha = if (i == 1) 34 else 24,
+                )
             })
         }
         front.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         box.addView(front)
-        // Tap anywhere on the stack to fan it out; swipe it away to clear them all.
         front.setOnClickListener { toggleGroup(pkg, open = true) }
         swipeToDismiss(front, box) { dir, vx -> dismissGroupAnimated(pkg, box, dir, vx) }
         box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         return box
     }
 
-    /** [base] with a little of [accent] mixed in, so each app's cards carry its colour. */
-    private fun tint(base: Int, accent: Int, f: Float): Int {
-        if (accent == 0) return base
-        fun ch(b: Int, a: Int) = (b + (a - b) * f).toInt().coerceIn(0, 255)
-        return Color.argb(Color.alpha(base), ch(Color.red(base), Color.red(accent)), ch(Color.green(base), Color.green(accent)), ch(Color.blue(base), Color.blue(accent)))
-    }
-
     /**
-     * One notification in the center. A calm dark card with a soft glow of
-     * the app's colour coming from behind its icon in the top corner (not a
-     * tint over everything), a slim header (icon, app, time), the message,
-     * and for chats a reply bar that looks like a real text field with a
-     * send button in the app's colour. Tap to open, swipe either way to
-     * clear; it squishes under your finger and springs back.
+     * One notification card in the center: clean transparent neutral glass letting the panel
+     * wallpaper or live video show through, thin hairline rim, 4dp grid geometry, clear
+     * title/body/metadata hierarchy, and app accent reserved strictly for the icon tile and unread dot.
      */
     private fun panelCard(item: PanelItem, pkg: String, inPile: Boolean = false): View {
         val raw = item.accent
@@ -8938,18 +8942,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val accent = if (hasAccent) raw else Colors.INK
         val cardView = SwipeCard(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(15), dp(12), dp(15), dp(13))
-            val glow = GradientDrawable().apply {
-                gradientType = GradientDrawable.RADIAL_GRADIENT
-                gradientRadius = dpf(190f)
-                setGradientCenter(0.08f, 0f)
-                colors = intArrayOf(
-                    Color.argb(if (hasAccent) 62 else 26, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                    Color.TRANSPARENT,
-                )
-                cornerRadius = dpf(24f)
-            }
-            background = android.graphics.drawable.LayerDrawable(arrayOf(ShineDrawable(Color.argb(236, 26, 26, 29), dpf(24f), if (glassStrength > 0.05f) dpf(1f) else 0f), glow))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            background = panelGlassBg(radiusDp = 20f, fillAlpha = 108, strokeAlpha = 44)
             setOnClickListener {
                 haptic()
                 panelOpen = false
@@ -8958,50 +8952,61 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             }
         }
         val meta = hRow()
-        meta.addView(roundImage(item.rich.appIcon, dpf(5f), Colors.GRAPHITE, R.drawable.ic_bell), LinearLayout.LayoutParams(dp(16), dp(16)))
-        meta.addView(spaced(text(12f, Color.argb(215, 255, 255, 255), true).apply { text = item.appName }, 7))
+        meta.addView(roundImage(item.rich.appIcon, dpf(4f), Colors.GRAPHITE, R.drawable.ic_bell), LinearLayout.LayoutParams(dp(16), dp(16)))
+        meta.addView(spaced(text(11.5f, Color.argb(158, 255, 255, 255), true).apply { text = item.appName }, 8))
         val ago = if (System.currentTimeMillis() - item.postTime < 60_000L) "now" else DateUtils.getRelativeTimeSpanString(item.postTime, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE)
-        meta.addView(spaced(text(11.5f, white55, false).apply { text = "·  $ago" }, 6), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        meta.addView(icon(R.drawable.ic_chevron, Color.argb(110, 255, 255, 255)), LinearLayout.LayoutParams(dp(14), dp(14)))
-        cardView.addView(meta)
-        cardView.addView(messageRow(item.rich, big = false), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(11) })
-        if (item.canReply) cardView.addView(replyBar(item, accent), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply { topMargin = dp(12) })
-        cardView.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
-        // In a pile, the pile itself is what gets swiped (set up by the pile).
-        if (!inPile) swipeToDismiss(cardView) { dir, vx -> dismissItemAnimated(pkg, item, cardView, dir, vx) }
-        return cardView
-    }
-
-    /**
-     * Looks like a text field: "Reply to <name>…" in a soft glass pill, with
-     * a round send button in the app's colour at the end. Tapping either
-     * opens the reply screen.
-     */
-    private fun replyBar(item: PanelItem, accent: Int): View {
-        val bar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), 0, dp(4), 0)
-            background = GradientDrawable().apply {
-                setColor(Color.argb(20, 255, 255, 255))
-                setStroke(dp(1), Color.argb(34, 255, 255, 255))
-                cornerRadius = dpf(19f)
-            }
-        }
-        val who = item.title.take(22)
-        bar.addView(text(13f, white55, false).apply { text = if (who.isNotBlank()) "Reply to $who…" else "Reply…" }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val light = Color.red(accent) * 0.3 + Color.green(accent) * 0.59 + Color.blue(accent) * 0.11 > 160
-        val send = ImageView(context).apply {
-            setImageResource(R.drawable.ic_send)
-            setColorFilter(if (light) Color.BLACK else Color.WHITE)
-            val pad = dp(7)
-            setPadding(pad, pad, pad, pad)
+        meta.addView(spaced(text(11.5f, Color.argb(128, 255, 255, 255), false).apply { text = "· $ago" }, 6), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        // Clean unread dot using the app accent as a small detail.
+        meta.addView(View(context).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(accent)
             }
+        }, LinearLayout.LayoutParams(dp(6), dp(6)))
+        meta.addView(icon(R.drawable.ic_chevron, Color.argb(104, 255, 255, 255)), LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginStart = dp(6) })
+        cardView.addView(meta)
+        cardView.addView(
+            messageRow(item.rich, big = false, panelGlass = true, accent = accent),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) },
+        )
+        if (item.canReply) {
+            cardView.addView(
+                replyBar(item),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)).apply { topMargin = dp(12) },
+            )
         }
-        bar.addView(send, LinearLayout.LayoutParams(dp(30), dp(30)))
+        cardView.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
+        if (!inPile) swipeToDismiss(cardView) { dir, vx -> dismissItemAnimated(pkg, item, cardView, dir, vx) }
+        return cardView
+    }
+
+    /** Neutral transparent glass reply bar matching the notification cards on a 4dp grid. */
+    private fun replyBar(item: PanelItem): View {
+        val bar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(4), 0)
+            background = panelGlassBg(radiusDp = 16f, fillAlpha = 56, strokeAlpha = 40)
+        }
+        val who = item.title.take(22)
+        bar.addView(
+            text(12.5f, Color.argb(150, 255, 255, 255), false).apply {
+                text = if (who.isNotBlank()) "Reply to $who…" else "Reply…"
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val send = ImageView(context).apply {
+            setImageResource(R.drawable.ic_send)
+            setColorFilter(Color.argb(235, 255, 255, 255))
+            val pad = dp(7)
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(34, 255, 255, 255))
+                setStroke(dp(1), Color.argb(46, 255, 255, 255))
+            }
+        }
+        bar.addView(send, LinearLayout.LayoutParams(dp(28), dp(28)))
         bar.setOnClickListener {
             haptic()
             bounce(send)
@@ -9850,69 +9855,26 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 }
 
 
-/**
- * A card with a Liquid Glass feel: its colour, a soft sheen across the top,
- * and a hairline rim that's bright top-left and faint elsewhere.
- */
-class ShineDrawable(private val fill: Int, private val radius: Float, private val stroke: Float) : Drawable() {
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val sheen = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = stroke
-    }
-    private val r = RectF()
-
-    override fun onBoundsChange(b: Rect) {
-        super.onBoundsChange(b)
-        sheen.shader = LinearGradient(0f, b.top.toFloat(), 0f, b.bottom.toFloat(),
-            intArrayOf(Color.argb(30, 255, 255, 255), Color.argb(8, 255, 255, 255), Color.argb(0, 255, 255, 255)),
-            floatArrayOf(0f, 0.3f, 0.6f), Shader.TileMode.CLAMP)
-        rim.shader = LinearGradient(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat(),
-            intArrayOf(Color.argb(120, 255, 255, 255), Color.argb(20, 255, 255, 255), Color.argb(45, 255, 255, 255)),
-            floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
-    }
-
-    override fun draw(c: Canvas) {
-        r.set(bounds)
-        // Squeezed almost flat (a card closing its gap): nothing, or it draws as a stray line.
-        if (r.height() < radius) return
-        p.color = fill
-        c.drawRoundRect(r, radius, radius, p)
-        // The new Liquid Glass light (Android 13+); the old sheen and rim otherwise.
-        if (GlassRim.draw(c, r, radius, minOf(radius * 0.75f, r.height() * 0.3f), 1f)) return
-        c.drawRoundRect(r, radius, radius, sheen)
-        r.inset(stroke / 2f, stroke / 2f)
-        c.drawRoundRect(r, radius - stroke / 2f, radius - stroke / 2f, rim)
-    }
-
-    override fun setAlpha(alpha: Int) {
-        p.alpha = alpha
-    }
-
-    override fun setColorFilter(cf: android.graphics.ColorFilter?) {}
-
-    @Deprecated("Deprecated in Java")
-    override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
-
-    override fun getOutline(outline: Outline) {
-        outline.setRoundRect(bounds, radius)
-    }
-}
-
 /** Marks the island's content holders (clipped to its live shape). */
 private const val SLOT_TAG = "island_slot"
 
 
 /**
- * A pile of notification cards: the last child is the front card; the
- * others are the cards behind it, each exactly as tall as the front one,
- * [inset] narrower per step and [step] lower, so only their rounded bottoms
- * peek out. Laid out by hand so the cards behind can never take more (or
- * less) room than the front card, whatever is measuring the list.
+ * A pile of transparent glass notification cards: the last child is the front card;
+ * back cards clip out the rounded shape directly in front of them so translucent glass
+ * never double-stacks opacity behind the front card.
  */
 @SuppressLint("ViewConstructor")
-class PileLayout(context: Context, private val behind: Int, private val step: Int, private val inset: Int) : ViewGroup(context) {
+class PileLayout(
+    context: Context,
+    private val behind: Int,
+    private val step: Int,
+    private val inset: Int,
+    private val cornerRadius: Float = 20f * context.resources.displayMetrics.density,
+) : ViewGroup(context) {
+    private val clipPath = android.graphics.Path()
+    private val clipRect = RectF()
+
     init {
         clipChildren = false
     }
@@ -9933,7 +9895,6 @@ class PileLayout(context: Context, private val behind: Int, private val step: In
                 MeasureSpec.makeMeasureSpec(fh, MeasureSpec.EXACTLY),
             )
         }
-        // Respects a fixed height (the gap closing after the pile is swiped away).
         setMeasuredDimension(w, resolveSize(fh + step * behind, heightMeasureSpec))
     }
 
@@ -9947,6 +9908,25 @@ class PileLayout(context: Context, private val behind: Int, private val step: In
             c.layout(x, y, x + c.measuredWidth, y + c.measuredHeight)
         }
         front.layout(0, 0, front.measuredWidth, front.measuredHeight)
+    }
+
+    override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
+        val idx = indexOfChild(child)
+        if (idx < 0 || idx >= childCount - 1) return super.drawChild(canvas, child, drawingTime)
+        val above = getChildAt(idx + 1)
+        clipRect.set(
+            above.left + above.translationX,
+            above.top + above.translationY,
+            above.right + above.translationX,
+            above.bottom + above.translationY,
+        )
+        clipPath.reset()
+        clipPath.addRoundRect(clipRect, cornerRadius, cornerRadius, android.graphics.Path.Direction.CW)
+        val save = canvas.save()
+        canvas.clipOutPath(clipPath)
+        val res = super.drawChild(canvas, child, drawingTime)
+        canvas.restoreToCount(save)
+        return res
     }
 }
 
