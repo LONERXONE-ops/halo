@@ -74,13 +74,16 @@ class NotificationActivity : Activity() {
     private var backdropAlpha = 0f
     private var backdropDimStrength = 0.45f
     private var currentImeBottom = 0
+    private var imeAnimating = false
+    private var stableBackdropViewportW = 0
+    private var stableBackdropViewportH = 0f
     private var activityStarted = false
     private var screenActive = true
     private var lowPower = false
     private var destroyed = false
     private var powerReceiverRegistered = false
-    private var thread: LinearLayout? = null
-    private var threadScroll: ScrollView? = null
+    private var thread: ThreadListLayout? = null
+    private var threadScroll: ThreadScrollView? = null
     private var closing = false
     private var root: FrameLayout? = null
     private var input: EditText? = null
@@ -241,6 +244,7 @@ class NotificationActivity : Activity() {
             }
             powerReceiverRegistered = false
         }
+        threadScroll?.cancelPending()
         releaseBackdrop()
         ui.removeCallbacksAndMessages(null)
         io.shutdownNow()
@@ -304,7 +308,7 @@ class NotificationActivity : Activity() {
             added++
         }
         if (added > 0) {
-            list.post { scroll.smoothScrollTo(0, list.height) }
+            scroll.scrollToNewest(smooth = true)
             if (haptics) window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
         }
     }
@@ -330,6 +334,8 @@ class NotificationActivity : Activity() {
         lastDateDayKey = -1L
         isGroupChat = false
         sendStatus = null
+        imeAnimating = false
+        threadScroll?.cancelPending()
         releaseBackdrop()
         setContentView(build(sbn, listener!!))
     }
@@ -582,11 +588,443 @@ class NotificationActivity : Activity() {
 
     private fun updateBackdropViewport(sheetW: Int, sheetH: Int) {
         if (sheetW <= 0 || sheetH <= 0) return
-        val visibleH = (sheetH - currentImeBottom).coerceAtLeast(dp(180)).toFloat()
+        // Never resize or rescale the wallpaper or video during keyboard animation or IME inset changes.
+        if (imeAnimating || (currentImeBottom > 0 && stableBackdropViewportH > 0f && stableBackdropViewportW == sheetW)) {
+            return
+        }
+        val minStableH = resources.displayMetrics.heightPixels * 0.62f
+        val targetH = if (stableBackdropViewportW == sheetW && stableBackdropViewportH > 0f) {
+            max(stableBackdropViewportH, sheetH.toFloat())
+        } else {
+            max(sheetH.toFloat(), minStableH)
+        }
+        if (stableBackdropViewportW == sheetW && kotlin.math.abs(stableBackdropViewportH - targetH) < 1f) {
+            return
+        }
+        stableBackdropViewportW = sheetW
+        stableBackdropViewportH = targetH
         val vw = sheetW.toFloat()
-        backdropVideo?.setViewport(vw * 0.5f, visibleH * 0.5f, vw, visibleH, 1f)
-        backdropStill?.setViewport(vw, visibleH)
-        backdropDim?.configure(visibleH, backdropDimStrength)
+        backdropVideo?.setViewport(vw * 0.5f, targetH * 0.5f, vw, targetH, 1f)
+        backdropStill?.setViewport(vw, targetH)
+        backdropDim?.configure(targetH, backdropDimStrength)
+    }
+
+    /**
+     * Thread list container that can cleanly hide a single top-straddling clipped child at rest
+     * during draw without fighting child.alpha arrival or lift animations.
+     */
+    private inner class ThreadListLayout(ctx: Context) : LinearLayout(ctx) {
+        var restClippedChild: View? = null
+        var restClippedAlpha: Float = 1f
+
+        init {
+            orientation = VERTICAL
+        }
+
+        override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
+            if (child === restClippedChild && restClippedAlpha < 0.99f) {
+                if (restClippedAlpha <= 0.01f) return false
+                val alphaByte = (restClippedAlpha * 255f).roundToInt().coerceIn(0, 255)
+                val save = canvas.saveLayerAlpha(
+                    child.left.toFloat(),
+                    child.top.toFloat(),
+                    child.right.toFloat(),
+                    child.bottom.toFloat(),
+                    alphaByte,
+                )
+                val res = super.drawChild(canvas, child, drawingTime)
+                canvas.restoreToCount(save)
+                return res
+            }
+            return super.drawChild(canvas, child, drawingTime)
+        }
+    }
+
+    /**
+     * Conversation ScrollView with strict overflow-only top/bottom fading edges, synchronous
+     * bottom pinning through keyboard animations (zero jump, never steals EditText focus),
+     * and clean top-edge settling so no message is left half clipped when scrolling stops.
+     */
+    private inner class ThreadScrollView(
+        ctx: Context,
+        private val listView: ThreadListLayout,
+    ) : ScrollView(ctx) {
+        var stickToBottom = true
+            private set
+        private var initialPinned = false
+        private var userTouching = false
+        private var scrollMoving = false
+        private var programmaticScroll = false
+        private var snapping = false
+        private var lastSettledY = -1
+        private var topFadeFactor = 0f
+        private var topFadeAnim: android.animation.ValueAnimator? = null
+        private var clipHideAnim: android.animation.ValueAnimator? = null
+
+        private val settleCheck = Runnable { onScrollSettleTick() }
+
+        init {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = false
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(22))
+            addView(listView)
+        }
+
+        fun maxScrollY(): Int {
+            val avail = (height - paddingTop - paddingBottom).coerceAtLeast(0)
+            return (listView.height - avail).coerceAtLeast(0)
+        }
+
+        override fun getTopFadingEdgeStrength(): Float {
+            val maxY = maxScrollY()
+            if (maxY <= 0 || scrollY <= 1) return 0f
+            val len = verticalFadingEdgeLength.coerceAtLeast(1)
+            val base = (scrollY.toFloat() / len).coerceIn(0f, 1f)
+            return base * topFadeFactor
+        }
+
+        override fun getBottomFadingEdgeStrength(): Float {
+            val maxY = maxScrollY()
+            if (maxY <= 0) return 0f
+            val rem = maxY - scrollY
+            if (rem <= 1) return 0f
+            val len = verticalFadingEdgeLength.coerceAtLeast(1)
+            return (rem.toFloat() / len).coerceIn(0f, 1f)
+        }
+
+        private fun animateTopFade(target: Float, instant: Boolean = false) {
+            val clamped = target.coerceIn(0f, 1f)
+            if (kotlin.math.abs(topFadeFactor - clamped) < 0.01f && topFadeAnim == null) return
+            topFadeAnim?.cancel()
+            topFadeAnim = null
+            val dur = if (instant) 0L else scaledMs(120L)
+            if (dur <= 0L) {
+                topFadeFactor = clamped
+                invalidate()
+                return
+            }
+            topFadeAnim = android.animation.ValueAnimator.ofFloat(topFadeFactor, clamped).apply {
+                duration = dur
+                interpolator = DecelerateInterpolator(1.5f)
+                addUpdateListener {
+                    topFadeFactor = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        private fun setRestClipped(targetView: View?, hide: Boolean, instant: Boolean = false) {
+            if (!hide || targetView == null) {
+                if (listView.restClippedChild == null) return
+                clipHideAnim?.cancel()
+                clipHideAnim = null
+                val dur = if (instant) 0L else scaledMs(100L)
+                if (dur <= 0L) {
+                    listView.restClippedAlpha = 1f
+                    listView.restClippedChild = null
+                    listView.invalidate()
+                    return
+                }
+                clipHideAnim = android.animation.ValueAnimator.ofFloat(listView.restClippedAlpha, 1f).apply {
+                    duration = dur
+                    interpolator = DecelerateInterpolator(1.4f)
+                    addUpdateListener {
+                        listView.restClippedAlpha = it.animatedValue as Float
+                        listView.invalidate()
+                    }
+                    addListener(object : android.animation.AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: android.animation.Animator) {
+                            if (listView.restClippedAlpha >= 0.99f) {
+                                listView.restClippedChild = null
+                                listView.invalidate()
+                            }
+                        }
+                    })
+                    start()
+                }
+                return
+            }
+            if (listView.restClippedChild === targetView && listView.restClippedAlpha <= 0.01f && clipHideAnim == null) {
+                return
+            }
+            clipHideAnim?.cancel()
+            clipHideAnim = null
+            if (listView.restClippedChild !== targetView) {
+                listView.restClippedChild = targetView
+                listView.restClippedAlpha = 1f
+            }
+            val dur = if (instant) 0L else scaledMs(130L)
+            if (dur <= 0L) {
+                listView.restClippedAlpha = 0f
+                listView.invalidate()
+                return
+            }
+            clipHideAnim = android.animation.ValueAnimator.ofFloat(listView.restClippedAlpha, 0f).apply {
+                duration = dur
+                interpolator = DecelerateInterpolator(1.4f)
+                addUpdateListener {
+                    listView.restClippedAlpha = it.animatedValue as Float
+                    listView.invalidate()
+                }
+                start()
+            }
+        }
+
+        private fun findStraddlingTopChild(): Pair<Int, View>? {
+            val y = scrollY
+            if (y <= 1) return null
+            for (i in 0 until listView.childCount) {
+                val c = listView.getChildAt(i)
+                if (c.visibility == View.GONE) continue
+                if (c.bottom <= y) continue
+                if (c.top < y && c.bottom > y) return i to c
+                break
+            }
+            return null
+        }
+
+        private fun applyRestClipState(instant: Boolean) {
+            val maxY = maxScrollY()
+            if (maxY <= 0 || scrollY <= 1) {
+                setRestClipped(null, hide = false, instant = instant)
+                animateTopFade(0f, instant = instant)
+                return
+            }
+            val straddling = findStraddlingTopChild()
+            if (straddling == null) {
+                setRestClipped(null, hide = false, instant = instant)
+                animateTopFade(0f, instant = instant)
+                return
+            }
+            val (idx, child) = straddling
+            val hiddenTop = scrollY - child.top
+            val isNewest = idx >= listView.childCount - 1
+            val hasFullBelow = child.bottom < scrollY + height - dp(24)
+            if (hiddenTop > dp(3) && !isNewest && hasFullBelow) {
+                setRestClipped(child, hide = true, instant = instant)
+                animateTopFade(0f, instant = instant)
+            } else {
+                setRestClipped(null, hide = false, instant = instant)
+                animateTopFade(if (hiddenTop > dp(3)) 1f else 0f, instant = instant)
+            }
+        }
+
+        private fun scheduleSettleCheck(delayMs: Long) {
+            removeCallbacks(settleCheck)
+            postDelayed(settleCheck, delayMs)
+        }
+
+        private fun onScrollSettleTick() {
+            if (userTouching || imeAnimating) return
+            val y = scrollY
+            if (y != lastSettledY) {
+                lastSettledY = y
+                scheduleSettleCheck(80L)
+                return
+            }
+            scrollMoving = false
+            val maxY = maxScrollY()
+            if (maxY <= 0 || y <= 1) {
+                snapping = false
+                setRestClipped(null, hide = false)
+                animateTopFade(0f)
+                return
+            }
+            if (y < maxY - dp(2)) {
+                val straddling = findStraddlingTopChild()
+                if (straddling != null && !snapping) {
+                    val (idx, child) = straddling
+                    val hiddenTop = y - child.top
+                    val visibleBot = child.bottom - y
+                    if (hiddenTop > dp(2) && visibleBot > dp(2)) {
+                        val nextChild = if (idx in 0 until listView.childCount - 1) listView.getChildAt(idx + 1) else null
+                        val targetY = if (visibleBot >= child.height * 0.5f || nextChild == null) {
+                            (child.top - listView.paddingTop).coerceAtLeast(0)
+                        } else {
+                            (nextChild.top - listView.paddingTop).coerceIn(0, maxY)
+                        }
+                        if (kotlin.math.abs(targetY - y) > dp(2)) {
+                            snapping = true
+                            programmaticScroll = true
+                            if (scaledMs(180L) <= 0L) {
+                                scrollTo(0, targetY)
+                            } else {
+                                smoothScrollTo(0, targetY)
+                            }
+                            programmaticScroll = false
+                            lastSettledY = targetY
+                            scheduleSettleCheck(220L)
+                            return
+                        }
+                    }
+                }
+                snapping = false
+                applyRestClipState(instant = false)
+            } else {
+                snapping = false
+                applyRestClipState(instant = false)
+            }
+        }
+
+        fun pinToBottomNow(instant: Boolean = true) {
+            stickToBottom = true
+            removeCallbacks(settleCheck)
+            scrollMoving = false
+            snapping = false
+            val maxY = maxScrollY()
+            if (scrollY != maxY) {
+                programmaticScroll = true
+                scrollTo(0, maxY)
+                programmaticScroll = false
+            }
+            applyRestClipState(instant = instant)
+        }
+
+        fun scrollToNewest(smooth: Boolean, forceStick: Boolean = false) {
+            if (!forceStick && !stickToBottom) return
+            stickToBottom = true
+            removeCallbacks(settleCheck)
+            snapping = false
+            setRestClipped(null, hide = false, instant = true)
+            post {
+                if (destroyed) return@post
+                val maxY = maxScrollY()
+                if (maxY <= 0) {
+                    pinToBottomNow(instant = true)
+                    return@post
+                }
+                if (!smooth || scaledMs(220L) <= 0L || kotlin.math.abs(maxY - scrollY) <= dp(2)) {
+                    pinToBottomNow(instant = false)
+                } else {
+                    animateTopFade(1f)
+                    scrollMoving = true
+                    programmaticScroll = true
+                    smoothScrollTo(0, maxY)
+                    programmaticScroll = false
+                    lastSettledY = scrollY
+                    scheduleSettleCheck(140L)
+                }
+            }
+        }
+
+        fun onImeAnimationEnded() {
+            if (stickToBottom) {
+                pinToBottomNow(instant = false)
+            } else {
+                val maxY = maxScrollY()
+                if (scrollY > maxY) {
+                    programmaticScroll = true
+                    scrollTo(0, maxY)
+                    programmaticScroll = false
+                }
+                applyRestClipState(instant = false)
+            }
+        }
+
+        fun cancelPending() {
+            removeCallbacks(settleCheck)
+            topFadeAnim?.cancel()
+            topFadeAnim = null
+            clipHideAnim?.cancel()
+            clipHideAnim = null
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            super.onLayout(changed, l, t, r, b)
+            val maxY = maxScrollY()
+            if (!initialPinned && height > 0) {
+                initialPinned = true
+                pinToBottomNow(instant = true)
+                return
+            }
+            if (stickToBottom) {
+                val moved = scrollY != maxY
+                if (moved) {
+                    programmaticScroll = true
+                    scrollTo(0, maxY)
+                    programmaticScroll = false
+                }
+                if (maxY <= 0) {
+                    setRestClipped(null, hide = false, instant = true)
+                    animateTopFade(0f, instant = true)
+                } else if (imeAnimating) {
+                    setRestClipped(null, hide = false, instant = true)
+                    animateTopFade(1f, instant = true)
+                } else if (!scrollMoving && !userTouching) {
+                    applyRestClipState(instant = !moved)
+                }
+            } else if (scrollY > maxY) {
+                programmaticScroll = true
+                scrollTo(0, maxY)
+                programmaticScroll = false
+                if (maxY <= 0) {
+                    setRestClipped(null, hide = false, instant = true)
+                    animateTopFade(0f, instant = true)
+                }
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (h != oldh && h > 0) {
+                val maxY = maxScrollY()
+                if (stickToBottom && scrollY != maxY) {
+                    programmaticScroll = true
+                    scrollTo(0, maxY)
+                    programmaticScroll = false
+                }
+                if (maxY <= 0) {
+                    setRestClipped(null, hide = false, instant = true)
+                    animateTopFade(0f, instant = true)
+                } else if (imeAnimating) {
+                    setRestClipped(null, hide = false, instant = true)
+                    animateTopFade(1f, instant = true)
+                }
+            }
+        }
+
+        @android.annotation.SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_MOVE -> {
+                    userTouching = true
+                    snapping = false
+                    removeCallbacks(settleCheck)
+                    if (maxScrollY() > 0) {
+                        setRestClipped(null, hide = false)
+                        if (scrollY > 1) animateTopFade(1f)
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    userTouching = false
+                    lastSettledY = scrollY
+                    scheduleSettleCheck(95L)
+                }
+            }
+            return super.onTouchEvent(ev)
+        }
+
+        override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+            super.onScrollChanged(l, t, oldl, oldt)
+            val maxY = maxScrollY()
+            if (!programmaticScroll && (userTouching || scrollMoving)) {
+                stickToBottom = (maxY <= 0) || (maxY - t <= dp(20))
+            }
+            if (maxY <= 0 || t <= 1) {
+                animateTopFade(0f, instant = true)
+                setRestClipped(null, hide = false, instant = true)
+            } else if (userTouching || scrollMoving) {
+                if (topFadeFactor < 0.99f) animateTopFade(1f)
+            }
+            if (!userTouching && !programmaticScroll && !imeAnimating) {
+                scrollMoving = true
+                lastSettledY = t
+                scheduleSettleCheck(95L)
+            }
+        }
     }
 
     private fun animateBackdropAlpha(target: Float, instant: Boolean = false) {
@@ -777,6 +1215,8 @@ class NotificationActivity : Activity() {
         backdropStill = null
         backdropDim = null
         backdropAlpha = 0f
+        stableBackdropViewportW = 0
+        stableBackdropViewportH = 0f
     }
 
     /** Group chats: each person's name gets its own colour, like WhatsApp. */
@@ -902,9 +1342,8 @@ class NotificationActivity : Activity() {
         anim += head
 
         // Conversation (or the full text). Takes whatever room is left and scrolls.
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(basePad, dp(8), basePad, dp(8))
+        val list = ThreadListLayout(this).apply {
+            setPadding(basePad, dp(6), basePad, dp(6))
         }
         thread = list
         val messages = messages(ex)
@@ -927,21 +1366,12 @@ class NotificationActivity : Activity() {
                 appendMessageToThread(list, Msg(null, "", null, null, time = sbn.postTime, mine = false), pic = it)
             }
         }
-        for (i in 0 until list.childCount) anim += list.getChildAt(i)
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            isFillViewport = false
-            // Messages fade out as they scroll under the top and bottom edges, never cut off.
-            isVerticalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(34))
-            addView(list)
-            // Grows/shrinks with the keyboard: always keep the newest message in view.
-            addOnLayoutChangeListener { v, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) (v as ScrollView).post { v.fullScroll(View.FOCUS_DOWN) } }
-        }
+        // Only stagger the newest visible messages so long 30-message threads never delay open.
+        val startStagger = (list.childCount - 6).coerceAtLeast(0)
+        for (i in startStagger until list.childCount) anim += list.getChildAt(i)
+        val scroll = ThreadScrollView(this, list)
         threadScroll = scroll
-        s.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(10) })
-        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        s.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { topMargin = dp(6) })
 
         // Reply box: photo · text · send.
         if (replyAction != null) {
@@ -1052,7 +1482,7 @@ class NotificationActivity : Activity() {
                         } else {
                             status.alpha = 1f
                         }
-                        scroll.post { scroll.smoothScrollTo(0, list.height) }
+                        scroll.scrollToNewest(smooth = true, forceStick = true)
                         // Delivered to the app: "Sent", with a crisp pop (no tilt).
                         ui.postDelayed({
                             if (sendStatus === status) {
@@ -1247,24 +1677,22 @@ class NotificationActivity : Activity() {
         root.addView(container, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
         // Room for the status bar on top; the navigation bar or keyboard below.
-        // The keyboard is followed frame by frame, so the chat rises with it.
+        // The keyboard is followed frame by frame, so the chat rises smoothly with it
+        // without resizing the wallpaper or video backdrop.
         var bars = 0
         var ime = 0
-        var animatingIme = false
         fun pad() {
             currentImeBottom = ime
             val nextPad = dp(14) + maxOf(bars, ime)
             if (s.paddingBottom != nextPad) {
                 s.setPadding(0, 0, 0, nextPad)
-            } else if (container.width > 0 && container.height > 0) {
-                updateBackdropViewport(container.width, container.height)
             }
         }
         root.setOnApplyWindowInsetsListener { _, insets ->
             val sb = insets.getInsets(WindowInsets.Type.systemBars())
-            root.setPadding(0, sb.top + dp(36), 0, 0)
+            root.setPadding(0, sb.top + dp(12), 0, 0)
             bars = sb.bottom
-            if (!animatingIme) {
+            if (!imeAnimating) {
                 ime = insets.getInsets(WindowInsets.Type.ime()).bottom
                 pad()
             }
@@ -1272,11 +1700,11 @@ class NotificationActivity : Activity() {
         }
         root.setWindowInsetsAnimationCallback(object : android.view.WindowInsetsAnimation.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
             override fun onPrepare(a: android.view.WindowInsetsAnimation) {
-                if (a.typeMask and WindowInsets.Type.ime() != 0) animatingIme = true
+                if (a.typeMask and WindowInsets.Type.ime() != 0) imeAnimating = true
             }
 
             override fun onProgress(insets: WindowInsets, running: MutableList<android.view.WindowInsetsAnimation>): WindowInsets {
-                if (animatingIme) {
+                if (imeAnimating) {
                     ime = insets.getInsets(WindowInsets.Type.ime()).bottom
                     pad()
                 }
@@ -1285,12 +1713,12 @@ class NotificationActivity : Activity() {
 
             override fun onEnd(a: android.view.WindowInsetsAnimation) {
                 if (a.typeMask and WindowInsets.Type.ime() != 0) {
-                    animatingIme = false
+                    imeAnimating = false
                     root.rootWindowInsets?.let {
                         ime = it.getInsets(WindowInsets.Type.ime()).bottom
                         pad()
                     }
-                    scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                    scroll.onImeAnimationEnded()
                 }
             }
         })
