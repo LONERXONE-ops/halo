@@ -307,6 +307,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (!active) {
             removeCallbacks(ticker)
             removeCallbacks(timerTick)
+            cancelPanelAnims()
             syncBubbleVideoLogger()
             Beat.ensure(context, false)
         } else {
@@ -1378,6 +1379,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         siphonTextAnim?.cancel()
         siphonTextAnim = null
         siphonFormatViews.clear()
+        cancelPanelAnims()
+        countText = null
+        heroCountText = null
+        clearAllBtn = null
+        panelEmptyView = null
+        panelList = null
+        panelScrollView = null
+        pendingPanelGroups.clear()
+        deferredPanelSlotH = -1
     }
 
     private fun refresh() {
@@ -1526,17 +1536,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      * its back (a new message came in, or one was cleared from Android's
      * shade): rebuild it quietly, keeping your place, so it's never stale.
      */
-    private fun panelStale(): Boolean {
-        if (mode != Mode.PANEL || clearing) return false
-        val shown = HashSet<String>()
-        for (g in panelGroups.values) for (it in g) shown += it.key
-        val now = host.panelItems().mapTo(HashSet()) { it.key }
-        // Ones you just cleared may take Android a moment to remove: they don't count.
-        goneKeys.retainAll(now)
-        now.removeAll(goneKeys)
-        return now != shown
-    }
-
     /** Notifications cleared from the center that Android hasn't removed yet. */
     private val goneKeys = HashSet<String>()
 
@@ -1640,10 +1639,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }
             }
         }
-        if (panelStale()) {
-            builtKey = ""
-            post { refresh() }
-            return
+        if (mode == Mode.PANEL) {
+            syncPanelInPlace()
         }
         when (val c = content) {
             is Content.Lock -> Unit
@@ -1921,50 +1918,106 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
     }
 
+    private data class PanelRowMeta(val kind: String, val pkg: String, val key: String)
+
+    private class PanelDismissAnim(
+        val list: LinearLayout,
+        val removing: List<View>,
+        val below: List<View>,
+        val shiftPx: Float,
+        val shiftSpring: Spring,
+        val flyView: View?,
+        val flyFromX: Float,
+        val flyToX: Float,
+        val flyFromAlpha: Float,
+        val flySpring: Spring,
+        val fadeExtra: List<View>,
+    )
+
     private var panelQuiet = false
     private var panelList: LinearLayout? = null
     private var panelGroups: LinkedHashMap<String, MutableList<PanelItem>> = LinkedHashMap()
+    /** Groups queued for lazy inflation as the user scrolls (prevents stalls with 30+ notifications). */
+    private val pendingPanelGroups = ArrayDeque<Pair<String, MutableList<PanelItem>>>()
+    /** Active shared-spring card dismissals (zero per-frame layout passes). */
+    private val activePanelDismisses = ArrayList<PanelDismissAnim>(4)
+    private val dismissingPanelViews = HashSet<View>()
+    private val panelShiftAccum = HashMap<View, Float>(24)
     /** Cards still sliding away after a fold; cleared if you tap again before they finish. */
     private val ghosts = ArrayList<View>()
     private var panelChromeH = 0
     private var panelRoom = 0
+    private var deferredPanelSlotH = -1
+    private var heroCountText: TextView? = null
+    private var clearAllBtn: TextView? = null
+    private var panelEmptyView: View? = null
+    private var clearAllRunnable: Runnable? = null
+
+    private fun rowMeta(v: View): PanelRowMeta? = v.tag as? PanelRowMeta
+
+    private fun cancelPanelAnims() {
+        clearAllRunnable?.let { removeCallbacks(it) }
+        clearAllRunnable = null
+        for (a in activePanelDismisses) {
+            for (v in a.below) v.translationY = 0f
+            for (v in a.removing) {
+                v.translationX = 0f
+                v.translationY = 0f
+                v.alpha = 1f
+            }
+        }
+        activePanelDismisses.clear()
+        dismissingPanelViews.clear()
+        panelShiftAccum.clear()
+        val list = panelList
+        for (g in ghosts) {
+            g.animate().cancel()
+            list?.overlay?.remove(g)
+        }
+        ghosts.clear()
+    }
 
     /** The views for one app's notifications: a stack, or a header and every card. */
     private fun groupViews(pkg: String, group: List<PanelItem>, open: Boolean): List<View> {
-        if (group.size == 1) return listOf(panelCard(group[0], pkg).apply { tag = "g:$pkg" })
-        if (!open) return listOf(stackedCard(pkg, group).apply { tag = "g:$pkg" })
-        val out = ArrayList<View>()
-        out += groupHeader(pkg, group).apply { tag = "gh:$pkg" }
+        if (group.size == 1) {
+            val item = group[0]
+            return listOf(panelCard(item, pkg).apply { tag = PanelRowMeta("g", pkg, item.key) })
+        }
+        if (!open) return listOf(stackedCard(pkg, group).apply { tag = PanelRowMeta("pile", pkg, "pile:$pkg") })
+        val out = ArrayList<View>(group.size + 1)
+        out += groupHeader(pkg, group).apply { tag = PanelRowMeta("gh", pkg, "gh:$pkg") }
         group.forEachIndexed { i, item ->
             out += panelCard(item, pkg).also { v ->
-                // One app's cards sit close together; different apps get a little more air.
                 (v.layoutParams as LinearLayout.LayoutParams).topMargin = dp(if (i == 0) 6 else 5)
-                v.tag = "gc:$pkg"
+                v.tag = PanelRowMeta("gc", pkg, item.key)
             }
         }
         return out
     }
 
-    private fun groupMembers(list: ViewGroup, pkg: String): List<View> =
-        (0 until list.childCount).map { list.getChildAt(it) }.filter { (it.tag as? String)?.substringAfter(':') == pkg }
+    private fun groupMembers(list: ViewGroup, pkg: String): List<View> {
+        val out = ArrayList<View>()
+        for (i in 0 until list.childCount) {
+            val v = list.getChildAt(i)
+            if (v !in dismissingPanelViews && rowMeta(v)?.pkg == pkg) out += v
+        }
+        return out
+    }
+
+    private fun viewSpanHeight(v: View): Int {
+        val mlp = v.layoutParams as? ViewGroup.MarginLayoutParams
+        val h = if (v.height > 0) v.height else v.measuredHeight
+        return (h + (mlp?.topMargin ?: 0) + (mlp?.bottomMargin ?: 0)).coerceAtLeast(0)
+    }
 
     /**
-     * Fan a stack out, or fold it back, right where it is (no rebuild).
-     *
-     * Open: the pile's front card stays exactly where it was and the cards
-     * behind it slide down out from under it one after another, with a
-     * springy settle; the header fades in above; everything below glides
-     * down to make room; the island grows with them.
-     *
-     * Fold: the cards slide back up under the first one and fade into the
-     * pile, which settles where the first card was; everything below glides
-     * up. Tapping again mid-way finishes the last move first, so it never
-     * leaves stray cards behind.
+     * Fan a stack out, or fold it back, right where it is (no rebuild, zero shake).
      */
     private fun toggleGroup(pkg: String, open: Boolean) {
         val list = panelList ?: return
         val group = panelGroups[pkg] ?: return
-        // Finish any fold still in flight.
+        if (clearing) return
+        if (activePanelDismisses.isNotEmpty()) commitAllPanelDismissesNow()
         for (g in ghosts) {
             g.animate().cancel()
             list.overlay.remove(g)
@@ -1975,11 +2028,9 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val idx = list.indexOfChild(old.first())
         haptic()
         for (i in 0 until list.childCount) list.getChildAt(i).animate().cancel()
-        // Before: where everything sits now (settled positions).
-        val before = HashMap<View, Int>()
+        val before = HashMap<View, Int>(list.childCount)
         for (i in 0 until list.childCount) list.getChildAt(i).let { before[it] = it.top }
-        // Where the stack's front card is (or the first card of the fan).
-        val firstCard = old.firstOrNull { (it.tag as? String)?.startsWith("gh:") != true } ?: old.first()
+        val firstCard = old.firstOrNull { rowMeta(it)?.kind != "gh" } ?: old.first()
         val frontTop = firstCard.top
         if (open) openGroups.add(pkg) else openGroups.remove(pkg)
         for (v in old) {
@@ -1990,21 +2041,23 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val fresh = groupViews(pkg, group, open && group.size > 1)
         fresh.forEachIndexed { i, v -> list.addView(v, idx + i) }
         val step = dpf(7f)
-        if (!open) {
-            // The old cards (but the first, which becomes the pile) slide up under it and fade.
-            var k = 0
+        val sc = animScale()
+        val doAnim = sc > 0f && !lowPower && screenActive
+        if (!open && doAnim) {
+            var kIdx = 0
             for (v in old) {
                 if (v === firstCard) continue
-                val header = (v.tag as? String)?.startsWith("gh:") == true
+                val header = rowMeta(v)?.kind == "gh"
                 list.overlay.add(v)
                 ghosts += v
                 val anim = if (header) {
-                    v.animate().alpha(0f).translationY(-dpf(6f)).setDuration(160L)
+                    v.animate().alpha(0f).translationY(-dpf(6f)).setDuration((150L * sc).toLong().coerceAtLeast(60L))
                 } else {
-                    k++
-                    v.animate().translationY((frontTop - v.top).toFloat() + step * min(k, 2))
-                        .alpha(0f).scaleX(0.94f).scaleY(0.94f)
-                        .setStartDelay(((k - 1) * 22L).coerceAtMost(110L)).setDuration(300L)
+                    kIdx++
+                    v.animate().translationY((frontTop - v.top).toFloat() + step * min(kIdx, 2))
+                        .alpha(0f)
+                        .setStartDelay((((kIdx - 1) * 20L) * sc).toLong().coerceAtMost(100L))
+                        .setDuration((260L * sc).toLong().coerceAtLeast(80L))
                         .setInterpolator(android.view.animation.PathInterpolator(0.3f, 0f, 0.2f, 1f))
                 }
                 anim.withEndAction {
@@ -2013,127 +2066,658 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 }.start()
             }
         }
-        // Keep the panel the same kind of thing so a later refresh doesn't rebuild it.
         builtKey = mode.name + "/" + contentKey(mode)
-        list.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
-            override fun onPreDraw(): Boolean {
-                list.viewTreeObserver.removeOnPreDrawListener(this)
-                val glide = android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)
-                val bouncy = android.view.animation.OvershootInterpolator(1.2f)
-                // Everything else glides from where it was.
-                for (i in 0 until list.childCount) {
-                    val v = list.getChildAt(i)
-                    if (v in fresh) continue
-                    val was = before[v] ?: continue
-                    val d = (was - v.top).toFloat()
-                    if (abs(d) < 1f) continue
-                    v.translationY = d
-                    v.animate().translationY(0f).setStartDelay(0L).setDuration(if (open) 420L else 380L).setInterpolator(glide).start()
-                }
-                var k = 0
-                for (v in fresh) {
-                    val header = (v.tag as? String)?.startsWith("gh:") == true
-                    if (header) {
-                        v.alpha = 0f
-                        v.translationY = dpf(8f)
-                        v.animate().alpha(1f).translationY(0f).setDuration(260L).setInterpolator(glide).start()
-                        continue
+        if (doAnim) {
+            list.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    list.viewTreeObserver.removeOnPreDrawListener(this)
+                    val glide = android.view.animation.PathInterpolator(0.2f, 0.9f, 0.25f, 1f)
+                    val bouncy = android.view.animation.OvershootInterpolator(1.1f)
+                    val dur = ((if (open) 380L else 340L) * sc).toLong().coerceAtLeast(90L)
+                    for (i in 0 until list.childCount) {
+                        val v = list.getChildAt(i)
+                        if (v in fresh) continue
+                        val was = before[v] ?: continue
+                        val dy = (was - v.top).toFloat()
+                        if (abs(dy) < 1f) continue
+                        v.translationY = dy
+                        v.animate().translationY(0f).setStartDelay(0L).setDuration(dur).setInterpolator(glide).start()
                     }
-                    // Starts where the pile's front card was (the ones behind, a little lower and smaller).
-                    v.translationY = (frontTop - v.top).toFloat() + if (open) step * min(k, 2) else 0f
-                    if (open && k > 0) {
-                        v.alpha = if (k <= 2) 0.85f else 0f
-                        v.scaleX = 0.94f
-                        v.scaleY = 0.94f
+                    var kIdx = 0
+                    for (v in fresh) {
+                        if (rowMeta(v)?.kind == "gh") {
+                            v.alpha = 0f
+                            v.translationY = dpf(6f)
+                            v.animate().alpha(1f).translationY(0f).setDuration((220L * sc).toLong().coerceAtLeast(70L)).setInterpolator(glide).start()
+                            continue
+                        }
+                        v.translationY = (frontTop - v.top).toFloat() + if (open) step * min(kIdx, 2) else 0f
+                        if (open && kIdx > 0) v.alpha = if (kIdx <= 2) 0.85f else 0f
+                        v.animate().translationY(0f).alpha(1f)
+                            .setStartDelay(if (open) (kIdx * 28L * sc).toLong() else 0L)
+                            .setDuration(((if (open) 420L else 340L) * sc).toLong().coerceAtLeast(90L))
+                            .setInterpolator(if (open) bouncy else glide).start()
+                        kIdx++
                     }
-                    v.animate().translationY(0f).alpha(1f).scaleX(1f).scaleY(1f)
-                        .setStartDelay(if (open) k * 32L else 0L).setDuration(if (open) 460L else 380L)
-                        .setInterpolator(if (open) bouncy else glide).start()
-                    k++
+                    return true
                 }
-                return true
-            }
-        })
-        resizePanel()
+            })
+        }
+        resizePanelSmooth()
     }
 
     /**
-     * One notification cleared from the center: it's gone from its group;
-     * an empty group disappears (with its header), and a group left with a
-     * single card turns back into a plain card.
+     * Dismisses one notification card without per-frame layout or full-list rebuild:
+     * flies the card sideways with zero rotation, slides cards below up on the shared spring,
+     * removes the view once at settle while resetting translations in the same frame.
      */
-    private fun dismissItem(pkg: String, item: PanelItem) {
-        forget(item.key)
-        val g = panelGroups[pkg] ?: return
-        g.removeAll { it.key == item.key }
+    private fun dismissItemAnimated(pkg: String, item: PanelItem, cardView: View, dir: Float, flingVx: Float) {
         val list = panelList ?: return
-        if (g.isEmpty()) {
+        if (clearing || cardView in dismissingPanelViews) return
+        forget(item.key)
+        val g = panelGroups[pkg]
+        g?.removeAll { it.key == item.key }
+        val extraRemoving = ArrayList<View>(1)
+        if (g == null || g.isEmpty()) {
             panelGroups.remove(pkg)
             openGroups.remove(pkg)
-            for (v in groupMembers(list, pkg)) collapse(v) {}
+            for (v in groupMembers(list, pkg)) {
+                if (v !== cardView) extraRemoving += v
+            }
         } else if (pkg in openGroups && g.size == 1) {
-            postDelayed({ toggleGroup(pkg, open = false) }, 190L)
+            openGroups.remove(pkg)
+            for (v in groupMembers(list, pkg)) {
+                val m = rowMeta(v) ?: continue
+                if (m.kind == "gh") {
+                    extraRemoving += v
+                } else if (v !== cardView && m.kind == "gc") {
+                    v.tag = PanelRowMeta("g", pkg, m.key)
+                }
+            }
+        } else if (pkg in openGroups) {
+            for (v in groupMembers(list, pkg)) {
+                if (rowMeta(v)?.kind == "gh") {
+                    v.findViewWithTag<TextView>("gh_count")?.text = g.size.toString()
+                }
+            }
         }
-        updateCount()
+        launchPanelDismiss(list, cardView, extraRemoving, dir, flingVx)
     }
 
-    /** A whole stack swiped away: every notification in it is cleared. */
-    private fun dismissGroup(pkg: String) {
+    /** Swipes an entire collapsed stack away on the shared spring without per-frame layout. */
+    private fun dismissGroupAnimated(pkg: String, pileView: View, dir: Float, flingVx: Float) {
+        val list = panelList ?: return
+        if (clearing || pileView in dismissingPanelViews) return
         val g = panelGroups.remove(pkg) ?: return
         openGroups.remove(pkg)
         for (item in g) forget(item.key)
-        updateCount()
+        launchPanelDismiss(list, pileView, emptyList(), dir, flingVx)
+    }
+
+    private fun launchPanelDismiss(list: LinearLayout, primary: View, extraHeaders: List<View>, dir: Float, flingVx: Float) {
+        val primaryIdx = list.indexOfChild(primary)
+        if (primaryIdx < 0) return
+
+        val allRemoving = ArrayList<View>(1 + extraHeaders.size)
+        allRemoving += primary
+        for (eh in extraHeaders) {
+            if (list.indexOfChild(eh) >= 0 && eh !in dismissingPanelViews) {
+                allRemoving += eh
+            }
+        }
+        for (v in allRemoving) {
+            dismissingPanelViews += v
+            v.isEnabled = false
+            v.animate().cancel()
+        }
+
+        updatePanelHeaderInPlace()
+        builtKey = mode.name + "/" + contentKey(mode)
+
+        val sc = animScale()
+        val canAnim = sc > 0f && !lowPower && screenActive && isAttachedToWindow
+        if (!canAnim) {
+            val scroll = panelScrollView
+            val oldY = scroll?.scrollY ?: 0
+            for (v in allRemoving) {
+                list.removeView(v)
+                dismissingPanelViews.remove(v)
+            }
+            preservePanelScroll(scroll, oldY)
+            afterPanelDismissesSettled()
+            return
+        }
+
+        // Compute remaining visual list height without forcing a layout pass mid-animation.
+        var curVisH = list.paddingTop + list.paddingBottom
+        for (i in 0 until list.childCount) {
+            val ch = list.getChildAt(i)
+            if (ch !in dismissingPanelViews) curVisH += viewSpanHeight(ch)
+        }
+        if (pendingPanelGroups.isEmpty()) {
+            val projectedH = if (panelGroups.isEmpty()) max(curVisH, dp(136)) else curVisH
+            resizePanelSmooth(targetListHeightPx = projectedH, deferSlotShrink = true)
+        }
+
+        val w = primary.width.coerceAtLeast(dp(200)).toFloat()
+        val flyFromX = primary.translationX
+        val flyToX = dir * w * 1.18f
+        val flyFromA = primary.alpha.coerceIn(0f, 1f)
+        val baseK = HaloTheme.STIFF * motionSpeed / (sc * sc)
+
+        val separateHeaders = extraHeaders.filter { eh ->
+            val idx = list.indexOfChild(eh)
+            idx >= 0 && idx != primaryIdx - 1
+        }
+        val adjacentHeaders = extraHeaders.filter { eh ->
+            val idx = list.indexOfChild(eh)
+            idx == primaryIdx - 1
+        }
+
+        for (eh in separateHeaders) {
+            val ehIdx = list.indexOfChild(eh)
+            val ehSpan = viewSpanHeight(eh).toFloat()
+            val belowEh = ArrayList<View>()
+            for (i in ehIdx + 1 until list.childCount) {
+                val c = list.getChildAt(i)
+                if (c !in allRemoving) belowEh += c
+            }
+            val sSpr = Spring(0f, 0.4f).apply { to(-ehSpan, baseK * 0.92f, 0.84f) }
+            val fSpr = Spring(0f, 0.004f).apply { to(1f, baseK * 1.5f, 0.94f) }
+            activePanelDismisses += PanelDismissAnim(
+                list = list,
+                removing = listOf(eh),
+                below = belowEh,
+                shiftPx = ehSpan,
+                shiftSpring = sSpr,
+                flyView = null,
+                flyFromX = 0f,
+                flyToX = 0f,
+                flyFromAlpha = 1f,
+                flySpring = fSpr,
+                fadeExtra = listOf(eh),
+            )
+        }
+
+        val mainRemoving = ArrayList<View>(1 + adjacentHeaders.size).apply {
+            addAll(adjacentHeaders)
+            add(primary)
+        }
+        val mainSpan = mainRemoving.sumOf { viewSpanHeight(it) }.toFloat()
+        val belowMain = ArrayList<View>()
+        for (i in primaryIdx + 1 until list.childCount) {
+            val c = list.getChildAt(i)
+            if (c !in allRemoving) belowMain += c
+        }
+        val shiftZeta = (0.78f + motionBounce * 0.35f).coerceIn(0.66f, 0.92f)
+        val shiftSpring = Spring(0f, 0.4f).apply { to(-mainSpan, baseK * 0.92f, shiftZeta) }
+        val flySpring = Spring(0f, 0.004f).apply {
+            val normV = (flingVx / w).coerceIn(0f, 14f)
+            if (normV > 0.5f) kick(normV)
+            to(1f, baseK * 1.55f, 0.94f)
+        }
+        activePanelDismisses += PanelDismissAnim(
+            list = list,
+            removing = mainRemoving,
+            below = belowMain,
+            shiftPx = mainSpan,
+            shiftSpring = shiftSpring,
+            flyView = primary,
+            flyFromX = flyFromX,
+            flyToX = flyToX,
+            flyFromAlpha = flyFromA,
+            flySpring = flySpring,
+            fadeExtra = adjacentHeaders,
+        )
+        startFrames()
+    }
+
+    /** Steps all active panel card dismissals inside the shared Choreographer frame loop. */
+    private fun stepPanelDismisses(dt: Float): Boolean {
+        if (activePanelDismisses.isEmpty()) return false
+        panelShiftAccum.clear()
+        var anyMoving = false
+        var anyFinished = false
+        for (i in 0 until activePanelDismisses.size) {
+            val a = activePanelDismisses[i]
+            val fMov = a.flySpring.step(dt)
+            val sMov = a.shiftSpring.step(dt)
+            val p = a.flySpring.value.coerceIn(0f, 1f)
+            a.flyView?.let { fv ->
+                fv.translationX = a.flyFromX + (a.flyToX - a.flyFromX) * p
+                fv.alpha = (a.flyFromAlpha * (1f - p)).coerceIn(0f, 1f)
+                fv.rotation = 0f
+            }
+            for (j in 0 until a.fadeExtra.size) {
+                a.fadeExtra[j].alpha = (1f - p).coerceIn(0f, 1f)
+            }
+            val dy = a.shiftSpring.value
+            for (j in 0 until a.below.size) {
+                val b = a.below[j]
+                if (b.parent === a.list) {
+                    panelShiftAccum[b] = (panelShiftAccum[b] ?: 0f) + dy
+                }
+            }
+            if (fMov || sMov) anyMoving = true else anyFinished = true
+        }
+        for ((v, ty) in panelShiftAccum) {
+            v.translationY = ty
+        }
+        if (anyFinished) {
+            commitFinishedPanelDismisses()
+        }
+        return anyMoving || activePanelDismisses.isNotEmpty()
+    }
+
+    /** Removes all finished dismissal views ONCE and resets translations in the exact same frame. */
+    private fun commitFinishedPanelDismisses() {
+        val list = panelList ?: run {
+            activePanelDismisses.clear()
+            dismissingPanelViews.clear()
+            return
+        }
+        val scroll = panelScrollView
+        val oldScrollY = scroll?.scrollY ?: 0
+        val finished = ArrayList<PanelDismissAnim>(2)
+        val it = activePanelDismisses.iterator()
+        while (it.hasNext()) {
+            val a = it.next()
+            if (a.flySpring.atRest && a.shiftSpring.atRest) {
+                finished += a
+                it.remove()
+            }
+        }
+        if (finished.isEmpty()) return
+
+        panelShiftAccum.clear()
+        for (a in activePanelDismisses) {
+            val dy = a.shiftSpring.value
+            for (b in a.below) {
+                if (b.parent === list) panelShiftAccum[b] = (panelShiftAccum[b] ?: 0f) + dy
+            }
+        }
+        for (a in finished) {
+            for (v in a.removing) {
+                list.removeView(v)
+                dismissingPanelViews.remove(v)
+            }
+            for (b in a.below) {
+                if (b.parent === list) {
+                    b.translationY = panelShiftAccum[b] ?: 0f
+                }
+            }
+        }
+        preservePanelScroll(scroll, oldScrollY)
+        if (activePanelDismisses.isEmpty()) {
+            afterPanelDismissesSettled()
+        }
+    }
+
+    private fun commitAllPanelDismissesNow() {
+        for (a in activePanelDismisses) {
+            a.flySpring.snap(1f)
+            a.shiftSpring.snap(-a.shiftPx)
+        }
+        commitFinishedPanelDismisses()
+    }
+
+    private fun preservePanelScroll(scroll: ScrollView?, oldY: Int) {
+        if (scroll == null || oldY <= 0) return
+        val list = panelList ?: return
+        scroll.post {
+            if (panelScrollView !== scroll) return@post
+            val maxY = (list.height - scroll.height).coerceAtLeast(0)
+            val clamped = oldY.coerceIn(0, maxY)
+            if (scroll.scrollY != clamped) scroll.scrollTo(0, clamped)
+        }
+    }
+
+    private fun afterPanelDismissesSettled() {
+        val list = panelList ?: return
+        val scroll = panelScrollView
+        if (pendingPanelGroups.isNotEmpty()) {
+            maybeLoadMorePanelGroups(scroll?.scrollY ?: 0, forceFill = true)
+        }
+        if (panelGroups.isEmpty() && pendingPanelGroups.isEmpty()) {
+            showPanelEmptyInPlace(list)
+        } else {
+            applyDeferredPanelSlotHeight()
+            resizePanelSmooth()
+        }
+        syncPanelInPlace()
+    }
+
+    private fun showPanelEmptyInPlace(list: LinearLayout) {
+        if (panelEmptyView != null && panelEmptyView?.parent === list) {
+            resizePanelSmooth()
+            return
+        }
+        val empty = panelEmptyState(compact = panelLandscapeCols).apply {
+            tag = PanelRowMeta("empty", "", "empty")
+        }
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(10)
+        }
+        list.addView(empty, lp)
+        panelEmptyView = empty
+        val sc = animScale()
+        if (sc > 0f && !lowPower && screenActive) {
+            empty.alpha = 0f
+            empty.translationY = dpf(10f)
+            empty.animate().alpha(1f).translationY(0f)
+                .setDuration((240L * sc).toLong().coerceAtLeast(80L))
+                .setInterpolator(DecelerateInterpolator(1.6f)).start()
+        }
+        applyDeferredPanelSlotHeight()
+        resizePanelSmooth()
     }
 
     /** The number next to "Notifications". */
     private var countText: TextView? = null
 
-    private fun updateCount() {
+    private fun updatePanelHeaderInPlace() {
         val n = panelGroups.values.sumOf { it.size }
-        countText?.text = n.toString()
-        if (n == 0) {
-            countText?.visibility = View.GONE
-            // The last one went: show "You're all caught up" once its card has slid away.
-            postDelayed({
-                if (mode == Mode.PANEL && panelGroups.isEmpty()) {
-                    builtKey = ""
-                    refresh()
-                }
-            }, 420L)
+        countText?.let { ct ->
+            ct.text = n.toString()
+            ct.visibility = if (n > 0) View.VISIBLE else View.GONE
         }
+        heroCountText?.text = if (panelLandscapeCols) {
+            when (n) {
+                0 -> "Caught up"
+                1 -> "1 alert"
+                else -> "$n alerts"
+            }
+        } else {
+            when (n) {
+                0 -> "Nothing new"
+                1 -> "1 notification"
+                else -> "$n notifications"
+            }
+        }
+        clearAllBtn?.let { btn ->
+            val wantShow = n > 1 && !clearing
+            val isShownNow = btn.visibility == View.VISIBLE && btn.alpha > 0.5f
+            if (wantShow && !isShownNow) {
+                btn.animate().cancel()
+                btn.visibility = View.VISIBLE
+                btn.isEnabled = true
+                val sc = animScale()
+                if (sc > 0f && !lowPower && screenActive) {
+                    btn.alpha = 0f
+                    btn.animate().alpha(1f).setDuration((180L * sc).toLong().coerceAtLeast(60L)).start()
+                } else {
+                    btn.alpha = 1f
+                }
+            } else if (!wantShow && btn.visibility == View.VISIBLE) {
+                btn.animate().cancel()
+                btn.isEnabled = false
+                val sc = animScale()
+                if (sc > 0f && !lowPower && screenActive) {
+                    btn.animate().alpha(0f).setDuration((140L * sc).toLong().coerceAtLeast(50L)).withEndAction {
+                        if (panelGroups.values.sumOf { it.size } <= 1 || clearing) {
+                            btn.visibility = View.GONE
+                        }
+                    }.start()
+                } else {
+                    btn.alpha = 0f
+                    btn.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    /**
+     * Reconciles external notification changes (new arrival or removal from Android's shade)
+     * in place by stable key without rebuilding the panel or losing scroll position.
+     */
+    private fun syncPanelInPlace() {
+        if (mode != Mode.PANEL || clearing || activePanelDismisses.isNotEmpty()) return
+        val list = panelList ?: return
+        val rawItems = host.panelItems()
+        val rawKeys = HashSet<String>(rawItems.size)
+        for (it in rawItems) rawKeys += it.key
+        goneKeys.retainAll(rawKeys)
+
+        val liveItems = rawItems.filter { it.key !in goneKeys }
+        val liveGroups = LinkedHashMap<String, MutableList<PanelItem>>()
+        for (it in liveItems) liveGroups.getOrPut(it.packageName) { ArrayList() }.add(it)
+
+        var changed = liveGroups.size != panelGroups.size
+        if (!changed) {
+            for ((pkg, newList) in liveGroups) {
+                val oldList = panelGroups[pkg]
+                if (oldList == null || oldList.size != newList.size) {
+                    changed = true
+                    break
+                }
+                for (i in newList.indices) {
+                    val a = newList[i]
+                    val b = oldList[i]
+                    if (a.key != b.key || a.postTime != b.postTime || a.rich.text != b.rich.text || a.rich.count != b.rich.count || a.title != b.title) {
+                        changed = true
+                        break
+                    }
+                }
+                if (changed) break
+            }
+        }
+        if (!changed) return
+
+        val scroll = panelScrollView
+        val oldScrollY = scroll?.scrollY ?: 0
+
+        val removedPkgs = panelGroups.keys.filter { it !in liveGroups }
+        for (pkg in removedPkgs) {
+            panelGroups.remove(pkg)
+            openGroups.remove(pkg)
+            for (v in groupMembers(list, pkg)) list.removeView(v)
+        }
+        pendingPanelGroups.removeAll { it.first !in liveGroups }
+
+        if (liveGroups.isNotEmpty() && panelEmptyView != null) {
+            list.removeView(panelEmptyView)
+            panelEmptyView = null
+        }
+
+        val pendingPkgs = pendingPanelGroups.mapTo(HashSet()) { it.first }
+        var insertAt = 0
+        for (i in 0 until list.childCount) {
+            if (rowMeta(list.getChildAt(i))?.kind == "mini") {
+                insertAt = i + 1
+                break
+            }
+        }
+
+        val newTopPkgs = ArrayList<String>()
+        for ((pkg, newList) in liveGroups) {
+            val oldList = panelGroups[pkg]
+            if (oldList == null) {
+                newTopPkgs += pkg
+            } else {
+                val sameGroup = oldList.size == newList.size && oldList.indices.all { i ->
+                    oldList[i].key == newList[i].key && oldList[i].postTime == newList[i].postTime &&
+                        oldList[i].rich.text == newList[i].rich.text && oldList[i].rich.count == newList[i].rich.count &&
+                        oldList[i].title == newList[i].title
+                }
+                if (!sameGroup && pkg !in pendingPkgs) {
+                    val existing = groupMembers(list, pkg)
+                    if (existing.isNotEmpty()) {
+                        val at = list.indexOfChild(existing.first())
+                        for (v in existing) list.removeView(v)
+                        if (newList.size <= 1) openGroups.remove(pkg)
+                        val replacement = groupViews(pkg, newList, pkg in openGroups && newList.size > 1)
+                        replacement.forEachIndexed { idx, v -> list.addView(v, at + idx) }
+                    }
+                }
+            }
+        }
+
+        for (pkg in newTopPkgs.asReversed()) {
+            val grp = liveGroups[pkg] ?: continue
+            val fresh = groupViews(pkg, grp, pkg in openGroups && grp.size > 1)
+            fresh.forEachIndexed { idx, v ->
+                list.addView(v, insertAt + idx)
+                val sc = animScale()
+                if (sc > 0f && !lowPower && screenActive) {
+                    v.alpha = 0f
+                    v.translationY = -dpf(8f)
+                    v.animate().alpha(1f).translationY(0f)
+                        .setDuration((220L * sc).toLong().coerceAtLeast(70L))
+                        .setInterpolator(DecelerateInterpolator(1.6f)).start()
+                }
+            }
+        }
+
+        if (pendingPanelGroups.isNotEmpty()) {
+            val updated = ArrayDeque<Pair<String, MutableList<PanelItem>>>()
+            for ((pkg, _) in pendingPanelGroups) {
+                liveGroups[pkg]?.let { updated.addLast(pkg to it) }
+            }
+            pendingPanelGroups.clear()
+            pendingPanelGroups.addAll(updated)
+        }
+
+        panelGroups = liveGroups
+        updatePanelHeaderInPlace()
+        if (panelGroups.isEmpty()) {
+            showPanelEmptyInPlace(list)
+        } else {
+            preservePanelScroll(scroll, oldScrollY)
+            resizePanelSmooth()
+        }
+        builtKey = mode.name + "/" + contentKey(mode)
+    }
+
+    /** Inflates the next lazy batch of notification groups as the user scrolls near the bottom. */
+    private fun maybeLoadMorePanelGroups(scrollY: Int, forceFill: Boolean = false) {
+        val list = panelList ?: return
+        val scroll = panelScrollView ?: return
+        if (pendingPanelGroups.isEmpty() || clearing) return
+        val viewH = if (scroll.height > 0) scroll.height else panelRoom
+        val listH = if (list.height > 0) list.height else list.measuredHeight
+        val nearBottom = listH - (scrollY + viewH) < dp(260)
+        val underFilled = listH < panelRoom
+        if (!forceFill && !nearBottom && !underFilled) return
+
+        var added = 0
+        while (pendingPanelGroups.isNotEmpty() && added < PANEL_LAZY_CHUNK) {
+            val (pkg, _) = pendingPanelGroups.removeFirst()
+            val live = panelGroups[pkg] ?: continue
+            if (live.isEmpty()) continue
+            if (groupMembers(list, pkg).isNotEmpty()) continue
+            for (v in groupViews(pkg, live, pkg in openGroups && live.size > 1)) {
+                list.addView(v)
+            }
+            added++
+        }
+        if (added > 0 && pendingPanelGroups.isNotEmpty()) {
+            scroll.post {
+                if (panelScrollView === scroll && list.height < panelRoom) {
+                    maybeLoadMorePanelGroups(scroll.scrollY, forceFill = false)
+                }
+            }
+        }
+    }
+
+    private fun applyDeferredPanelSlotHeight() {
+        val sh = deferredPanelSlotH
+        if (sh < 0 || mode != Mode.PANEL || panelLandscapeCols) {
+            deferredPanelSlotH = -1
+            return
+        }
+        deferredPanelSlotH = -1
+        val scroll = panelScrollView ?: return
+        val s = slot ?: return
+        val h = (panelChromeH + sh).toFloat()
+        val cy = cyFor(Mode.PANEL, h)
+        if (scroll.layoutParams.height != sh) {
+            scroll.layoutParams = scroll.layoutParams.apply { height = sh }
+        }
+        val slp = s.layoutParams as LayoutParams
+        val targetH = h.roundToInt()
+        val targetTop = (cy - h / 2f).roundToInt()
+        if (slp.height != targetH || slp.topMargin != targetTop) {
+            slp.height = targetH
+            slp.topMargin = targetTop
+            s.layoutParams = slp
+        }
+    }
+
+    /** Smoothly springs the panel height in place without resetting morphSpring or per-frame layout. */
+    private fun resizePanelSmooth(targetListHeightPx: Int? = null, deferSlotShrink: Boolean = false) {
+        if (mode != Mode.PANEL || panelLandscapeCols) return
+        val list = panelList ?: return
+        val scroll = panelScrollView ?: return
+        val s = slot ?: return
+        val w = expandedW(Mode.PANEL).roundToInt().toFloat()
+        val measuredListH = if (targetListHeightPx != null) {
+            targetListHeightPx
+        } else if (pendingPanelGroups.isNotEmpty()) {
+            panelRoom
+        } else {
+            list.measure(
+                MeasureSpec.makeMeasureSpec(w.toInt(), MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
+            )
+            list.measuredHeight
+        }
+        val sh = min(measuredListH, panelRoom).coerceAtLeast(dp(60))
+        val h = (panelChromeH + sh).toFloat()
+        if (abs(h - t(1)) < 1f) {
+            if (!deferSlotShrink) {
+                deferredPanelSlotH = sh
+                applyDeferredPanelSlotHeight()
+            }
+            return
+        }
+        val cy = cyFor(Mode.PANEL, h)
+        val r = min(dpf(if (geometry.isLandscape) 26f else 32f), h / 2f)
+        val growing = h > t(1)
+
+        if (growing || !deferSlotShrink) {
+            deferredPanelSlotH = -1
+            if (scroll.layoutParams.height != sh) {
+                scroll.layoutParams = scroll.layoutParams.apply { height = sh }
+            }
+            val slp = s.layoutParams as LayoutParams
+            val targetH = h.roundToInt()
+            val targetTop = (cy - h / 2f).roundToInt()
+            if (slp.height != targetH || slp.topMargin != targetTop) {
+                slp.height = targetH
+                slp.topMargin = targetTop
+                s.layoutParams = slp
+            }
+        } else {
+            deferredPanelSlotH = sh
+        }
+
+        val scale = animScale()
+        if (scale <= 0f || lowPower || !isAttachedToWindow) {
+            springs[1].snap(h)
+            springs[2].snap(r)
+            springs[6].snap(cy)
+            if (deferredPanelSlotH >= 0) applyDeferredPanelSlotHeight()
+            updateTouchArea()
+            updateClip()
+            invalidate()
+            return
+        }
+        val baseK = HaloTheme.STIFF * motionSpeed / (scale * scale)
+        val panelZeta = (0.76f + motionBounce * 0.3f).coerceIn(0.64f, 0.90f)
+        springs[1].to(h, baseK * 0.92f, panelZeta)
+        springs[2].to(r, baseK * 0.92f, panelZeta)
+        springs[6].to(cy, baseK * 0.92f, panelZeta)
+        updateTouchArea()
+        startFrames()
     }
 
     private var panelLandscapeCols = false
 
-    /** The list changed size: the island grows or shrinks to fit (up to its limit), smoothly. */
-    private fun resizePanel() {
-        if (mode != Mode.PANEL) return
-        if (panelLandscapeCols) return
-        val list = panelList ?: return
-        val scroll = panelScrollView ?: return
-        val s = slot ?: return
-        val w = expandedW(Mode.PANEL)
-        list.measure(MeasureSpec.makeMeasureSpec(w.toInt(), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-        val sh = min(list.measuredHeight, panelRoom)
-        val h = (panelChromeH + sh).toFloat()
-        if (abs(h - t(1)) < 1f) return
-        scroll.layoutParams = scroll.layoutParams.apply { height = sh }
-        val cy = cyFor(Mode.PANEL, h)
-        val growing = h > t(1)
-        // Growing: the content is laid out at the new size first and revealed as the shape opens.
-        s.layoutParams = (s.layoutParams as LayoutParams).apply {
-            height = h.toInt()
-            topMargin = (cy - h / 2f).toInt()
-        }
-        val r = min(dpf(if (geometry.isLandscape) 26f else 32f), h / 2f)
-        animateTo(w, h, r, 1f, glassStrength, if (lowPower) 0f else 1f, 1f, cy, grow = growing)
-    }
-
     private var savedPanelY = 0
     private companion object {
-        /** Groups built right away when the panel opens; the rest stream in smoothly in small chunks. */
-        const val FIRST_GROUPS = 4
-        const val PANEL_CHUNK_GROUPS = 4
+        /** Groups built right away when the panel opens; the rest load lazily as you scroll. */
+        const val FIRST_GROUPS = 5
+        const val PANEL_LAZY_CHUNK = 4
     }
     private var panelScrollView: ScrollView? = null
 
@@ -2607,6 +3191,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
 
         for (s in springs) if (s.step(dt)) moving = true
         if (morphSpring.step(dt)) moving = true
+        if (stepPanelDismisses(dt)) moving = true
 
         // Liquid split bubble milestones driven directly on the shared spring (no separate timers).
         val activeB = activeBubble()
@@ -2644,7 +3229,13 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             applyMorphContent(mp, mpc)
         }
         slot?.let { s ->
-            s.translationY = v(6) - t(6)
+            if (mode == Mode.PANEL && !contentMorphActive) {
+                val sTop = if (s.height > 1) s.top.toFloat()
+                else (s.layoutParams as? LayoutParams)?.topMargin?.toFloat() ?: (t(6) - t(1) / 2f)
+                s.translationY = (v(6) - v(1) / 2f) - sTop
+            } else {
+                s.translationY = v(6) - t(6)
+            }
             val sCx = if (s.width > 1) s.left + s.width / 2f
             else (s.layoutParams as? LayoutParams)?.let { it.leftMargin + it.width / 2f }
                 ?: clampCx(t(10), t(0), forTarget = true)
@@ -2690,6 +3281,8 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             bubblePressed = false
             springs[14].snap(1f)
         }
+        if (activePanelDismisses.isNotEmpty()) commitAllPanelDismissesNow()
+        applyDeferredPanelSlotHeight()
         slot?.let { s ->
             s.alpha = 1f
             s.scaleX = 1f
@@ -3505,7 +4098,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
     private fun computeLiquid() {
         val w = v(0)
         val h = v(1)
-        if (w < 1f || h < 1f || animScale() <= 0f) {
+        if (w < 1f || h < 1f || animScale() <= 0f || (mode == Mode.PANEL && !contentMorphActive && abs(t(0) - w) < dpf(2f))) {
             lqW = 1f; lqH = 1f; bowTop = 0f; bowBottom = 0f; bowSide = 0f
             return
         }
@@ -7596,6 +8189,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             clockText = clock
             clockRow.addView(clock)
             clockRow.addView(text(11f, white70, true).apply {
+                heroCountText = this
                 text = when (items.size) {
                     0 -> "Caught up"
                     1 -> "1 alert"
@@ -7742,26 +8336,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 setPadding(dp(12), dp(14), dp(18), dp(6))
             }
             header.addView(text(14f, Color.WHITE, true).apply { text = "Notifications" })
-            if (items.isNotEmpty()) {
-                header.addView(text(10.5f, Color.WHITE, true).apply {
-                    countText = this
-                    text = items.size.toString()
-                    gravity = Gravity.CENTER
-                    setPadding(dp(6), dp(2), dp(6), dp(2))
-                    background = HaloButtons.background(BtnStyle.CLEAR, dpf(9f))
-                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(7) })
-            }
+            header.addView(text(10.5f, Color.WHITE, true).apply {
+                countText = this
+                text = items.size.toString()
+                visibility = if (items.isNotEmpty()) View.VISIBLE else View.GONE
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = HaloButtons.background(BtnStyle.CLEAR, dpf(9f))
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(7) })
             header.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-            if (items.size > 1) {
-                header.addView(text(11.5f, Color.WHITE, true).apply {
-                    text = "Clear all"
-                    gravity = Gravity.CENTER
-                    setPadding(dp(10), dp(4), dp(10), dp(4))
-                    background = HaloButtons.background(BtnStyle.CLEAR, dpf(13f))
-                    HaloButtons.react(this, BtnStyle.CLEAR, { hapticsEnabled })
-                    setOnClickListener { listRef?.let { clearAllCards(it) } }
-                })
-            }
+            header.addView(text(11.5f, Color.WHITE, true).apply {
+                clearAllBtn = this
+                text = "Clear all"
+                visibility = if (items.size > 1) View.VISIBLE else View.GONE
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                background = HaloButtons.background(BtnStyle.CLEAR, dpf(13f))
+                HaloButtons.react(this, BtnStyle.CLEAR, { hapticsEnabled })
+                setOnClickListener { listRef?.let { clearAllCards(it) } }
+            })
             rightCol.addView(header)
 
             val list = EdgeFadeLayout(context).apply {
@@ -7769,17 +8362,23 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 setPadding(dp(10), dp(4), dp(12), dp(10))
             }
             listRef = list
-            IslandStore.music?.let { list.addView(miniPlayer(it)) }
+            IslandStore.music?.let {
+                list.addView(miniPlayer(it).apply { tag = PanelRowMeta("mini", "", "mini") })
+            }
+            panelEmptyView = null
             if (items.isEmpty()) {
+                val empty = panelEmptyState(compact = true).apply { tag = PanelRowMeta("empty", "", "empty") }
+                panelEmptyView = empty
                 list.addView(
-                    panelEmptyState(compact = true),
+                    empty,
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         topMargin = dp(10)
                     },
                 )
             }
             val groups = LinkedHashMap<String, MutableList<PanelItem>>()
-            ghosts.clear()
+            cancelPanelAnims()
+            pendingPanelGroups.clear()
             for (item in items) groups.getOrPut(item.packageName) { ArrayList() }.add(item)
             panelGroups = groups
             panelList = list
@@ -7787,15 +8386,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             val now = entries.take(FIRST_GROUPS)
             val later = entries.drop(FIRST_GROUPS)
             for ((pkg, group) in now) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
-            if (later.isNotEmpty()) {
-                val chunks = later.chunked(PANEL_CHUNK_GROUPS)
-                chunks.forEachIndexed { ci, chunk ->
-                    postDelayed({
-                        if (panelList !== list) return@postDelayed
-                        for ((pkg, group) in chunk) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
-                    }, 300L + ci * 48L)
-                }
-            }
+            for ((pkg, group) in later) pendingPanelGroups.addLast(pkg to group)
 
             header.measure(MeasureSpec.makeMeasureSpec(rightW, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
             val rightScrollH = (contentH - header.measuredHeight).coerceAtLeast(dp(100))
@@ -7805,9 +8396,15 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 isFillViewport = true
                 isVerticalFadingEdgeEnabled = true
                 setFadingEdgeLength(dp(28))
+                setOnScrollChangeListener { _, _, scrollY, _, _ ->
+                    maybeLoadMorePanelGroups(scrollY)
+                }
                 addView(list)
             }
             panelScrollView = scroll
+            if (pendingPanelGroups.isNotEmpty()) {
+                scroll.post { if (panelScrollView === scroll) maybeLoadMorePanelGroups(scroll.scrollY) }
+            }
             if (panelQuiet) {
                 val y = savedPanelY
                 scroll.post { scroll.scrollTo(0, y) }
@@ -7854,6 +8451,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         clockText = clock
         hero.addView(clock)
         hero.addView(text(13f, white55, false).apply {
+            heroCountText = this
             text = when (items.size) {
                 0 -> "Nothing new"
                 1 -> "1 notification"
@@ -7934,26 +8532,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             setPadding(dp(20), dp(14), dp(14), dp(2))
         }
         header.addView(text(15f, Color.WHITE, true).apply { text = "Notifications" })
-        if (items.isNotEmpty()) {
-            header.addView(text(11f, Color.WHITE, true).apply {
-                countText = this
-                text = items.size.toString()
-                gravity = Gravity.CENTER
-                setPadding(dp(7), dp(2), dp(7), dp(2))
-                background = HaloButtons.background(BtnStyle.CLEAR, dpf(9f))
-            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
-        }
+        header.addView(text(11f, Color.WHITE, true).apply {
+            countText = this
+            text = items.size.toString()
+            visibility = if (items.isNotEmpty()) View.VISIBLE else View.GONE
+            gravity = Gravity.CENTER
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = HaloButtons.background(BtnStyle.CLEAR, dpf(9f))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
         header.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-        if (items.size > 1) {
-            header.addView(text(12.5f, Color.WHITE, true).apply {
-                text = "Clear all"
-                gravity = Gravity.CENTER
-                setPadding(dp(13), dp(6), dp(13), dp(6))
-                background = HaloButtons.background(BtnStyle.CLEAR, dpf(15f))
-                HaloButtons.react(this, BtnStyle.CLEAR, { hapticsEnabled })
-                setOnClickListener { listRef?.let { clearAllCards(it) } }
-            })
-        }
+        header.addView(text(12.5f, Color.WHITE, true).apply {
+            clearAllBtn = this
+            text = "Clear all"
+            visibility = if (items.size > 1) View.VISIBLE else View.GONE
+            gravity = Gravity.CENTER
+            setPadding(dp(13), dp(6), dp(13), dp(6))
+            background = HaloButtons.background(BtnStyle.CLEAR, dpf(15f))
+            HaloButtons.react(this, BtnStyle.CLEAR, { hapticsEnabled })
+            setOnClickListener { listRef?.let { clearAllCards(it) } }
+        })
         col.addView(header)
 
         // Cards fade out at the sides as you swipe them away, instead of being cut off by the island's edge.
@@ -7962,21 +8559,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             setPadding(dp(12), dp(4), dp(12), dp(14))
         }
         listRef = list
-        IslandStore.music?.let { list.addView(miniPlayer(it)) }
+        IslandStore.music?.let {
+            list.addView(miniPlayer(it).apply { tag = PanelRowMeta("mini", "", "mini") })
+        }
+        panelEmptyView = null
         if (items.isEmpty()) {
+            val empty = panelEmptyState(compact = false).apply { tag = PanelRowMeta("empty", "", "empty") }
+            panelEmptyView = empty
             list.addView(
-                panelEmptyState(compact = false),
+                empty,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(10)
                 },
             )
         }
-        // Grouped by app, newest app first. One notification from an app is
-        // a plain card; more stack up behind it with "+N" until you tap to fan
-        // them out. Only the first few groups are built straight away so the
-        // panel opens without a hitch; the rest are added a moment later.
+        // Grouped by app, newest app first. Inflate only the initial viewport groups right away;
+        // remaining groups load lazily as the user scrolls so 30+ notifications open without stalling.
         val groups = LinkedHashMap<String, MutableList<PanelItem>>()
-        ghosts.clear()
+        cancelPanelAnims()
+        pendingPanelGroups.clear()
         for (item in items) groups.getOrPut(item.packageName) { ArrayList() }.add(item)
         panelGroups = groups
         panelList = list
@@ -7984,27 +8585,25 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val now = entries.take(FIRST_GROUPS)
         val later = entries.drop(FIRST_GROUPS)
         for ((pkg, group) in now) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
-        if (later.isNotEmpty()) {
-            val chunks = later.chunked(PANEL_CHUNK_GROUPS)
-            chunks.forEachIndexed { ci, chunk ->
-                postDelayed({
-                    if (panelList !== list) return@postDelayed
-                    for ((pkg, group) in chunk) for (v in groupViews(pkg, group, pkg in openGroups)) list.addView(v)
-                    if (ci == chunks.lastIndex) resizePanel()
-                }, 320L + ci * 48L)
+        for ((pkg, group) in later) pendingPanelGroups.addLast(pkg to group)
+
+        val sc = animScale()
+        if (!panelQuiet && sc > 0f && !lowPower && screenActive) {
+            var idx = 0
+            for (i in 0 until list.childCount) {
+                val v = list.getChildAt(i)
+                val kind = rowMeta(v)?.kind
+                if (kind == "g" || kind == "pile" || kind == "gc") {
+                    if (idx >= 6) break
+                    v.alpha = 0f
+                    v.translationY = dpf(16f)
+                    v.animate().alpha(1f).translationY(0f)
+                        .setStartDelay((65L + idx * 34L).coerceAtMost(240L))
+                        .setDuration((340L * sc).toLong().coerceAtLeast(90L))
+                        .setInterpolator(DecelerateInterpolator(1.8f)).start()
+                    idx++
+                }
             }
-        }
-        val cards = (0 until list.childCount).map { list.getChildAt(it) }.filter { (it.tag as? String)?.let { t -> t.startsWith("g:") || t.startsWith("gc:") } == true }
-        // In: the cards rise into place one after another (only when the panel opens).
-        if (!panelQuiet) cards.take(8).forEachIndexed { i, v ->
-            // Each card drips in: tall and thin as it rises, a squash as it lands.
-            v.alpha = 0f
-            v.translationY = dpf(28f)
-            v.pivotY = 0f
-            v.scaleX = 0.9f
-            v.scaleY = 1.16f
-            v.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setStartDelay(80L + i * 42L).setDuration(500L)
-                .setInterpolator(android.view.animation.OvershootInterpolator(2.4f)).start()
         }
         list.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
         col.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
@@ -8013,9 +8612,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             isFillViewport = true
-            // Cards fade out as they scroll under the top (and bottom) instead of being cut off.
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(30))
+            setOnScrollChangeListener { _, _, scrollY, _, _ ->
+                maybeLoadMorePanelGroups(scrollY)
+            }
             addView(list)
         }
         panelScrollView = scroll
@@ -8025,7 +8626,11 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         }
         panelChromeH = col.measuredHeight
         panelRoom = max(room, dp(90))
-        col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, min(list.measuredHeight, panelRoom)))
+        val initScrollH = if (pendingPanelGroups.isNotEmpty()) panelRoom else min(list.measuredHeight, panelRoom)
+        if (pendingPanelGroups.isNotEmpty()) {
+            scroll.post { if (panelScrollView === scroll) maybeLoadMorePanelGroups(scroll.scrollY) }
+        }
+        col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, initScrollH))
         // A handle at the bottom: swipe up anywhere (or tap it) to put the center away.
         col.addView(FrameLayout(context).apply {
             setPadding(0, dp(2), 0, dp(10))
@@ -8085,22 +8690,66 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         return cardBox
     }
 
-    /** Clear all: every card sweeps off to the right, one after another, then the center closes. */
+    /** Clear all: visible cards cascade smoothly off from top to bottom (no tilt, no squash), then close. */
     private fun clearAllCards(list: LinearLayout) {
         if (clearing) return
         clearing = true
         haptic()
-        val cards = (0 until list.childCount).map { list.getChildAt(it) }.filter { (it.tag as? String)?.startsWith("g") == true }
-        cards.forEachIndexed { i, v ->
-            v.animate().translationX(v.width.toFloat() * 1.1f).alpha(0f).scaleY(0.9f)
-                .setStartDelay(i.coerceAtMost(8) * 40L).setDuration(220L)
-                .setInterpolator(android.view.animation.AccelerateInterpolator(1.4f)).start()
+        cancelPanelAnims()
+        for (g in panelGroups.values) for (item in g) goneKeys += item.key
+        panelGroups.clear()
+        pendingPanelGroups.clear()
+        openGroups.clear()
+        updatePanelHeaderInPlace()
+
+        val scroll = panelScrollView
+        val viewTop = scroll?.scrollY ?: 0
+        val viewBot = viewTop + (scroll?.height?.takeIf { it > 0 } ?: panelRoom)
+        val visibleCards = ArrayList<View>()
+        val offscreenCards = ArrayList<View>()
+        for (i in 0 until list.childCount) {
+            val v = list.getChildAt(i)
+            val kind = rowMeta(v)?.kind
+            if (kind == "g" || kind == "pile" || kind == "gh" || kind == "gc") {
+                if (v.bottom >= viewTop && v.top <= viewBot) visibleCards += v else offscreenCards += v
+            }
         }
-        postDelayed({
+        val sc = animScale()
+        val canAnim = sc > 0f && !lowPower && screenActive && visibleCards.isNotEmpty()
+        if (!canAnim) {
+            for (v in visibleCards) list.removeView(v)
+            for (v in offscreenCards) list.removeView(v)
             host.clearAll()
             clearing = false
             closePanel()
-        }, 220L + cards.size.coerceAtMost(8) * 40L)
+            return
+        }
+        for (v in offscreenCards) v.alpha = 0f
+        val dur = (200L * sc).toLong().coerceIn(80L, 260L)
+        val stepDelay = (36L * sc).toLong().coerceIn(16L, 48L)
+        val interp = android.view.animation.AccelerateInterpolator(1.35f)
+        visibleCards.forEachIndexed { i, v ->
+            v.animate().cancel()
+            v.isEnabled = false
+            v.rotation = 0f
+            val dist = v.width.coerceAtLeast(dp(220)).toFloat() * 1.15f
+            v.animate()
+                .translationX(dist)
+                .alpha(0f)
+                .setStartDelay((i * stepDelay).coerceAtMost(260L))
+                .setDuration(dur)
+                .setInterpolator(interp)
+                .start()
+        }
+        val totalMs = dur + ((visibleCards.size - 1).coerceAtLeast(0) * stepDelay).coerceAtMost(260L) + 30L
+        val done = Runnable {
+            clearAllRunnable = null
+            host.clearAll()
+            clearing = false
+            closePanel()
+        }
+        clearAllRunnable = done
+        postDelayed(done, totalMs)
     }
 
     /**
@@ -8206,7 +8855,10 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         val row = hRow().apply { setPadding(dp(6), dp(12), dp(2), dp(2)) }
         row.addView(roundImage(group.first().rich.appIcon, dpf(5f), Colors.GRAPHITE, R.drawable.ic_bell), LinearLayout.LayoutParams(dp(18), dp(18)))
         row.addView(spaced(text(13.5f, Color.WHITE, true).apply { text = group.first().appName }, 8))
-        row.addView(spaced(text(12f, white55, true).apply { text = group.size.toString() }, 6), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(spaced(text(12f, white55, true).apply {
+            tag = "gh_count"
+            text = group.size.toString()
+        }, 6), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val pill = hRow().apply {
             setPadding(dp(11), dp(5), dp(9), dp(5))
             background = GradientDrawable().apply {
@@ -8260,7 +8912,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         box.addView(front)
         // Tap anywhere on the stack to fan it out; swipe it away to clear them all.
         front.setOnClickListener { toggleGroup(pkg, open = true) }
-        swipeToDismiss(front, box) { dismissGroup(pkg) }
+        swipeToDismiss(front, box) { dir, vx -> dismissGroupAnimated(pkg, box, dir, vx) }
         box.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         return box
     }
@@ -8316,7 +8968,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         if (item.canReply) cardView.addView(replyBar(item, accent), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38)).apply { topMargin = dp(12) })
         cardView.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) }
         // In a pile, the pile itself is what gets swiped (set up by the pile).
-        if (!inPile) swipeToDismiss(cardView) { dismissItem(pkg, item) }
+        if (!inPile) swipeToDismiss(cardView) { dir, vx -> dismissItemAnimated(pkg, item, cardView, dir, vx) }
         return cardView
     }
 
@@ -8375,7 +9027,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
      * as soon as it's clearly sideways), while a tap still opens it and an
      * up-and-down drag still scrolls the list.
      */
-    private fun swipeToDismiss(view: View, move: View = view, onDismiss: () -> Unit) {
+    private fun swipeToDismiss(view: View, move: View = view, onDismiss: (dir: Float, flingVx: Float) -> Unit) {
         val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
         var downX = 0f
         var downY = 0f
@@ -8383,76 +9035,86 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         var tracker: android.view.VelocityTracker? = null
         val handle: (MotionEvent, Boolean) -> Boolean = { e, direct ->
             val v = view
-            if (e.actionMasked != MotionEvent.ACTION_DOWN) tracker?.addMovement(e)
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX
-                    downY = e.rawY
-                    dragging = false
-                    if (direct) v.isPressed = true
-                    move.animate().cancel()
-                    // A touch during the entrance shouldn't freeze it half-faded.
-                    move.alpha = 1f
-                    move.translationY = 0f
-                    move.animate().scaleX(0.975f).scaleY(0.975f).setDuration(110L).setInterpolator(DecelerateInterpolator()).start()
-                    tracker?.recycle()
-                    tracker = android.view.VelocityTracker.obtain().also { it.addMovement(e) }
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = e.rawX - downX
-                    val dy = e.rawY - downY
-                    // Sideways wins early (a little sideways is enough), up and down scrolls.
-                    if (!dragging && abs(dx) > slop * 0.6f && abs(dx) > abs(dy) * 0.9f) {
-                        dragging = true
+            if (move in dismissingPanelViews || clearing) {
+                false
+            } else {
+                if (e.actionMasked != MotionEvent.ACTION_DOWN) tracker?.addMovement(e)
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = e.rawX
+                        downY = e.rawY
+                        dragging = false
+                        if (direct) v.isPressed = true
+                        // Never overwrite translationY here: card may be gliding up smoothly from a prior swipe.
+                        move.animate().cancel()
+                        move.alpha = 1f
+                        move.rotation = 0f
+                        tracker?.recycle()
+                        tracker = android.view.VelocityTracker.obtain().also { it.addMovement(e) }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = e.rawX - downX
+                        val dy = e.rawY - downY
+                        if (!dragging && abs(dx) > slop * 0.6f && abs(dx) > abs(dy) * 0.9f) {
+                            dragging = true
+                            v.isPressed = false
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        if (dragging) {
+                            move.translationX = dx
+                            move.alpha = (1f - abs(dx) / v.width.coerceAtLeast(1) * 0.85f).coerceIn(0.15f, 1f)
+                            move.rotation = 0f
+                        } else if (abs(dy) > slop) {
+                            v.isPressed = false
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
                         v.isPressed = false
-                        move.animate().scaleX(1f).scaleY(1f).setDuration(160L).start()
-                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        val dx = e.rawX - downX
+                        tracker?.computeCurrentVelocity(1000)
+                        val vx = tracker?.xVelocity ?: 0f
+                        tracker?.recycle()
+                        tracker = null
+                        val flick = abs(vx) > 600f && Math.signum(vx) == Math.signum(dx)
+                        if (dragging && (abs(dx) > v.width * 0.22f || flick)) {
+                            haptic()
+                            val dir = if ((if (flick) vx else dx) > 0f) 1f else -1f
+                            onDismiss(dir, abs(vx))
+                        } else if (dragging) {
+                            val sc = animScale()
+                            if (sc > 0f && !lowPower) {
+                                move.animate().translationX(0f).alpha(1f).rotation(0f)
+                                    .setDuration((360L * sc).toLong().coerceAtLeast(90L))
+                                    .setInterpolator(android.view.animation.OvershootInterpolator(1.6f)).start()
+                            } else {
+                                move.translationX = 0f
+                                move.alpha = 1f
+                                move.rotation = 0f
+                            }
+                        } else {
+                            if (direct && abs(e.rawY - downY) < slop && abs(dx) < slop) v.performClick()
+                        }
+                        dragging = false
                     }
-                    if (dragging) {
-                        move.translationX = dx
-                        move.alpha = (1f - abs(dx) / v.width.coerceAtLeast(1) * 0.8f).coerceIn(0.2f, 1f)
-                        move.rotation = dx / v.width.coerceAtLeast(1) * 2.5f
-                    } else if (abs(dy) > slop) {
+                    MotionEvent.ACTION_CANCEL -> {
                         v.isPressed = false
+                        val sc = animScale()
+                        if (sc > 0f && !lowPower) {
+                            move.animate().translationX(0f).alpha(1f).rotation(0f)
+                                .setDuration((320L * sc).toLong().coerceAtLeast(80L))
+                                .setInterpolator(android.view.animation.OvershootInterpolator(1.6f)).start()
+                        } else {
+                            move.translationX = 0f
+                            move.alpha = 1f
+                            move.rotation = 0f
+                        }
+                        dragging = false
+                        tracker?.recycle()
+                        tracker = null
                     }
                 }
-                MotionEvent.ACTION_UP -> {
-                    v.isPressed = false
-                    val dx = e.rawX - downX
-                    tracker?.computeCurrentVelocity(1000)
-                    val vx = tracker?.xVelocity ?: 0f
-                    tracker?.recycle()
-                    tracker = null
-                    val flick = abs(vx) > 600f && Math.signum(vx) == Math.signum(dx)
-                    if (dragging && (abs(dx) > v.width * 0.2f || flick)) {
-                        haptic()
-                        val dir = if ((if (flick) vx else dx) > 0) 1f else -1f
-                        val left = v.width - abs(dx)
-                        val ms = (if (flick) (left / abs(vx) * 1000f) else 140f).toLong().coerceIn(90L, 170L)
-                        move.animate().translationX(dir * v.width * 1.1f).alpha(0f).setDuration(ms)
-                            .setInterpolator(android.view.animation.DecelerateInterpolator(1.2f))
-                            .withEndAction { collapse(move, onDismiss) }.start()
-                    } else if (dragging) {
-                        move.animate().translationX(0f).alpha(1f).rotation(0f).scaleX(1f).scaleY(1f).setDuration(420L)
-                            .setInterpolator(android.view.animation.OvershootInterpolator(1.8f)).start()
-                    } else {
-                        move.animate().scaleX(1f).scaleY(1f).setDuration(360L)
-                            .setInterpolator(android.view.animation.OvershootInterpolator(3f)).start()
-                        // A tap on the card itself opens it (a tap on a button inside is that button's).
-                        if (direct && abs(e.rawY - downY) < slop && abs(dx) < slop) v.performClick()
-                    }
-                    dragging = false
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    v.isPressed = false
-                    move.animate().translationX(0f).alpha(1f).rotation(0f).scaleX(1f).scaleY(1f).setDuration(360L)
-                        .setInterpolator(android.view.animation.OvershootInterpolator(1.8f)).start()
-                    dragging = false
-                    tracker?.recycle()
-                    tracker = null
-                }
+                dragging
             }
-            dragging
         }
         if (view is SwipeCard) {
             view.swipe = handle
@@ -8461,34 +9123,6 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
                 handle(e, true)
                 true
             }
-        }
-    }
-
-    /** Closes the gap a dismissed card leaves, then removes it. */
-    private fun collapse(v: View, then: () -> Unit) {
-        val h = v.height
-        val lp = v.layoutParams
-        val mlp = lp as? ViewGroup.MarginLayoutParams
-        val top = mlp?.topMargin ?: 0
-        val bottom = mlp?.bottomMargin ?: 0
-        then()
-        android.animation.ValueAnimator.ofFloat(1f, 0f).apply {
-            duration = 150L
-            interpolator = DecelerateInterpolator(1.6f)
-            addUpdateListener {
-                val f = it.animatedValue as Float
-                lp.height = (h * f).toInt().coerceAtLeast(0)
-                mlp?.topMargin = (top * f).toInt()
-                mlp?.bottomMargin = (bottom * f).toInt()
-                v.layoutParams = lp
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(a: android.animation.Animator) {
-                    (v.parent as? ViewGroup)?.removeView(v)
-                    resizePanel()
-                }
-            })
-            start()
         }
     }
 
@@ -9200,6 +9834,7 @@ class IslandView(context: Context, private val host: Host) : FrameLayout(context
         animating = false
         removeCallbacks(ticker)
         removeCallbacks(timerTick)
+        cancelPanelAnims()
         bubbleVideoLogging = false
         removeCallbacks(bubbleVideoLogTick)
         islandAnim?.stop()
