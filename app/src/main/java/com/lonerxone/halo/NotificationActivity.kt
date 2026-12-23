@@ -54,10 +54,13 @@ import kotlin.math.roundToInt
 class NotificationActivity : Activity() {
 
     private val cardColor = Color.rgb(14, 15, 18)
-    private val glassFill = Color.argb(150, 30, 30, 34)
-    private val bubbleColor = Color.argb(215, 34, 34, 38)
-    private val text1 = Color.rgb(245, 245, 247)
-    private val text2 = Color.rgb(170, 170, 178)
+    private val incomingBubbleColor = Color.argb(112, 14, 15, 18)
+    private val outgoingBubbleColor = Color.argb(156, 42, 46, 56)
+    private val glassInputColor = Color.argb(96, 14, 15, 18)
+    private val glassBarColor = Color.argb(116, 14, 15, 18)
+    private val text1 = Color.argb(248, 255, 255, 255)
+    private val text2 = Color.argb(166, 255, 255, 255)
+    private val textQuiet = Color.argb(136, 255, 255, 255)
 
     private var sheet: View? = null
     private var sheetContainer: SheetContainer? = null
@@ -88,18 +91,40 @@ class NotificationActivity : Activity() {
     private val sentTexts = HashSet<String>()
     /** "Sending… / Sent" under your newest message. */
     private var sendStatus: TextView? = null
+    /** Rendered thread entries in chronological order so grouping & corners update in place. */
+    private val threadEntries = ArrayList<ThreadEntry>()
+    private var lastDateDayKey: Long = -1L
+    private var isGroupChat: Boolean = false
+
+    private enum class GroupPos { SOLO, FIRST, MIDDLE, LAST }
+
+    private class ThreadEntry(
+        val msg: Msg,
+        val dayKey: Long,
+        val wrap: LinearLayout,
+        val box: LinearLayout,
+        val timeView: TextView?,
+        var groupPos: GroupPos,
+    )
 
     /**
      * Who, when and what. Not the photo's link: apps hand out a fresh link to
      * the same photo every time they update the notification, which made one
      * photo look like a new message each time.
      */
-    private fun sig(m: Msg) = (m.sender ?: "") + "\u0000" + m.time + "\u0000" + m.text + "\u0000" + (if (m.uri != null) "photo" else "")
+    private fun sig(m: Msg) = (m.sender ?: "") + "\u0000" + m.mine + "\u0000" + m.time + "\u0000" + m.text + "\u0000" + (if (m.uri != null) "photo" else "")
     private val io = java.util.concurrent.Executors.newFixedThreadPool(2)
     private val ui = Handler(Looper.getMainLooper())
 
-    /** One line of a conversation: who, what, and a photo if it has one. */
-    class Msg(val sender: String?, val text: CharSequence, val uri: android.net.Uri?, val mime: String?, val time: Long = 0L)
+    /** One line of a conversation: who, what, whether you sent it, and a photo if it has one. */
+    class Msg(
+        val sender: String?,
+        val text: CharSequence,
+        val uri: android.net.Uri?,
+        val mime: String?,
+        val time: Long = 0L,
+        val mine: Boolean = false,
+    )
 
     /** Springy ease: overshoots a touch and settles (1 - e^-kt cos wt). */
     private class Springy(bounce: Float = 0.4f) : android.view.animation.Interpolator {
@@ -231,8 +256,10 @@ class NotificationActivity : Activity() {
         current = sbn
         val list = thread ?: return
         val scroll = threadScroll ?: return
-        val incoming = messages(sbn.notification.extras ?: Bundle())
+        val ex = sbn.notification.extras ?: Bundle()
+        val incoming = messages(ex)
         if (incoming.isEmpty()) return
+        if (!isGroupChat && detectGroupChat(ex, incoming)) isGroupChat = true
         val left = HashMap<String, Int>()
         for (k in shownSigs) left[k] = (left[k] ?: 0) + 1
         var added = 0
@@ -245,27 +272,40 @@ class NotificationActivity : Activity() {
             }
             shownSigs += k
             // Your own reply coming back: already on screen.
-            if (m.text.toString().trim() in sentTexts) continue
-            val b = bubble(m, mine = false)
-            list.addView(b)
-            // A new message blows up from its tail (bottom left), with a little spring.
-            b.alpha = 0f
-            b.translationY = dpf(18f)
-            b.scaleX = 0.55f
-            b.scaleY = 0.55f
-            b.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-                override fun onLayoutChange(v: View, l: Int, t: Int, rr: Int, bb: Int, ol: Int, ot: Int, orr: Int, ob: Int) {
-                    v.removeOnLayoutChangeListener(this)
-                    v.pivotX = dpf(8f)
-                    v.pivotY = (bb - t).toFloat()
-                }
-            })
-            b.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setStartDelay(60L + added * 70L).setDuration(420L).setInterpolator(Springy(0.5f)).withLayer().start()
+            if (m.mine || m.text.toString().trim() in sentTexts) continue
+            val entry = appendMessageToThread(list, m, pic = null)
+            val b = entry.wrap
+            val popDur = scaledMs(320L)
+            if (popDur > 0L) {
+                b.animate().cancel()
+                b.alpha = 0f
+                b.translationY = dpf(14f)
+                b.scaleX = 0.86f
+                b.scaleY = 0.86f
+                b.rotation = 0f
+                b.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                    override fun onLayoutChange(v: View, l: Int, t: Int, rr: Int, bb: Int, ol: Int, ot: Int, orr: Int, ob: Int) {
+                        v.removeOnLayoutChangeListener(this)
+                        v.pivotX = dpf(8f)
+                        v.pivotY = (bb - t).toFloat()
+                    }
+                })
+                b.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setStartDelay(scaledMs(40L + added * 55L))
+                    .setDuration(popDur)
+                    .setInterpolator(Springy(0.45f))
+                    .withLayer()
+                    .start()
+            }
             added++
         }
         if (added > 0) {
             list.post { scroll.smoothScrollTo(0, list.height) }
-            window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            if (haptics) window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
         }
     }
 
@@ -286,6 +326,10 @@ class NotificationActivity : Activity() {
         current = sbn
         shownSigs.clear()
         sentTexts.clear()
+        threadEntries.clear()
+        lastDateDayKey = -1L
+        isGroupChat = false
+        sendStatus = null
         releaseBackdrop()
         setContentView(build(sbn, listener!!))
     }
@@ -297,16 +341,16 @@ class NotificationActivity : Activity() {
         if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 
-    private fun pill(color: Int, radius: Float, stroke: Boolean = true) = GradientDrawable().apply {
+    private fun pill(color: Int, radius: Float, stroke: Boolean = true, strokeAlpha: Int = 44) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = radius
-        if (stroke) setStroke(dp(1), Color.argb(30, 255, 255, 255))
+        if (stroke) setStroke(dp(1), Color.argb(strokeAlpha, 255, 255, 255))
     }
 
-    private fun circle(color: Int, stroke: Boolean = true) = GradientDrawable().apply {
+    private fun circle(color: Int, stroke: Boolean = true, strokeAlpha: Int = 48) = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
         setColor(color)
-        if (stroke) setStroke(dp(1), Color.argb(30, 255, 255, 255))
+        if (stroke) setStroke(dp(1), Color.argb(strokeAlpha, 255, 255, 255))
     }
 
     /**
@@ -319,12 +363,26 @@ class NotificationActivity : Activity() {
         var dx = 0f
         var dy = 0f
         val press = Runnable {
-            animate().scaleX(0.88f).scaleY(0.88f).setDuration(90L).setInterpolator(DecelerateInterpolator(1.6f)).start()
+            val dur = scaledMs(90L)
+            animate().cancel()
+            if (dur <= 0L) {
+                scaleX = 0.90f
+                scaleY = 0.90f
+            } else {
+                animate().scaleX(0.88f).scaleY(0.88f).setDuration(dur).setInterpolator(DecelerateInterpolator(1.6f)).start()
+            }
             if (haptics) performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
         }
         fun release(v: View) {
             v.removeCallbacks(press)
-            v.animate().scaleX(1f).scaleY(1f).setDuration(420L).setInterpolator(android.view.animation.OvershootInterpolator(3.4f)).start()
+            v.animate().cancel()
+            val dur = scaledMs(380L)
+            if (dur <= 0L) {
+                v.scaleX = 1f
+                v.scaleY = 1f
+            } else {
+                v.animate().scaleX(1f).scaleY(1f).setDuration(dur).setInterpolator(android.view.animation.OvershootInterpolator(3.0f)).start()
+            }
         }
         setOnTouchListener { v, e ->
             when (e.actionMasked) {
@@ -846,23 +904,28 @@ class NotificationActivity : Activity() {
         // Conversation (or the full text). Takes whatever room is left and scrolls.
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(basePad, dp(8), basePad, dp(6))
+            setPadding(basePad, dp(8), basePad, dp(8))
         }
         thread = list
         val messages = messages(ex)
+        isGroupChat = detectGroupChat(ex, messages)
         if (messages.isEmpty()) {
             val body = ex.getCharSequence(Notification.EXTRA_BIG_TEXT)
                 ?: ex.getCharSequence(Notification.EXTRA_TEXT)
                 ?: ""
             // Posts with a picture (X, Instagram, news…): the picture sits in the bubble.
             val big = picture(ex)
-            if (body.isNotBlank() || big != null) list.addView(bubble(Msg(null, body, null, null), mine = false, pic = big))
+            if (body.isNotBlank() || big != null) {
+                appendMessageToThread(list, Msg(null, body, null, null, time = sbn.postTime, mine = false), pic = big)
+            }
         } else {
             for (m in messages) {
-                list.addView(bubble(m, mine = false))
+                appendMessageToThread(list, m, pic = null)
                 shownSigs += sig(m)
             }
-            picture(ex)?.let { list.addView(bubble(Msg(null, "", null, null), mine = false, pic = it)) }
+            picture(ex)?.let {
+                appendMessageToThread(list, Msg(null, "", null, null, time = sbn.postTime, mine = false), pic = it)
+            }
         }
         for (i in 0 until list.childCount) anim += list.getChildAt(i)
         val scroll = ScrollView(this).apply {
@@ -888,27 +951,27 @@ class NotificationActivity : Activity() {
             }
             val input = EditText(this).apply {
                 hint = "Message"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setTextColor(text1)
-                setHintTextColor(text2)
+                setHintTextColor(textQuiet)
                 maxLines = 5
-                minHeight = dp(46)
+                minHeight = dp(44)
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 imeOptions = EditorInfo.IME_ACTION_SEND
-                background = pill(glassFill, dpf(23f))
-                setPadding(dp(18), dp(12), dp(18), dp(12))
+                background = pill(glassInputColor, dpf(20f), stroke = true, strokeAlpha = 48)
+                setPadding(dp(16), dp(10), dp(16), dp(10))
             }
             val send = ImageView(this).apply {
                 setImageResource(R.drawable.ic_send)
-                setColorFilter(Color.BLACK)
-                val pad = dp(12)
+                setColorFilter(Color.argb(245, 255, 255, 255))
+                val pad = dp(11)
                 setPadding(pad, pad, pad, pad)
-                background = circle(Colors.INK, stroke = false)
+                background = circle(outgoingBubbleColor, stroke = true, strokeAlpha = 68)
                 contentDescription = "Send"
                 pressy()
                 alpha = 0.45f
-                scaleX = 0.86f
-                scaleY = 0.86f
+                scaleX = 0.88f
+                scaleY = 0.88f
             }
             this.input = input
             // The send button wakes up when there's something to send.
@@ -920,7 +983,21 @@ class NotificationActivity : Activity() {
                     val now = !e.isNullOrBlank()
                     if (now == on) return
                     on = now
-                    send.animate().alpha(if (now) 1f else 0.45f).scaleX(if (now) 1f else 0.86f).scaleY(if (now) 1f else 0.86f).setDuration(320L).setInterpolator(Springy(0.6f)).start()
+                    send.animate().cancel()
+                    val dur = scaledMs(280L)
+                    if (dur <= 0L) {
+                        send.alpha = if (now) 1f else 0.45f
+                        send.scaleX = if (now) 1f else 0.88f
+                        send.scaleY = if (now) 1f else 0.88f
+                    } else {
+                        send.animate()
+                            .alpha(if (now) 1f else 0.45f)
+                            .scaleX(if (now) 1f else 0.88f)
+                            .scaleY(if (now) 1f else 0.88f)
+                            .setDuration(dur)
+                            .setInterpolator(Springy(0.55f))
+                            .start()
+                    }
                 }
             })
             val doSend = {
@@ -929,10 +1006,11 @@ class NotificationActivity : Activity() {
                     val latest = current?.notification?.let { HaloNotificationListener.replyActionOf(it) } ?: replyAction
                     if (sendReply(latest, typed)) {
                         sentTexts += typed
-                        val mine = bubble(Msg(null, typed, null, null), mine = true)
                         sendStatus?.let { old -> list.removeView(old) }
-                        list.addView(mine)
-                        val status = label("Sending…", 11.5f, text2, false).apply {
+                        val sentMsg = Msg(null, typed, null, null, time = System.currentTimeMillis(), mine = true)
+                        val sentEntry = appendMessageToThread(list, sentMsg, pic = null)
+                        val mine = sentEntry.wrap
+                        val status = label("Sending…", 11f, textQuiet, false).apply {
                             gravity = Gravity.END
                             setPadding(0, dp(3), dp(6), 0)
                             alpha = 0f
@@ -940,45 +1018,81 @@ class NotificationActivity : Activity() {
                         sendStatus = status
                         list.addView(status, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                         input.setText("")
-                        // Your message lifts off the reply box and flies up into
-                        // the chat, growing from its tail (bottom right).
-                        mine.alpha = 0f
-                        mine.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-                            override fun onLayoutChange(v: View, l: Int, t: Int, rr: Int, bb: Int, ol: Int, ot: Int, orr: Int, ob: Int) {
-                                v.removeOnLayoutChangeListener(this)
-                                val a = IntArray(2)
-                                val b = IntArray(2)
-                                input.getLocationOnScreen(a)
-                                v.getLocationOnScreen(b)
-                                v.pivotX = (rr - l).toFloat() - dpf(8f)
-                                v.pivotY = (bb - t).toFloat()
-                                v.translationY = (a[1] - b[1]).toFloat().coerceIn(dpf(20f), dpf(260f))
-                                v.scaleX = 0.7f
-                                v.scaleY = 0.7f
-                                v.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f).setDuration(440L).setInterpolator(Springy(0.45f)).withLayer().start()
-                                status.animate().alpha(1f).setStartDelay(200L).setDuration(200L).start()
-                            }
-                        })
+                        // Sent message lifts cleanly from the reply field into the chat with zero tilt.
+                        val liftDur = scaledMs(380L)
+                        if (liftDur > 0L) {
+                            mine.animate().cancel()
+                            mine.alpha = 0f
+                            mine.rotation = 0f
+                            mine.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                                override fun onLayoutChange(v: View, l: Int, t: Int, rr: Int, bb: Int, ol: Int, ot: Int, orr: Int, ob: Int) {
+                                    v.removeOnLayoutChangeListener(this)
+                                    val a = IntArray(2)
+                                    val b = IntArray(2)
+                                    input.getLocationOnScreen(a)
+                                    v.getLocationOnScreen(b)
+                                    v.pivotX = (rr - l).toFloat() - dpf(8f)
+                                    v.pivotY = (bb - t).toFloat()
+                                    v.translationY = (a[1] - b[1]).toFloat().coerceIn(dpf(22f), dpf(240f))
+                                    v.scaleX = 0.84f
+                                    v.scaleY = 0.84f
+                                    v.rotation = 0f
+                                    v.animate()
+                                        .alpha(1f)
+                                        .translationY(0f)
+                                        .scaleX(1f)
+                                        .scaleY(1f)
+                                        .setDuration(liftDur)
+                                        .setInterpolator(Springy(0.42f))
+                                        .withLayer()
+                                        .start()
+                                    status.animate().alpha(1f).setStartDelay(scaledMs(160L)).setDuration(scaledMs(180L)).start()
+                                }
+                            })
+                        } else {
+                            status.alpha = 1f
+                        }
                         scroll.post { scroll.smoothScrollTo(0, list.height) }
-                        // Delivered to the app: "Sent", with a quick pop.
+                        // Delivered to the app: "Sent", with a crisp pop (no tilt).
                         ui.postDelayed({
                             if (sendStatus === status) {
                                 status.text = "Sent ✓"
-                                status.setTextColor(text1)
-                                status.scaleX = 0.8f
-                                status.scaleY = 0.8f
-                                status.pivotX = status.width.toFloat()
-                                status.animate().scaleX(1f).scaleY(1f).setDuration(320L).setInterpolator(Springy(0.6f)).start()
+                                status.setTextColor(text2)
+                                val popDur = scaledMs(280L)
+                                if (popDur > 0L) {
+                                    status.scaleX = 0.85f
+                                    status.scaleY = 0.85f
+                                    status.pivotX = status.width.toFloat()
+                                    status.animate().scaleX(1f).scaleY(1f).setDuration(popDur).setInterpolator(Springy(0.55f)).start()
+                                }
                             }
                         }, 650L)
-                        // The paper plane takes off up and right, then glides back in from below.
-                        send.animate().translationX(dpf(18f)).translationY(-dpf(18f)).rotation(-20f).alpha(0f).setDuration(150L).withEndAction {
-                            send.translationX = -dpf(8f)
-                            send.translationY = dpf(14f)
+                        // Clean upward lift and reset on the send button, zero rotation.
+                        val sendOutDur = scaledMs(130L)
+                        if (sendOutDur > 0L) {
+                            send.animate().cancel()
                             send.rotation = 0f
-                            send.animate().translationX(0f).translationY(0f).alpha(0.45f).setDuration(360L).setInterpolator(Springy(0.5f)).start()
-                        }.start()
-                        window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                            send.animate()
+                                .translationY(-dpf(12f))
+                                .scaleX(0.84f)
+                                .scaleY(0.84f)
+                                .alpha(0f)
+                                .setDuration(sendOutDur)
+                                .withEndAction {
+                                    send.translationY = dpf(10f)
+                                    send.rotation = 0f
+                                    send.animate()
+                                        .translationY(0f)
+                                        .scaleX(0.88f)
+                                        .scaleY(0.88f)
+                                        .alpha(0.45f)
+                                        .setDuration(scaledMs(300L))
+                                        .setInterpolator(Springy(0.45f))
+                                        .start()
+                                }
+                                .start()
+                        }
+                        if (haptics) window.decorView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
                     } else {
                         Toast.makeText(this, "Couldn't send. Open the app to reply.", Toast.LENGTH_SHORT).show()
                     }
@@ -1003,22 +1117,28 @@ class NotificationActivity : Activity() {
                 setPadding(basePad, 0, basePad, 0)
             }
             for ((i, r) in replies.take(7).withIndex()) {
-                val c = label(r, 13.5f, text1, true).apply {
+                val c = label(r, 13f, text1, true).apply {
                     gravity = Gravity.CENTER
-                    setPadding(dp(14), dp(8), dp(14), dp(8))
-                    background = pill(BtnStyle.CLEAR.bg, dpf(18f), stroke = false)
-                    HaloButtons.react(this, BtnStyle.CLEAR, { haptics })
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    background = pill(glassInputColor, dpf(16f), stroke = true, strokeAlpha = 44)
+                    HaloButtons.react(this, null, { haptics }, depth = 0.92f)
                     setOnClickListener { v ->
-                        // The chip jumps up into the chat as it's sent.
-                        v.animate().translationY(-dpf(10f)).scaleX(1.08f).scaleY(1.08f).setDuration(120L).withEndAction {
-                            v.animate().translationY(0f).scaleX(1f).scaleY(1f).setDuration(360L).setInterpolator(Springy(0.5f)).start()
-                        }.start()
+                        val chipDur = scaledMs(110L)
+                        if (chipDur > 0L) {
+                            v.animate().cancel()
+                            v.animate().translationY(-dpf(8f)).scaleX(1.05f).scaleY(1.05f).setDuration(chipDur).withEndAction {
+                                v.animate().translationY(0f).scaleX(1f).scaleY(1f).setDuration(scaledMs(300L)).setInterpolator(Springy(0.45f)).start()
+                            }.start()
+                        }
                         input.setText(r)
                         doSend()
                     }
-                    alpha = 0f
-                    translationX = dpf(24f)
-                    animate().alpha(1f).translationX(0f).setStartDelay(220L + i * 50L).setDuration(380L).setInterpolator(Springy(0.45f)).start()
+                    val enterDur = scaledMs(340L)
+                    if (enterDur > 0L) {
+                        alpha = 0f
+                        translationX = dpf(20f)
+                        animate().alpha(1f).translationX(0f).setStartDelay(scaledMs(180L + i * 40L)).setDuration(enterDur).setInterpolator(Springy(0.42f)).start()
+                    }
                 }
                 chips.addView(c, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { if (i > 0) marginStart = dp(8) })
             }
@@ -1031,7 +1151,7 @@ class NotificationActivity : Activity() {
             }
             s.addView(chipScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
             row.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(send, LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginStart = dp(8) })
+            row.addView(send, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = dp(8) })
             s.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(10)
                 marginStart = basePad
@@ -1040,19 +1160,18 @@ class NotificationActivity : Activity() {
             anim += row
         }
 
-        // Buttons: one floating bar. "Open" is the big white pill; the rest are
-        // icons with a small label, evenly spaced inside the same bar.
+        // Buttons: one floating neutral glass bar matching the panel palette.
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(6), dp(6), dp(6), dp(6))
-            background = pill(Color.argb(170, 22, 22, 26), dpf(32f))
+            background = pill(glassBarColor, dpf(28f), stroke = true, strokeAlpha = 46)
         }
         val tiles = mutableListOf<View>()
         val openPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = pill(Colors.INK, dpf(26f), stroke = false)
+            background = pill(Colors.INK, dpf(22f), stroke = false)
             addView(ImageView(this@NotificationActivity).apply {
                 setImageResource(R.drawable.ic_open)
                 setColorFilter(Color.BLACK)
@@ -1237,30 +1356,165 @@ class NotificationActivity : Activity() {
         return root
     }
 
-    private fun bubble(m: Msg, mine: Boolean, pic: android.graphics.Bitmap? = null): View {
-        val r = dpf(20f)
-        val tail = dpf(6f)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(9), dp(14), dp(10))
-            background = GradientDrawable().apply {
-                setColor(if (mine) Colors.INK else bubbleColor)
-                // A small "tail" corner on the speaker's side.
-                cornerRadii = if (mine) floatArrayOf(r, r, r, r, tail, tail, r, r) else floatArrayOf(r, r, r, r, r, r, tail, tail)
-                if (!mine) setStroke(dp(1), Color.argb(22, 255, 255, 255))
+    private fun detectGroupChat(ex: Bundle, msgs: List<Msg>): Boolean {
+        if (ex.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)) return true
+        val distinctSenders = msgs.asSequence()
+            .filter { !it.mine }
+            .mapNotNull { it.sender?.trim()?.lowercase()?.takeIf { s -> s.isNotEmpty() } }
+            .distinct()
+            .count()
+        return distinctSenders > 1
+    }
+
+    private fun startOfDayKey(timeMs: Long): Long {
+        if (timeMs <= 0L) return 0L
+        val cal = java.util.Calendar.getInstance()
+        cal.timeInMillis = timeMs
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        return cal.timeInMillis
+    }
+
+    private fun formatDateLabel(dayStartMs: Long): String {
+        val today = startOfDayKey(System.currentTimeMillis())
+        val yesterday = today - 24L * 60L * 60L * 1000L
+        return when (dayStartMs) {
+            today -> "Today"
+            yesterday -> "Yesterday"
+            else -> {
+                val nowCal = java.util.Calendar.getInstance()
+                val msgCal = java.util.Calendar.getInstance().apply { timeInMillis = dayStartMs }
+                val pattern = if (nowCal.get(java.util.Calendar.YEAR) == msgCal.get(java.util.Calendar.YEAR)) {
+                    "EEE, d MMM"
+                } else {
+                    "d MMM yyyy"
+                }
+                java.text.SimpleDateFormat(pattern, java.util.Locale.getDefault()).format(java.util.Date(dayStartMs))
             }
         }
-        if (!m.sender.isNullOrEmpty() && !mine) {
-            box.addView(label(m.sender, 12.5f, senderColor(m.sender), true).apply { setPadding(0, 0, 0, dp(3)) })
+    }
+
+    private fun formatMsgTime(timeMs: Long): String {
+        if (timeMs <= 0L) return ""
+        return android.text.format.DateFormat.getTimeFormat(this).format(java.util.Date(timeMs))
+    }
+
+    private fun dateSeparator(dayStartMs: Long): View {
+        val row = FrameLayout(this)
+        val chip = label(formatDateLabel(dayStartMs), 11f, Color.argb(178, 255, 255, 255), true).apply {
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            background = pill(Color.argb(68, 14, 15, 18), dpf(12f), stroke = true, strokeAlpha = 32)
+        }
+        row.addView(chip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = if (threadEntries.isEmpty()) dp(2) else dp(12)
+            bottomMargin = dp(6)
+        }
+        return row
+    }
+
+    private fun bubbleDrawable(mine: Boolean, pos: GroupPos): GradientDrawable {
+        val r = dpf(20f)
+        val join = dpf(6f)
+        val radii = if (mine) {
+            when (pos) {
+                GroupPos.SOLO -> floatArrayOf(r, r, r, r, join, join, r, r)
+                GroupPos.FIRST -> floatArrayOf(r, r, r, r, join, join, r, r)
+                GroupPos.MIDDLE -> floatArrayOf(r, r, join, join, join, join, r, r)
+                GroupPos.LAST -> floatArrayOf(r, r, join, join, r, r, r, r)
+            }
+        } else {
+            when (pos) {
+                GroupPos.SOLO -> floatArrayOf(r, r, r, r, r, r, join, join)
+                GroupPos.FIRST -> floatArrayOf(r, r, r, r, r, r, join, join)
+                GroupPos.MIDDLE -> floatArrayOf(join, join, r, r, r, r, join, join)
+                GroupPos.LAST -> floatArrayOf(join, join, r, r, r, r, r, r)
+            }
+        }
+        return GradientDrawable().apply {
+            setColor(if (mine) outgoingBubbleColor else incomingBubbleColor)
+            cornerRadii = radii
+            setStroke(dp(1), Color.argb(if (mine) 68 else 44, 255, 255, 255))
+        }
+    }
+
+    private fun canGroupWith(prev: ThreadEntry, next: Msg, nextDay: Long): Boolean {
+        if (prev.msg.mine != next.mine) return false
+        if (prev.dayKey != nextDay) return false
+        if (!next.mine) {
+            val a = prev.msg.sender?.trim().orEmpty()
+            val b = next.sender?.trim().orEmpty()
+            if (!a.equals(b, ignoreCase = true)) return false
+        }
+        if (prev.msg.time > 0L && next.time > 0L) {
+            if (kotlin.math.abs(next.time - prev.msg.time) > 3L * 60_000L) return false
+        }
+        return true
+    }
+
+    private fun appendMessageToThread(list: LinearLayout, m: Msg, pic: Bitmap?): ThreadEntry {
+        val dayKey = startOfDayKey(m.time)
+        var addedSeparator = false
+        if (dayKey > 0L && dayKey != lastDateDayKey) {
+            list.addView(dateSeparator(dayKey))
+            lastDateDayKey = dayKey
+            addedSeparator = true
+        }
+        val prev = threadEntries.lastOrNull()
+        val grouped = prev != null && !addedSeparator && canGroupWith(prev, m, dayKey)
+        if (grouped && prev != null) {
+            val updatedPrevPos = when (prev.groupPos) {
+                GroupPos.SOLO -> GroupPos.FIRST
+                GroupPos.LAST -> GroupPos.MIDDLE
+                else -> prev.groupPos
+            }
+            if (updatedPrevPos != prev.groupPos) {
+                prev.groupPos = updatedPrevPos
+                prev.box.background = bubbleDrawable(prev.msg.mine, updatedPrevPos)
+            }
+            prev.timeView?.visibility = View.GONE
+        }
+        val pos = if (grouped) GroupPos.LAST else GroupPos.SOLO
+        val showSender = isGroupChat && !m.mine && !grouped && !m.sender.isNullOrEmpty()
+        val topGap = when {
+            grouped -> dp(2)
+            addedSeparator -> dp(2)
+            threadEntries.isEmpty() -> dp(2)
+            else -> dp(10)
+        }
+        val entry = buildBubbleEntry(m, dayKey, pos, showSender, topGap, pic)
+        threadEntries += entry
+        list.addView(entry.wrap)
+        return entry
+    }
+
+    private fun buildBubbleEntry(
+        m: Msg,
+        dayKey: Long,
+        pos: GroupPos,
+        showSender: Boolean,
+        topMarginPx: Int,
+        pic: Bitmap? = null,
+    ): ThreadEntry {
+        val mine = m.mine
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = bubbleDrawable(mine, pos)
+        }
+        if (showSender && !m.sender.isNullOrEmpty()) {
+            box.addView(label(m.sender, 12f, senderColor(m.sender), true).apply { setPadding(0, 0, 0, dp(3)) })
         }
         // A photo in the message: shown right here; tap to see it full screen.
         if (m.uri != null && (m.mime?.startsWith("image/") != false)) {
             val img = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
-                background = pill(Color.argb(40, 255, 255, 255), dpf(14f), stroke = false)
+                background = pill(Color.argb(36, 255, 255, 255), dpf(12f), stroke = false)
                 outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(v: View, outline: Outline) {
-                        outline.setRoundRect(0, 0, v.width, v.height, dpf(14f))
+                        outline.setRoundRect(0, 0, v.width, v.height, dpf(12f))
                     }
                 }
                 clipToOutline = true
@@ -1269,45 +1523,68 @@ class NotificationActivity : Activity() {
             io.execute {
                 val bmp = loadImage(m.uri)
                 ui.post {
+                    if (destroyed) return@post
                     if (bmp != null) {
                         img.setImageBitmap(bmp)
-                        img.alpha = 0f
-                        img.scaleX = 1.06f
-                        img.scaleY = 1.06f
-                        img.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(300L).start()
+                        val dur = scaledMs(260L)
+                        if (dur > 0L) {
+                            img.alpha = 0f
+                            img.scaleX = 1.04f
+                            img.scaleY = 1.04f
+                            img.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(dur).start()
+                        }
                         img.setOnClickListener { viewFull(bmp) }
                     } else {
                         img.visibility = View.GONE
-                        box.addView(label("📷 Photo (open the chat to see it)", 13f, text2, false), if (box.childCount > 1) 1 else 0)
+                        box.addView(label("Photo (open the chat to see it)", 13f, text2, false), if (box.childCount > 1) 1 else 0)
                     }
                 }
             }
         }
-        if (pic != null) box.addView(photo(pic), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)).apply { bottomMargin = if (m.text.isNotBlank()) dp(6) else 0 })
+        if (pic != null) {
+            box.addView(photo(pic), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)).apply { bottomMargin = if (m.text.isNotBlank()) dp(6) else 0 })
+        }
         if (m.text.isNotBlank()) {
-            box.addView(label(m.text, 15.5f, if (mine) Color.BLACK else text1, false).apply { setLineSpacing(0f, 1.12f) })
-            // Hold a message to copy it.
+            box.addView(label(m.text, 15f, text1, false).apply { setLineSpacing(0f, 1.15f) })
+            // Hold a message to copy it (zero tilt).
             box.setOnLongClickListener { v ->
-                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                if (haptics) v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                 getSystemService(android.content.ClipboardManager::class.java)?.setPrimaryClip(android.content.ClipData.newPlainText("message", m.text))
-                v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90).withEndAction {
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(380).setInterpolator(Springy(0.6f)).start()
-                }.start()
-                if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                val sqDur = scaledMs(90L)
+                if (sqDur > 0L) {
+                    v.animate().cancel()
+                    v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(sqDur).withEndAction {
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(scaledMs(320L)).setInterpolator(Springy(0.5f)).start()
+                    }.start()
+                }
+                if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
                 true
             }
+        }
+        val formattedTime = formatMsgTime(m.time)
+        val timeView = if (formattedTime.isNotEmpty()) {
+            label(formattedTime, 10.5f, textQuiet, false).apply {
+                gravity = Gravity.END
+                setPadding(0, dp(3), 0, 0)
+            }.also { tv ->
+                box.addView(tv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    gravity = Gravity.END
+                })
+            }
+        } else {
+            null
         }
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = if (mine) Gravity.END else Gravity.START
         }
         wrap.addView(box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            if (mine) marginStart = dp(56) else marginEnd = dp(56)
+            if (mine) marginStart = dp(52) else marginEnd = dp(52)
         })
         wrap.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(6)
+            topMargin = topMarginPx
         }
-        return wrap
+        return ThreadEntry(m, dayKey, wrap, box, timeView, pos)
     }
 
     private fun photo(b: android.graphics.Bitmap): View = ImageView(this).apply {
@@ -1373,12 +1650,25 @@ class NotificationActivity : Activity() {
     @Suppress("DEPRECATION")
     private fun messages(ex: Bundle): List<Msg> {
         val arr = ex.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return emptyList()
+        val me = ex.getParcelable<android.app.Person>(Notification.EXTRA_MESSAGING_PERSON)
         return arr.mapNotNull { p ->
             val b = p as? Bundle ?: return@mapNotNull null
             val text = b.getCharSequence("text") ?: ""
             val uri = b.getParcelable<android.net.Uri>("uri")
             if (text.isBlank() && uri == null) return@mapNotNull null
-            Msg(b.getCharSequence("sender")?.toString(), text, uri, b.getString("type"), b.getLong("time", 0L))
+            val person = b.getParcelable<android.app.Person>("sender_person")
+            val rawSender = b.getCharSequence("sender")?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: person?.name?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val isMine = (rawSender == null && person == null) ||
+                (me != null && person != null && ((me.key != null && me.key == person.key) || (me.key == null && person.key == null && me.name != null && me.name == person.name)))
+            Msg(
+                sender = if (isMine) null else rawSender,
+                text = text,
+                uri = uri,
+                mime = b.getString("type"),
+                time = b.getLong("time", 0L),
+                mine = isMine,
+            )
         }.takeLast(12)
     }
 
