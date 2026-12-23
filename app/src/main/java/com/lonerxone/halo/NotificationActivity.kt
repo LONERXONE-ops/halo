@@ -1499,13 +1499,40 @@ class NotificationActivity : Activity() {
         pic: Bitmap? = null,
     ): ThreadEntry {
         val mine = m.mine
-        val box = LinearLayout(this).apply {
+        val padH = dp(14)
+        val maxBubbleW = (resources.displayMetrics.widthPixels * 0.75f).roundToInt().coerceAtLeast(dp(200))
+        val maxContentW = (maxBubbleW - padH * 2).coerceAtLeast(dp(140))
+        // Cap bubble width at ~75% of screen width while keeping every child WRAP_CONTENT (never
+        // MATCH_PARENT alongside a WRAP_CONTENT timestamp) so LinearLayout.measureVertical() never
+        // discards the message text width and crushes short messages down to the timestamp's width.
+        val box = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val specMode = MeasureSpec.getMode(widthMeasureSpec)
+                val specSize = MeasureSpec.getSize(widthMeasureSpec)
+                val cap = if (specMode == MeasureSpec.UNSPECIFIED) maxBubbleW else minOf(specSize, maxBubbleW)
+                val bounded = MeasureSpec.makeMeasureSpec(
+                    cap,
+                    if (specMode == MeasureSpec.EXACTLY) MeasureSpec.EXACTLY else MeasureSpec.AT_MOST,
+                )
+                super.onMeasure(bounded, heightMeasureSpec)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setPadding(padH, dp(8), padH, dp(8))
             background = bubbleDrawable(mine, pos)
         }
+        val wrapChildLp = {
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
         if (showSender && !m.sender.isNullOrEmpty()) {
-            box.addView(label(m.sender, 12f, senderColor(m.sender), true).apply { setPadding(0, 0, 0, dp(3)) })
+            box.addView(
+                label(m.sender, 12f, senderColor(m.sender), true).apply {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, 0, 0, dp(3))
+                },
+                wrapChildLp(),
+            )
         }
         // A photo in the message: shown right here; tap to see it full screen.
         if (m.uri != null && (m.mime?.startsWith("image/") != false)) {
@@ -1519,7 +1546,8 @@ class NotificationActivity : Activity() {
                 }
                 clipToOutline = true
             }
-            box.addView(img, LinearLayout.LayoutParams(dp(230), dp(230)).apply { bottomMargin = dp(6) })
+            val imgSide = minOf(dp(230), maxContentW)
+            box.addView(img, LinearLayout.LayoutParams(imgSide, imgSide).apply { bottomMargin = dp(6) })
             io.execute {
                 val bmp = loadImage(m.uri)
                 ui.post {
@@ -1536,16 +1564,31 @@ class NotificationActivity : Activity() {
                         img.setOnClickListener { viewFull(bmp) }
                     } else {
                         img.visibility = View.GONE
-                        box.addView(label("Photo (open the chat to see it)", 13f, text2, false), if (box.childCount > 1) 1 else 0)
+                        box.addView(
+                            label("Photo (open the chat to see it)", 13f, text2, false),
+                            if (box.childCount > 1) 1 else 0,
+                            wrapChildLp(),
+                        )
                     }
                 }
             }
         }
         if (pic != null) {
-            box.addView(photo(pic), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)).apply { bottomMargin = if (m.text.isNotBlank()) dp(6) else 0 })
+            box.addView(
+                photo(pic),
+                LinearLayout.LayoutParams(maxContentW, dp(220)).apply {
+                    bottomMargin = if (m.text.isNotBlank()) dp(6) else 0
+                },
+            )
         }
         if (m.text.isNotBlank()) {
-            box.addView(label(m.text, 15f, text1, false).apply { setLineSpacing(0f, 1.15f) })
+            box.addView(
+                label(m.text, 15f, text1, false).apply {
+                    setLineSpacing(0f, 1.15f)
+                    hyphenationFrequency = android.text.Layout.HYPHENATION_FREQUENCY_NONE
+                },
+                wrapChildLp(),
+            )
             // Hold a message to copy it (zero tilt).
             box.setOnLongClickListener { v ->
                 if (haptics) v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
@@ -1564,6 +1607,7 @@ class NotificationActivity : Activity() {
         val formattedTime = formatMsgTime(m.time)
         val timeView = if (formattedTime.isNotEmpty()) {
             label(formattedTime, 10.5f, textQuiet, false).apply {
+                isSingleLine = true
                 gravity = Gravity.END
                 setPadding(0, dp(3), 0, 0)
             }.also { tv ->
@@ -1578,9 +1622,7 @@ class NotificationActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = if (mine) Gravity.END else Gravity.START
         }
-        wrap.addView(box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            if (mine) marginStart = dp(52) else marginEnd = dp(52)
-        })
+        wrap.addView(box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         wrap.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = topMarginPx
         }
