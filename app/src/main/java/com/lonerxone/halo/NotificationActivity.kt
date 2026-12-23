@@ -3,14 +3,28 @@ package com.lonerxone.halo
 import android.app.Activity
 import android.app.Notification
 import android.app.RemoteInput
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
+import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import android.service.notification.StatusBarNotification
 import android.text.InputType
 import android.text.format.DateUtils
@@ -29,6 +43,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * Full view of one notification, as a One UI bottom sheet over whatever app is
@@ -37,13 +53,29 @@ import android.widget.Toast
  */
 class NotificationActivity : Activity() {
 
-    private val cardColor = Color.rgb(14, 14, 16)
+    private val cardColor = Color.rgb(14, 15, 18)
     private val glassFill = Color.argb(150, 30, 30, 34)
     private val bubbleColor = Color.argb(215, 34, 34, 38)
     private val text1 = Color.rgb(245, 245, 247)
     private val text2 = Color.rgb(170, 170, 178)
 
-    private var sheet: LinearLayout? = null
+    private var sheet: View? = null
+    private var sheetContainer: SheetContainer? = null
+    private var sheetContent: LinearLayout? = null
+    private var backdropVideoHost: FrameLayout? = null
+    private var backdropVideo: LiveVideoView? = null
+    private var backdropStill: BackdropStillView? = null
+    private var backdropDim: BackdropDimView? = null
+    private var loadedBackdrop: LoadedBackdrop? = null
+    private var backdropFadeAnim: android.animation.ValueAnimator? = null
+    private var backdropAlpha = 0f
+    private var backdropDimStrength = 0.45f
+    private var currentImeBottom = 0
+    private var activityStarted = false
+    private var screenActive = true
+    private var lowPower = false
+    private var destroyed = false
+    private var powerReceiverRegistered = false
     private var thread: LinearLayout? = null
     private var threadScroll: ScrollView? = null
     private var closing = false
@@ -83,9 +115,65 @@ class NotificationActivity : Activity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
     private fun dpf(v: Float): Float = v * resources.displayMetrics.density
 
+    private fun animScale(): Float {
+        if (lowPower) return 0f
+        return try {
+            Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f).coerceIn(0f, 3f)
+        } catch (_: Throwable) {
+            1f
+        }
+    }
+
+    private fun scaledMs(ms: Long): Long {
+        val sc = animScale()
+        if (sc <= 0.01f) return 0L
+        return (ms * sc).toLong().coerceAtLeast(16L)
+    }
+
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenActive = false
+                    syncBackdropPlayback()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    screenActive = true
+                    syncBackdropPlayback()
+                }
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
+                    refreshPowerFlags()
+                    syncBackdropPlayback()
+                }
+            }
+        }
+    }
+
+    private fun refreshPowerFlags() {
+        val prefs = Prefs.get(this)
+        lowPower = prefs.getBoolean(Prefs.LOW_POWER, false)
+        val pm = getSystemService(PowerManager::class.java)
+        screenActive = pm?.isInteractive != false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setDecorFitsSystemWindows(false)
+        refreshPowerFlags()
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(powerReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(powerReceiver, filter)
+            }
+            powerReceiverRegistered = true
+        } catch (_: Throwable) {
+        }
         load(intent)
     }
 
@@ -93,17 +181,45 @@ class NotificationActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         closing = false
+        sheet?.animate()?.cancel()
+        sheetContent?.animate()?.cancel()
         load(intent)
     }
 
     override fun onStart() {
         super.onStart()
+        activityStarted = true
+        refreshPowerFlags()
         HaloNotificationListener.onPosted = { sbn -> ui.post { newPost(sbn) } }
+        syncBackdropPlayback()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPowerFlags()
+        syncBackdropPlayback()
     }
 
     override fun onStop() {
         super.onStop()
+        activityStarted = false
         HaloNotificationListener.onPosted = null
+        syncBackdropPlayback()
+    }
+
+    override fun onDestroy() {
+        destroyed = true
+        if (powerReceiverRegistered) {
+            try {
+                unregisterReceiver(powerReceiver)
+            } catch (_: Throwable) {
+            }
+            powerReceiverRegistered = false
+        }
+        releaseBackdrop()
+        ui.removeCallbacksAndMessages(null)
+        io.shutdownNow()
+        super.onDestroy()
     }
 
     /** Same chat posted again (a new message): add the new lines to the conversation. */
@@ -170,6 +286,7 @@ class NotificationActivity : Activity() {
         current = sbn
         shownSigs.clear()
         sentTexts.clear()
+        releaseBackdrop()
         setContentView(build(sbn, listener!!))
     }
 
@@ -224,90 +341,384 @@ class NotificationActivity : Activity() {
     }
 
     /**
-     * The sheet's background: the notification center's picture (Halo
-     * settings → Notification center picture), cropped to fit and dimmed so
-     * text stays readable; plain black when none is set.
+     * Single clipped sheet host: clips the dark base, live video / GIF / photo
+     * backdrop, dim scrim, foreground content, and top hairline rim with ONE
+     * shared rounded-top Path so there are zero edge seams. Measures the
+     * backdrop host ONCE at full screen height so resizing for the keyboard or
+     * incoming messages never resizes the TextureView.
      */
-    private inner class PicSheet(private val radius: Float) : android.graphics.drawable.Drawable() {
-        var pic: android.graphics.Bitmap? = null
-            set(v) {
-                field = v
-                invalidateSelf()
-            }
-        var fade = 1f
-            set(v) {
-                field = v
-                invalidateSelf()
-            }
-        var dim = 0.5f
-        private val path = android.graphics.Path()
-        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
-        private val src = android.graphics.Rect()
-        private val dst = android.graphics.RectF()
-
-        override fun draw(c: android.graphics.Canvas) {
-            val b = bounds
-            path.reset()
-            dst.set(b)
-            path.addRoundRect(dst, floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f), android.graphics.Path.Direction.CW)
-            c.save()
-            c.clipPath(path)
-            c.drawColor(cardColor)
-            val p = pic
-            if (p != null && fade > 0f) {
-                // Centre-crop.
-                val sw = p.width.toFloat()
-                val sh = p.height.toFloat()
-                val scale = maxOf(b.width() / sw, b.height() / sh)
-                val w = (b.width() / scale).toInt()
-                val h = (b.height() / scale).toInt()
-                val l = ((sw - w) / 2).toInt()
-                val t = ((sh - h) / 2).toInt()
-                src.set(l, t, l + w, t + h)
-                paint.shader = null
-                paint.alpha = (255 * fade).toInt()
-                c.drawBitmap(p, src, dst, paint)
-                paint.alpha = 255
-                c.drawColor(Color.argb((255 * dim * fade).toInt(), 0, 0, 0))
-                // Darker towards the bottom, where the reply box and buttons sit.
-                paint.shader = android.graphics.LinearGradient(0f, b.top.toFloat(), 0f, b.bottom.toFloat(), Color.argb(0, 0, 0, 0), Color.argb((150 * fade).toInt(), 0, 0, 0), android.graphics.Shader.TileMode.CLAMP)
-                c.drawRect(dst, paint)
-                paint.shader = null
-            }
-            c.restore()
+    private inner class SheetContainer(
+        ctx: Context,
+        private val backdropHost: View,
+        private val contentHost: View,
+        private val cornerRadius: Float,
+    ) : ViewGroup(ctx) {
+        private val fixedBackdropH = max(resources.displayMetrics.heightPixels, resources.displayMetrics.widthPixels)
+        private val clipPath = Path()
+        private val clipRect = RectF()
+        private val rimRect = RectF()
+        private val radii = floatArrayOf(cornerRadius, cornerRadius, cornerRadius, cornerRadius, 0f, 0f, 0f, 0f)
+        private val rimStroke = dpf(1f)
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = rimStroke
+            color = Color.argb(44, 255, 255, 255)
+        }
+        private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = cardColor
         }
 
-        override fun setAlpha(alpha: Int) {}
-        override fun setColorFilter(cf: android.graphics.ColorFilter?) {}
-        @Deprecated("Deprecated in Java")
-        override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
+        init {
+            isClickable = true
+            elevation = dpf(12f)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(v: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, v.width, v.height + cornerRadius.roundToInt(), cornerRadius)
+                }
+            }
+            addView(backdropHost)
+            addView(contentHost)
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            contentHost.measure(widthMeasureSpec, heightMeasureSpec)
+            val w = contentHost.measuredWidth
+            val h = contentHost.measuredHeight
+            val bw = MeasureSpec.makeMeasureSpec(w.coerceAtLeast(1), MeasureSpec.EXACTLY)
+            val bh = MeasureSpec.makeMeasureSpec(max(fixedBackdropH, h).coerceAtLeast(1), MeasureSpec.EXACTLY)
+            backdropHost.measure(bw, bh)
+            setMeasuredDimension(w, h)
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            val w = r - l
+            val h = b - t
+            backdropHost.layout(0, 0, w, max(fixedBackdropH, h))
+            contentHost.layout(0, 0, w, h)
+            updateBackdropViewport(w, h)
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            clipRect.set(0f, 0f, w, h)
+            clipPath.reset()
+            clipPath.addRoundRect(clipRect, radii, Path.Direction.CW)
+            val save = canvas.save()
+            canvas.clipPath(clipPath)
+            canvas.drawRect(clipRect, basePaint)
+            super.dispatchDraw(canvas)
+            val half = rimStroke * 0.5f
+            rimRect.set(half, half, w - half, h + cornerRadius)
+            canvas.drawRoundRect(rimRect, cornerRadius - half, cornerRadius - half, rimPaint)
+            canvas.restoreToCount(save)
+        }
     }
 
-    private fun loadPanelPic(bg: PicSheet) {
-        val p = Prefs.get(this)
-        if (p.getLong(Prefs.PANEL_PIC, 0L) == 0L) return
-        bg.dim = (p.getInt(Prefs.PIC_DIM, 45).coerceIn(0, 90) / 100f).coerceAtLeast(0.35f)
-        val f = Prefs.picFile(this, Prefs.PANEL_PIC)
+    /**
+     * Renders static photo or animated GIF wallpapers using the exact same
+     * center-crop viewport math as LiveVideoView inside the fixed backdrop host.
+     */
+    private inner class BackdropStillView(ctx: Context) : View(ctx) {
+        var bitmap: Bitmap? = null
+            set(value) {
+                field = value
+                invalidate()
+            }
+        var animated: AnimatedImageDrawable? = null
+            set(value) {
+                if (field === value) return
+                field?.callback = null
+                field?.stop()
+                field = value
+                value?.callback = this
+                invalidate()
+            }
+        private var vpW = 0f
+        private var vpH = 0f
+        private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
+        fun setViewport(w: Float, h: Float) {
+            if (kotlin.math.abs(vpW - w) < 0.5f && kotlin.math.abs(vpH - h) < 0.5f) return
+            vpW = w
+            vpH = h
+            invalidate()
+        }
+
+        override fun verifyDrawable(who: android.graphics.drawable.Drawable): Boolean =
+            who === animated || super.verifyDrawable(who)
+
+        override fun invalidateDrawable(drawable: android.graphics.drawable.Drawable) {
+            if (drawable === animated) invalidate() else super.invalidateDrawable(drawable)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val vw = if (vpW > 1f) vpW else width.toFloat()
+            val vh = if (vpH > 1f) vpH else height.toFloat()
+            if (vw <= 1f || vh <= 1f) return
+            val anim = animated
+            if (anim != null) {
+                val dw = anim.intrinsicWidth.takeIf { it > 0 } ?: vw.toInt()
+                val dh = anim.intrinsicHeight.takeIf { it > 0 } ?: vh.toInt()
+                val scale = LiveMedia.computeBackdropCropScale(vw, vh, dw, dh, 1f)
+                val outW = (dw * scale).roundToInt().coerceAtLeast(1)
+                val outH = (dh * scale).roundToInt().coerceAtLeast(1)
+                val left = ((vw - outW) * 0.5f).roundToInt()
+                val top = ((vh - outH) * 0.5f).roundToInt()
+                anim.setBounds(left, top, left + outW, top + outH)
+                anim.draw(canvas)
+                return
+            }
+            val bmp = bitmap ?: return
+            if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return
+            val scale = LiveMedia.computeBackdropCropScale(vw, vh, bmp.width, bmp.height, 1f)
+            val outW = bmp.width * scale
+            val outH = bmp.height * scale
+            val left = (vw - outW) * 0.5f
+            val top = (vh - outH) * 0.5f
+            canvas.save()
+            canvas.translate(left, top)
+            canvas.scale(scale, scale)
+            canvas.drawBitmap(bmp, 0f, 0f, bmpPaint)
+            canvas.restore()
+        }
+    }
+
+    /** Uniform contrast dim matching the panel plus a gentle bottom readability gradient. */
+    private inner class BackdropDimView(ctx: Context) : View(ctx) {
+        private var dim = 0.45f
+        private val flatPaint = Paint()
+        private val gradPaint = Paint()
+        private var lastGradH = -1f
+
+        fun configure(h: Float, dimStrength: Float) {
+            dim = dimStrength.coerceIn(0.34f, 0.90f)
+            flatPaint.color = Color.argb((255 * dim).roundToInt(), 0, 0, 0)
+            if (kotlin.math.abs(lastGradH - h) > 1f && h > 1f) {
+                lastGradH = h
+                gradPaint.shader = LinearGradient(
+                    0f,
+                    0f,
+                    0f,
+                    h,
+                    Color.argb(0, 0, 0, 0),
+                    Color.argb(115, 0, 0, 0),
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 1f || h <= 1f) return
+            canvas.drawRect(0f, 0f, w, h, flatPaint)
+            if (gradPaint.shader != null) {
+                canvas.drawRect(0f, 0f, w, h, gradPaint)
+            }
+        }
+    }
+
+    private fun updateBackdropViewport(sheetW: Int, sheetH: Int) {
+        if (sheetW <= 0 || sheetH <= 0) return
+        val visibleH = (sheetH - currentImeBottom).coerceAtLeast(dp(180)).toFloat()
+        val vw = sheetW.toFloat()
+        backdropVideo?.setViewport(vw * 0.5f, visibleH * 0.5f, vw, visibleH, 1f)
+        backdropStill?.setViewport(vw, visibleH)
+        backdropDim?.configure(visibleH, backdropDimStrength)
+    }
+
+    private fun animateBackdropAlpha(target: Float, instant: Boolean = false) {
+        backdropFadeAnim?.cancel()
+        backdropFadeAnim = null
+        val targetClamped = target.coerceIn(0f, 1f)
+        val dur = if (instant) 0L else scaledMs(220L)
+        if (dur <= 0L || kotlin.math.abs(backdropAlpha - targetClamped) < 0.01f) {
+            backdropAlpha = targetClamped
+            applyBackdropAlpha()
+            return
+        }
+        backdropFadeAnim = android.animation.ValueAnimator.ofFloat(backdropAlpha, targetClamped).apply {
+            duration = dur
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener {
+                backdropAlpha = it.animatedValue as Float
+                applyBackdropAlpha()
+            }
+            start()
+        }
+    }
+
+    private fun applyBackdropAlpha() {
+        val b = loadedBackdrop
+        val useVideo = b != null && b.kind == MediaKind.VIDEO && b.videoFile != null && !lowPower
+        val v = backdropVideo
+        val vReady = useVideo && v != null && v.firstFrameRendered && v.transformReady
+        backdropVideoHost?.let { host ->
+            host.visibility = if (useVideo) View.VISIBLE else View.GONE
+            // Keep alpha at 0.001f (0/255 invisible) while waiting for the first decoded frame
+            // so HWUI still drives TextureView surface updates on all devices without any flash.
+            host.alpha = when {
+                !useVideo -> 0f
+                vReady -> backdropAlpha.coerceIn(0.001f, 1f)
+                else -> 0.001f
+            }
+        }
+        v?.visibility = if (useVideo) View.VISIBLE else View.GONE
+        backdropStill?.let { st ->
+            if (useVideo) {
+                // Never draw a still poster behind or over a playing video.
+                st.visibility = View.GONE
+                st.alpha = 0f
+            } else if (b != null) {
+                st.visibility = View.VISIBLE
+                st.alpha = backdropAlpha
+            } else {
+                st.visibility = View.GONE
+                st.alpha = 0f
+            }
+        }
+        backdropDim?.alpha = when {
+            b == null -> 0f
+            useVideo && !vReady -> 0f
+            else -> backdropAlpha
+        }
+    }
+
+    private fun syncBackdropPlayback() {
+        val b = loadedBackdrop ?: return
+        val liveAllowed = activityStarted && screenActive && !lowPower && !closing
+        when (b.kind) {
+            MediaKind.VIDEO -> {
+                val vid = backdropVideo
+                val still = backdropStill
+                if (lowPower) {
+                    vid?.activePlayback = false
+                    still?.animated = null
+                    still?.bitmap = b.poster
+                    backdropAlpha = 1f
+                    applyBackdropAlpha()
+                } else {
+                    // Never keep a still poster behind a live video.
+                    still?.animated = null
+                    still?.bitmap = null
+                    still?.visibility = View.GONE
+                    if (vid != null) {
+                        val file = b.videoFile
+                        if (file != null && file.exists()) {
+                            backdropVideoHost?.visibility = View.VISIBLE
+                            vid.visibility = View.VISIBLE
+                            if (vid.videoFile?.absolutePath != file.absolutePath || vid.currentVideoStamp() != b.stamp) {
+                                backdropAlpha = 0f
+                                vid.setVideo(file, b.stamp)
+                            }
+                            sheetContainer?.let { sc ->
+                                if (sc.width > 0 && sc.height > 0) updateBackdropViewport(sc.width, sc.height)
+                            }
+                            vid.activePlayback = liveAllowed
+                            if (vid.firstFrameRendered && vid.transformReady) {
+                                if (backdropAlpha < 0.99f && liveAllowed) {
+                                    animateBackdropAlpha(1f)
+                                } else {
+                                    applyBackdropAlpha()
+                                }
+                            } else {
+                                // SurfaceTexture was recreated or player is still decoding frame 1:
+                                // hold at alpha 0 until PLAYING fires with the right crop.
+                                backdropFadeAnim?.cancel()
+                                backdropFadeAnim = null
+                                backdropAlpha = 0f
+                                applyBackdropAlpha()
+                            }
+                        }
+                    }
+                }
+            }
+            MediaKind.GIF -> {
+                backdropVideo?.activePlayback = false
+                backdropVideo?.visibility = View.GONE
+                val still = backdropStill
+                val anim = b.animatedDrawable
+                if (still != null) {
+                    if (anim != null && !lowPower) {
+                        still.bitmap = null
+                        still.animated = anim
+                        if (liveAllowed) anim.start() else anim.stop()
+                    } else {
+                        anim?.stop()
+                        still.animated = null
+                        still.bitmap = b.poster
+                    }
+                }
+                applyBackdropAlpha()
+            }
+            MediaKind.PHOTO -> {
+                backdropVideo?.activePlayback = false
+                backdropVideo?.visibility = View.GONE
+                backdropStill?.animated = null
+                backdropStill?.bitmap = b.poster
+                applyBackdropAlpha()
+            }
+        }
+    }
+
+    private fun loadPanelBackdrop(targetContainer: SheetContainer) {
+        val prefs = Prefs.get(this)
+        if (prefs.getLong(Prefs.PANEL_PIC, 0L) == 0L) return
+        backdropDimStrength = max(prefs.getInt(Prefs.PIC_DIM, 45).coerceIn(0, 90) / 100f, 0.34f)
+        // Migrate legacy panel video wallpapers to video-only in the background if needed.
+        LiveMedia.migrateSavedWallpaperToVideoOnlyAsync(this, Prefs.PANEL_PIC) {
+            if (!destroyed && !isFinishing && sheetContainer === targetContainer) {
+                loadPanelBackdrop(targetContainer)
+            }
+        }
         io.execute {
-            val bmp = try {
-                val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeFile(f.absolutePath, o)
-                var sample = 1
-                while (o.outWidth / (sample * 2) >= resources.displayMetrics.widthPixels / 2) sample *= 2
-                android.graphics.BitmapFactory.decodeFile(f.absolutePath, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+            val loaded = try {
+                LiveMedia.loadBackdrop(this, prefs, Prefs.PANEL_PIC)
             } catch (_: Throwable) {
                 null
-            } ?: return@execute
+            }
+            if (loaded == null) return@execute
             ui.post {
-                bg.fade = 0f
-                bg.pic = bmp
-                android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
-                    duration = 260L
-                    addUpdateListener { bg.fade = it.animatedValue as Float }
-                    start()
+                if (destroyed || isFinishing || sheetContainer !== targetContainer) {
+                    loaded.animatedDrawable?.stop()
+                    return@post
+                }
+                loadedBackdrop?.animatedDrawable?.stop()
+                loadedBackdrop = loaded
+                backdropAlpha = 0f
+                if (targetContainer.width > 0 && targetContainer.height > 0) {
+                    updateBackdropViewport(targetContainer.width, targetContainer.height)
+                }
+                if (loaded.kind == MediaKind.VIDEO && !lowPower && loaded.videoFile != null) {
+                    // Video fades in only after LiveVideoView renders its first correctly cropped frame.
+                    syncBackdropPlayback()
+                } else {
+                    syncBackdropPlayback()
+                    animateBackdropAlpha(1f)
                 }
             }
         }
+    }
+
+    private fun releaseBackdrop() {
+        backdropFadeAnim?.cancel()
+        backdropFadeAnim = null
+        loadedBackdrop?.animatedDrawable?.stop()
+        loadedBackdrop = null
+        backdropStill?.animated = null
+        backdropStill?.bitmap = null
+        backdropVideo?.onStateChanged = null
+        backdropVideo?.activePlayback = false
+        backdropVideo?.releasePlayer()
+        backdropVideo = null
+        backdropVideoHost = null
+        backdropStill = null
+        backdropDim = null
+        backdropAlpha = 0f
     }
 
     /** Group chats: each person's name gets its own colour, like WhatsApp. */
@@ -334,15 +745,48 @@ class NotificationActivity : Activity() {
         val root = FrameLayout(this).apply { setOnClickListener { close() } }
         this.root = root
 
-        val bg = PicSheet(dpf(30f))
+        val backdropHost = FrameLayout(this)
+        val videoHost = FrameLayout(this).apply {
+            visibility = View.GONE
+            alpha = 0f
+        }
+        val videoView = LiveVideoView(this).apply {
+            requireExplicitViewport = true
+            visibility = View.GONE
+            alpha = 0f
+            onStateChanged = { st ->
+                if (st == LivePlaybackState.PLAYING && firstFrameRendered && transformReady && !closing && !lowPower) {
+                    animateBackdropAlpha(1f)
+                }
+            }
+        }
+        videoHost.addView(videoView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val stillView = BackdropStillView(this).apply {
+            visibility = View.GONE
+            alpha = 0f
+        }
+        val dimView = BackdropDimView(this).apply {
+            alpha = 0f
+        }
+        backdropHost.addView(videoHost, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        backdropHost.addView(stillView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        backdropHost.addView(dimView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        backdropVideoHost = videoHost
+        backdropVideo = videoView
+        backdropStill = stillView
+        backdropDim = dimView
+
         val s = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             isClickable = true
-            background = bg
-            elevation = dpf(12f)
+            setBackgroundColor(Color.TRANSPARENT)
         }
-        sheet = s
-        loadPanelPic(bg)
+        sheetContent = s
+        val container = SheetContainer(this, backdropHost, s, dpf(28f))
+        sheetContainer = container
+        sheet = container
+        currentImeBottom = 0
+        loadPanelBackdrop(container)
         val basePad = dp(18)
 
         // Grab handle (drag the top of the sheet down to close).
@@ -681,7 +1125,7 @@ class NotificationActivity : Activity() {
             marginEnd = dp(14)
         })
 
-        root.addView(s, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        root.addView(container, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
         // Room for the status bar on top; the navigation bar or keyboard below.
         // The keyboard is followed frame by frame, so the chat rises with it.
@@ -689,7 +1133,13 @@ class NotificationActivity : Activity() {
         var ime = 0
         var animatingIme = false
         fun pad() {
-            s.setPadding(0, 0, 0, dp(14) + maxOf(bars, ime))
+            currentImeBottom = ime
+            val nextPad = dp(14) + maxOf(bars, ime)
+            if (s.paddingBottom != nextPad) {
+                s.setPadding(0, 0, 0, nextPad)
+            } else if (container.width > 0 && container.height > 0) {
+                updateBackdropViewport(container.width, container.height)
+            }
         }
         root.setOnApplyWindowInsetsListener { _, insets ->
             val sb = insets.getInsets(WindowInsets.Type.systemBars())
@@ -738,13 +1188,13 @@ class NotificationActivity : Activity() {
                     vt?.recycle()
                     vt = android.view.VelocityTracker.obtain()
                     vt?.addMovement(e)
-                    s.animate().cancel()
+                    container.animate().cancel()
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
                     vt?.addMovement(e)
                     val dy = e.rawY - downY
                     if (dy > dp(6)) dragging = true
-                    s.translationY = if (dy > 0) dy else dy * 0.15f
+                    container.translationY = if (dy > 0) dy else dy * 0.15f
                 }
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                     vt?.addMovement(e)
@@ -752,25 +1202,37 @@ class NotificationActivity : Activity() {
                     val v = vt?.yVelocity ?: 0f
                     vt?.recycle()
                     vt = null
-                    if (dragging && (s.translationY > s.height * 0.25f || v > 1200f)) close() else s.animate().translationY(0f).setDuration(380L).setInterpolator(Springy(0.4f)).start()
+                    if (dragging && (container.translationY > container.height * 0.25f || v > 1200f)) {
+                        close()
+                    } else {
+                        val snapDur = scaledMs(380L)
+                        if (snapDur <= 0L) {
+                            container.translationY = 0f
+                        } else {
+                            container.animate().translationY(0f).setDuration(snapDur).setInterpolator(Springy(0.4f)).start()
+                        }
+                    }
                 }
             }
             true
         }
 
         // In: the sheet springs up, then everything inside follows.
-        s.translationY = resources.displayMetrics.heightPixels * 0.7f
-        s.animate().translationY(0f).setInterpolator(Springy(0.3f)).setDuration(460L).start()
-        for ((i, v) in anim.withIndex()) {
-            v.alpha = 0f
-            v.translationY = dpf(18f)
-            v.animate().alpha(1f).translationY(0f).setStartDelay(90L + i * 32L).setDuration(380L).setInterpolator(Springy(0.35f)).start()
-        }
-        for ((i, t) in tiles.withIndex()) {
-            t.alpha = 0f
-            t.scaleX = 0.6f
-            t.scaleY = 0.6f
-            t.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(160L + i * 45L).setDuration(420L).setInterpolator(Springy(0.55f)).start()
+        val openDur = scaledMs(460L)
+        if (openDur > 0L) {
+            container.translationY = resources.displayMetrics.heightPixels * 0.7f
+            container.animate().translationY(0f).setInterpolator(Springy(0.3f)).setDuration(openDur).start()
+            for ((i, v) in anim.withIndex()) {
+                v.alpha = 0f
+                v.translationY = dpf(18f)
+                v.animate().alpha(1f).translationY(0f).setStartDelay(scaledMs(90L + i * 32L)).setDuration(scaledMs(380L)).setInterpolator(Springy(0.35f)).start()
+            }
+            for ((i, t) in tiles.withIndex()) {
+                t.alpha = 0f
+                t.scaleX = 0.6f
+                t.scaleY = 0.6f
+                t.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(scaledMs(160L + i * 45L)).setDuration(scaledMs(420L)).setInterpolator(Springy(0.55f)).start()
+            }
         }
         return root
     }
@@ -939,11 +1401,27 @@ class NotificationActivity : Activity() {
             finish()
             return
         }
+        // Pause active video/GIF on its last visible frame (no clearing or alpha snap) so close never flashes.
+        backdropVideo?.activePlayback = false
+        loadedBackdrop?.animatedDrawable?.stop()
         currentFocus?.let { getSystemService(android.view.inputmethod.InputMethodManager::class.java)?.hideSoftInputFromWindow(it.windowToken, 0) }
-        s.animate().translationY(s.height.toFloat() + dp(40)).setDuration(200L).setInterpolator(android.view.animation.PathInterpolator(0.4f, 0f, 1f, 1f)).withEndAction {
+        val closeDur = scaledMs(220L)
+        if (closeDur <= 0L) {
             finish()
-        }.start()
-        Handler(Looper.getMainLooper()).postDelayed({ if (!isFinishing) finish() }, 450L)
+            return
+        }
+        // Content fades out slightly ahead of the sheet descending, with zero hard cut.
+        sheetContent?.animate()?.cancel()
+        sheetContent?.animate()?.alpha(0f)?.setDuration(scaledMs(100L))?.start()
+        s.animate().cancel()
+        s.animate()
+            .translationY(s.height.toFloat() + dp(40))
+            .setStartDelay(scaledMs(35L))
+            .setDuration(closeDur)
+            .setInterpolator(android.view.animation.PathInterpolator(0.4f, 0f, 1f, 1f))
+            .withEndAction { finish() }
+            .start()
+        ui.postDelayed({ if (!isFinishing) finish() }, closeDur + 260L)
     }
 
     companion object {
